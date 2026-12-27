@@ -45,6 +45,7 @@ func (s *InboundService) addTraffic(account func(*gorm.DB) error) (needRestart b
 }
 
 func (s *InboundService) addTrafficContext(ctx context.Context, account func(*gorm.DB) error) (needRestart bool, clientsDisabled bool, err error) {
+	started := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -55,26 +56,31 @@ func (s *InboundService) addTrafficContext(ctx context.Context, account func(*go
 	var remoteTurns []*nodeConfigTurn
 	var renewed []string
 	committed := false
+	var dbDur time.Duration
 	// The periodic poll takes the background lane: an operator's save or reset
 	// queued while a poll runs must not sit behind the next merge batch.
 	err = submitTrafficWriteContext(ctx, func() error {
+		txStart := time.Now()
 		if err := database.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := database.LockPostgresWriter(tx); err != nil {
 				return err
 			}
 			return account(tx)
 		}); err != nil {
+			dbDur = time.Since(txStart)
 			return err
 		}
 		// safeApply can recover a panic during maintenance after accounting committed.
 		committed = true
 		var inner error
 		needRestart, clientsDisabled, remotePlans, renewed, inner = s.maintainTrafficLockedContext(ctx)
+		dbDur = time.Since(txStart)
 		if inner == nil {
 			remoteTurns = reserveTrafficRemoteTurns(remotePlans)
 		}
 		return inner
 	}, true)
+	logSlowOp("traffic.tick", started, dbDur, 0, len(remotePlans))
 	if err != nil {
 		if committed {
 			logger.Warning("traffic lifecycle maintenance failed after traffic commit:", err)
@@ -213,16 +219,27 @@ func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTr
 		idleEmails = append(idleEmails, traffic.Email)
 	}
 	dbClientTraffics := make([]*xray.ClientTraffic, 0, len(activeEmails))
-	// Observed 0/0 rows can still start a negative delayed-start expiry (#7536);
-	// scope every idle chunk directly so unrelated dormant rows are never scanned.
-	for _, batch := range chunkStrings(idleEmails, sqlInChunk) {
-		var page []*xray.ClientTraffic
+	// Fast single-query check for delayed-start rows (expiry_time < 0): uses the
+	// partial index idx_ct_delayed_expiry instead of issuing hundreds of IN chunks
+	// over 100k-200k idle emails on every traffic poll tick.
+	if len(idleEmails) > 0 {
+		var delayed []*xray.ClientTraffic
 		if err = tx.Model(xray.ClientTraffic{}).
-			Where("email IN ? AND expiry_time < 0", batch).
-			Find(&page).Error; err != nil {
+			Where("expiry_time < 0").
+			Find(&delayed).Error; err != nil {
 			return err
 		}
-		dbClientTraffics = append(dbClientTraffics, page...)
+		if len(delayed) > 0 {
+			idleSet := make(map[string]struct{}, len(idleEmails))
+			for _, e := range idleEmails {
+				idleSet[e] = struct{}{}
+			}
+			for _, row := range delayed {
+				if _, ok := idleSet[row.Email]; ok {
+					dbClientTraffics = append(dbClientTraffics, row)
+				}
+			}
+		}
 	}
 	// Match purely by email. client_traffics is email-keyed (one shared row per
 	// email regardless of how many inbounds the client is attached to), and these
@@ -254,26 +271,60 @@ func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTr
 	}
 
 	now := time.Now().UnixMilli()
-	// Use atomic per-row UPDATE instead of read-modify-write Save. tx.Save
-	// issues UPDATEs in slice order, which varies between concurrent callers;
-	// on PostgreSQL two transactions locking the same rows in opposite order
-	// deadlock. An atomic "SET up = up + ?" never holds a row lock across a
-	// subsequent lock acquisition, so concurrent writers cannot deadlock.
-	for _, ct := range dbClientTraffics {
-		t, ok := activeByEmail[ct.Email]
-		if !ok || (t.Up == 0 && t.Down == 0) {
-			continue
+	if tx.Name() == database.DialectPostgres {
+		// Batch active traffic increments via jsonb_to_recordset (500 rows/query):
+		// collapses 1,500+ sequential UPDATE round-trips into 1-3 statements while
+		// preserving overflow-clamped addition and GREATEST(last_online, now).
+		type pgDelta struct {
+			Email string `json:"email"`
+			DU    int64  `json:"du"`
+			DD    int64  `json:"dd"`
 		}
-		if err = tx.Exec(
-			fmt.Sprintf(
-				`UPDATE client_traffics SET up = %s, down = %s, last_online = %s WHERE email = ?`,
-				database.ClampedAddExpr("up"),
-				database.ClampedAddExpr("down"),
-				database.GreatestExpr("last_online", "?"),
-			),
-			t.Up, t.Down, now, ct.Email,
-		).Error; err != nil {
-			return fmt.Errorf("update traffic for %s: %w", ct.Email, err)
+		deltas := make([]pgDelta, 0, len(dbClientTraffics))
+		for _, ct := range dbClientTraffics {
+			t, ok := activeByEmail[ct.Email]
+			if !ok || (t.Up == 0 && t.Down == 0) {
+				continue
+			}
+			deltas = append(deltas, pgDelta{Email: ct.Email, DU: t.Up, DD: t.Down})
+		}
+		const pgUpdateBatch = 500
+		for start := 0; start < len(deltas); start += pgUpdateBatch {
+			end := min(start+pgUpdateBatch, len(deltas))
+			payload, mErr := json.Marshal(deltas[start:end])
+			if mErr != nil {
+				return fmt.Errorf("marshal traffic deltas: %w", mErr)
+			}
+			if err = tx.Exec(`
+				UPDATE client_traffics AS ct
+				SET
+					up = CASE WHEN ct.up > 9223372036854775807 - v.du THEN 9223372036854775807 ELSE ct.up + v.du END,
+					down = CASE WHEN ct.down > 9223372036854775807 - v.dd THEN 9223372036854775807 ELSE ct.down + v.dd END,
+					last_online = GREATEST(ct.last_online, ?)
+				FROM jsonb_to_recordset(CAST(? AS jsonb)) AS v(email text, du bigint, dd bigint)
+				WHERE ct.email = v.email
+			`, now, string(payload)).Error; err != nil {
+				return fmt.Errorf("batch update client traffic: %w", err)
+			}
+		}
+	} else {
+		// Use atomic per-row UPDATE instead of read-modify-write Save.
+		for _, ct := range dbClientTraffics {
+			t, ok := activeByEmail[ct.Email]
+			if !ok || (t.Up == 0 && t.Down == 0) {
+				continue
+			}
+			if err = tx.Exec(
+				fmt.Sprintf(
+					`UPDATE client_traffics SET up = %s, down = %s, last_online = %s WHERE email = ?`,
+					database.ClampedAddExpr("up"),
+					database.ClampedAddExpr("down"),
+					database.GreatestExpr("last_online", "?"),
+				),
+				t.Up, t.Down, now, ct.Email,
+			).Error; err != nil {
+				return fmt.Errorf("update traffic for %s: %w", ct.Email, err)
+			}
 		}
 	}
 
@@ -375,7 +426,14 @@ func (s *InboundService) adjustTraffics(tx *gorm.DB, dbClientTraffics []*xray.Cl
 	if err != nil {
 		return nil, nil, err
 	}
+	var legacyInbounds []*model.Inbound
+	hasBlobless := false
 	for inbound_index := range inbounds {
+		if isBloblessInbound(inbounds[inbound_index]) {
+			hasBlobless = true
+			continue
+		}
+		legacyInbounds = append(legacyInbounds, inbounds[inbound_index])
 		settings := map[string]any{}
 		_ = json.Unmarshal([]byte(inbounds[inbound_index].Settings), &settings)
 		clients, ok := settings["clients"].([]any)
@@ -412,22 +470,34 @@ func (s *InboundService) adjustTraffics(tx *gorm.DB, dbClientTraffics []*xray.Cl
 		}
 	}
 
-	err = saveInChunks(tx, inbounds)
-	if err != nil {
-		logger.Warning("AddClientTraffic update inbounds ", err)
-		logger.Error(inbounds)
-	} else {
-		for _, ib := range inbounds {
-			if ib == nil {
-				continue
+	if hasBlobless {
+		for _, email := range slices.Sorted(maps.Keys(newExpiryByEmail)) {
+			if uErr := tx.Model(&model.ClientRecord{}).
+				Where("email = ?", email).
+				Updates(map[string]any{"expiry_time": newExpiryByEmail[email], "updated_at": now}).Error; uErr != nil {
+				return nil, nil, uErr
 			}
-			cs, gcErr := s.GetClients(ib)
-			if gcErr != nil {
-				logger.Warning("AddClientTraffic sync clients: GetClients failed", gcErr)
-				continue
-			}
-			if syncErr := s.clientService.SyncInbound(tx, ib.Id, cs); syncErr != nil {
-				logger.Warning("AddClientTraffic sync clients: SyncInbound failed", syncErr)
+		}
+	}
+
+	if len(legacyInbounds) > 0 {
+		err = saveInChunks(tx, legacyInbounds)
+		if err != nil {
+			logger.Warning("AddClientTraffic update inbounds ", err)
+			logger.Error(legacyInbounds)
+		} else {
+			for _, ib := range legacyInbounds {
+				if ib == nil {
+					continue
+				}
+				cs, gcErr := s.GetClients(ib)
+				if gcErr != nil {
+					logger.Warning("AddClientTraffic sync clients: GetClients failed", gcErr)
+					continue
+				}
+				if syncErr := s.clientService.SyncInbound(tx, ib.Id, cs); syncErr != nil {
+					logger.Warning("AddClientTraffic sync clients: SyncInbound failed", syncErr)
+				}
 			}
 		}
 	}
@@ -585,7 +655,69 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB, mutationBatch *trafficMut
 	}
 	renewedEmails := make([]string, 0, len(traffics))
 	var renewedExpiries []model.ClientChangeLog
+	var legacyInbounds []*model.Inbound
+	bloblessClientUpdates := make(map[string]map[string]any)
 	for inbound_index := range inbounds {
+		if isBloblessInbound(inbounds[inbound_index]) {
+			ib := inbounds[inbound_index]
+			cipher := ""
+			if ib.Protocol == model.Shadowsocks {
+				cipher = settingsTopString(ib.Settings, "method")
+			}
+			matched, mErr := bloblessClientsForInboundBatch(tx, ib.Id, renewEmails)
+			if mErr != nil {
+				return false, 0, mErr
+			}
+			for email, c := range matched {
+				traffic, ok := trafficByEmail[email]
+				if !ok {
+					continue
+				}
+				newExpiryTime, renewals := catchUpClientRenewal(traffic, now, renewLocation)
+				if renewals > 0 {
+					renewedExpiries = append(renewedExpiries, model.ClientChangeLog{
+						Email: email, Field: "expiry", Source: clientChangeSourceRenew,
+						OldValue: fmt.Sprint(traffic.ExpiryTime), NewValue: fmt.Sprint(newExpiryTime),
+					})
+					traffic.ExpiryTime = newExpiryTime
+					traffic.ResetCount += renewals
+				}
+				c.ExpiryTime = traffic.ExpiryTime
+				upd := map[string]any{
+					"expiry_time": traffic.ExpiryTime,
+					"updated_at":  now,
+				}
+				if traffic.ExpiryTime <= now {
+					bloblessClientUpdates[email] = upd
+					continue
+				}
+				if renewals > 0 {
+					traffic.Down = 0
+					traffic.Up = 0
+					renewedEmails = append(renewedEmails, email)
+				}
+				if _, restore := lifecycleDisabled[email]; restore {
+					traffic.Enable = true
+					c.Enable = true
+					upd["enable"] = true
+					key := inboundClientKey{inboundID: ib.Id, email: email}
+					if _, planned := clientsToAddSet[key]; !planned {
+						clientsToAddSet[key] = struct{}{}
+						clientsToAdd = append(clientsToAdd,
+							struct {
+								inbound model.Inbound
+								client  map[string]any
+							}{
+								inbound: *ib,
+								client:  coreUserFromClient(&c, cipher),
+							})
+					}
+				}
+				bloblessClientUpdates[email] = upd
+			}
+			continue
+		}
+		legacyInbounds = append(legacyInbounds, inbounds[inbound_index])
 		settings := map[string]any{}
 		_ = json.Unmarshal([]byte(inbounds[inbound_index].Settings), &settings)
 		clients, _ := settings["clients"].([]any)
@@ -651,21 +783,30 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB, mutationBatch *trafficMut
 		}
 		inbounds[inbound_index].Settings = string(newSettings)
 	}
-	err = saveInChunks(tx, inbounds)
-	if err != nil {
-		return false, 0, err
+	for _, email := range slices.Sorted(maps.Keys(bloblessClientUpdates)) {
+		if uErr := tx.Model(&model.ClientRecord{}).
+			Where("email = ?", email).
+			Updates(bloblessClientUpdates[email]).Error; uErr != nil {
+			return false, 0, uErr
+		}
 	}
-	for _, ib := range inbounds {
-		if ib == nil {
-			continue
+	if len(legacyInbounds) > 0 {
+		err = saveInChunks(tx, legacyInbounds)
+		if err != nil {
+			return false, 0, err
 		}
-		cs, gcErr := s.GetClients(ib)
-		if gcErr != nil {
-			logger.Warning("autoRenewClients sync clients: GetClients failed", gcErr)
-			continue
-		}
-		if syncErr := s.clientService.SyncInbound(tx, ib.Id, cs); syncErr != nil {
-			logger.Warning("autoRenewClients sync clients: SyncInbound failed", syncErr)
+		for _, ib := range legacyInbounds {
+			if ib == nil {
+				continue
+			}
+			cs, gcErr := s.GetClients(ib)
+			if gcErr != nil {
+				logger.Warning("autoRenewClients sync clients: GetClients failed", gcErr)
+				continue
+			}
+			if syncErr := s.clientService.SyncInbound(tx, ib.Id, cs); syncErr != nil {
+				logger.Warning("autoRenewClients sync clients: SyncInbound failed", syncErr)
+			}
 		}
 	}
 	// The rows still hold the counters of the window this renewal closes.
@@ -889,17 +1030,25 @@ func (s *InboundService) resetClientTrafficLocked(id int, clientEmail string) (b
 	if err != nil {
 		return false, nil, err
 	}
-	clients, err := s.GetClients(inbound)
-	if err != nil {
-		return false, nil, err
-	}
-	// Check each stored entry: the first reset already enables the shared
-	// row. A row-only check would leave sibling inbounds disabled.
-	entry := (*model.Client)(nil)
-	for i := range clients {
-		if clients[i].Email == clientEmail {
-			entry = &clients[i]
-			break
+	var entry *model.Client
+	if isBloblessInbound(inbound) {
+		c, found, bErr := bloblessClientForInbound(database.GetDB(), id, clientEmail)
+		if bErr != nil {
+			return false, nil, bErr
+		}
+		if found {
+			entry = c
+		}
+	} else {
+		clients, cErr := s.GetClients(inbound)
+		if cErr != nil {
+			return false, nil, cErr
+		}
+		for i := range clients {
+			if clients[i].Email == clientEmail {
+				entry = &clients[i]
+				break
+			}
 		}
 	}
 	if entry != nil && !handDisabled && (!entry.Enable || (traffic != nil && !traffic.Enable)) {
@@ -1138,6 +1287,44 @@ func (s *InboundService) DelDepletedClients(id int) (err error) {
 		}
 
 		for _, inbound := range inbounds {
+			if isBloblessInbound(inbound) {
+				rowEmails := make([]string, 0, len(depletedRows))
+				for _, r := range depletedRows {
+					if r.Email != "" {
+						rowEmails = append(rowEmails, r.Email)
+					}
+				}
+				var detachEmails []string
+				for _, batch := range chunkStrings(EmailSpellings(rowEmails), sqlInChunk) {
+					var found []string
+					if qErr := tx.Table("client_inbounds ci").
+						Select("c.email").
+						Joins("JOIN clients c ON c.id = ci.client_id").
+						Where("ci.inbound_id = ? AND (LOWER(c.email) IN ? OR c.email IN ?)", inbound.Id, batch, batch).
+						Pluck("c.email", &found).Error; qErr != nil {
+						return qErr
+					}
+					detachEmails = append(detachEmails, found...)
+				}
+				if len(detachEmails) == 0 {
+					continue
+				}
+				if err := s.clientService.ApplyInboundClientDelta(tx, inbound.Id, nil, detachEmails); err != nil {
+					return err
+				}
+				var remaining int64
+				if err := tx.Model(&model.ClientInbound{}).Where("inbound_id = ?", inbound.Id).Count(&remaining).Error; err != nil {
+					return err
+				}
+				if remaining == 0 {
+					deletedInbounds = append(deletedInbounds, *inbound)
+					invalidatedIDs = append(invalidatedIDs, inbound.Id)
+					if err := s.deleteInboundRow(tx, inbound.Id); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			var settings map[string]any
 			if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
 				return err
@@ -1222,6 +1409,17 @@ func (s *InboundService) DelDepletedClients(id int) (err error) {
 		)
 		stillSet := make(map[string]struct{}, len(rowEmails))
 		for _, batch := range chunkStrings(EmailSpellings(rowEmails), sqlInChunk) {
+			var stillLinked []string
+			if err := tx.Table("client_inbounds ci").
+				Select("DISTINCT c.email").
+				Joins("JOIN clients c ON c.id = ci.client_id").
+				Where("LOWER(c.email) IN ? OR c.email IN ?", batch, batch).
+				Pluck("c.email", &stillLinked).Error; err != nil {
+				return err
+			}
+			for _, e := range stillLinked {
+				stillSet[strings.ToLower(e)] = struct{}{}
+			}
 			var stillReferenced []string
 			if err := tx.Raw(stillQuery, batch, batch).Scan(&stillReferenced).Error; err != nil {
 				return err

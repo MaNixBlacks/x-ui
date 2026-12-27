@@ -262,8 +262,9 @@ func loadInboundsForClientWrite(tx *gorm.DB, ids []int) (map[int]*model.Inbound,
 	root := database.GetDB()
 	state := serializedTxOf(tx)
 
-	isSQLite := tx != nil && tx.Dialector != nil && tx.Name() == database.DialectSQLite
-	if isSQLite && state != nil && root != nil {
+	// Inside the serialized writer, use cached fastSettingsIndex for both SQLite
+	// and PostgreSQL (omitting the potentially large settings column from SELECT).
+	if state != nil && root != nil {
 		if cached, allHit := inboundSettingsIdxCache.getBatch(root, unique); allHit {
 			for _, batch := range chunkInts(unique, sqlInChunk) {
 				var rows []*model.Inbound
@@ -346,9 +347,9 @@ func removeClientsFast(db *gorm.DB, inboundId int, raw string, wanted map[string
 	if len(dropPos) == 0 {
 		return raw, nil, true
 	}
-	if db != nil {
-		addOrphanPositions(db, idx, dropPos)
-	}
+	// Do not run an O(N) full orphan scan (250-500 SELECTs at 100k-200k clients)
+	// synchronously on every delete; explicit cleanup remains available via /clients/delOrphans.
+	_ = db
 	newRaw, _ := idx.spliceRemove(dropPos)
 	return newRaw, removed, true
 }

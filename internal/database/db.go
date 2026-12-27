@@ -310,6 +310,9 @@ func initModels() error {
 	if err := dropNodePendingDepletionDueIndex(db); err != nil {
 		return err
 	}
+	if err := migratePostgresScaleIndexes(db); err != nil {
+		return err
+	}
 	if IsPostgres() {
 		if err := resyncPostgresSequences(db, models); err != nil {
 			log.Printf("Error resyncing postgres sequences: %v", err)
@@ -3753,7 +3756,11 @@ func openDB(dbPath string, initialize bool, lease *MaintenanceLease, finish func
 	} else {
 		gormLogger = logger.Discard
 	}
-	c := &gorm.Config{Logger: gormLogger, DisableForeignKeyConstraintWhenMigrating: true}
+	c := &gorm.Config{
+		Logger:                                   gormLogger,
+		DisableForeignKeyConstraintWhenMigrating: true,
+		PrepareStmt:                              config.GetDBKind() == DialectPostgres,
+	}
 
 	// Reopening replaces the process pool; the replaced one would keep its file open.
 	if err := CloseDB(); err != nil {
@@ -3817,8 +3824,8 @@ func openDB(dbPath string, initialize bool, lease *MaintenanceLease, finish func
 	var maxOpen, maxIdle int
 	switch config.GetDBKind() {
 	case "postgres":
-		maxOpen = envInt("XUI_DB_MAX_OPEN_CONNS", 25)
-		maxIdle = envInt("XUI_DB_MAX_IDLE_CONNS", 25)
+		maxOpen = envInt("XUI_DB_MAX_OPEN_CONNS", 32)
+		maxIdle = envInt("XUI_DB_MAX_IDLE_CONNS", 32)
 	default:
 		maxOpen = envInt("XUI_DB_MAX_OPEN_CONNS", 8)
 		maxIdle = envInt("XUI_DB_MAX_IDLE_CONNS", 4)
@@ -3928,6 +3935,34 @@ var postgresStartupDelays = [...]time.Duration{0, 2 * time.Second, 5 * time.Seco
 // briefly) does not immediately kill the process and trip systemd's
 // restart loop. Every failed attempt logs the real driver error, which
 // used to be buried behind a generic startup failure.
+func migratePostgresScaleIndexes(conn *gorm.DB) error {
+	if conn == nil || conn.Name() != DialectPostgres {
+		return nil
+	}
+	stmts := []string{
+		`CREATE INDEX IF NOT EXISTS idx_ct_delayed_expiry ON client_traffics (email) WHERE expiry_time < 0`,
+		`CREATE INDEX IF NOT EXISTS idx_ct_active_expiry ON client_traffics (expiry_time) WHERE enable = true AND expiry_time > 0`,
+		`CREATE INDEX IF NOT EXISTS idx_ct_active_total ON client_traffics (id) WHERE enable = true AND total > 0`,
+		`CREATE INDEX IF NOT EXISTS idx_ci_inbound_client ON client_inbounds (inbound_id, client_id)`,
+	}
+	for _, stmt := range stmts {
+		if err := conn.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("create postgres scale index: %w", err)
+		}
+	}
+	// Best-effort table storage tuning for high-churn traffic counters (HOT updates + faster autovacuum).
+	storageTuning := []string{
+		`ALTER TABLE client_traffics SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02)`,
+		`ALTER TABLE inbounds SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05)`,
+	}
+	for _, stmt := range storageTuning {
+		if err := conn.Exec(stmt).Error; err != nil {
+			log.Printf("Postgres storage tuning skipped (%s): %v", stmt, err)
+		}
+	}
+	return nil
+}
+
 func openPostgresWithRetry(dsn string, c *gorm.Config) (*gorm.DB, error) {
 	delays := postgresStartupDelays
 	var lastErr error

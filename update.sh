@@ -167,6 +167,256 @@ prepare_update_environment() {
     [[ -z "${XUI_UPDATE_PROXY:-}" ]] || curl_cmd+=(--proxy "${XUI_UPDATE_PROXY}")
 }
 
+PG_TARGET_MAJOR=18
+
+pg_ensure_hba_password_auth() {
+    local pg_db="$1"
+    local hba_file
+    hba_file=$(sudo -u postgres psql -tAc 'SHOW hba_file' 2> /dev/null | tr -d '[:space:]')
+    [[ -n "$hba_file" && -f "$hba_file" ]] || return 1
+    if ! grep -Eq "^host[[:space:]]+${pg_db}[[:space:]]+all[[:space:]]+127\.0\.0\.1/32[[:space:]]+(scram-sha-256|md5)" "$hba_file"; then
+        local tmp_hba
+        tmp_hba=$(mktemp) || return 1
+        {
+            echo "# Added by MaNixBlacks/x-ui for local TCP password authentication"
+            echo "host    ${pg_db}    all    127.0.0.1/32    scram-sha-256"
+            echo "host    ${pg_db}    all    ::1/128         scram-sha-256"
+            cat "$hba_file"
+        } > "$tmp_hba"
+        chown --reference="$hba_file" "$tmp_hba" 2> /dev/null || chown postgres:postgres "$tmp_hba" 2> /dev/null || true
+        chmod --reference="$hba_file" "$tmp_hba" 2> /dev/null || chmod 640 "$tmp_hba" 2> /dev/null || true
+        mv -f "$tmp_hba" "$hba_file"
+    fi
+    sudo -u postgres psql -tAc 'SELECT pg_reload_conf()' > /dev/null 2>&1 || true
+    return 0
+}
+
+install_postgres_apt_pgdg() {
+    if apt-get install -y -q postgresql-common ca-certificates gnupg >&2 \
+        && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >&2 \
+        && apt-get install -y -q "postgresql-${PG_TARGET_MAJOR}" >&2; then
+        return 0
+    fi
+    rm -f /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.sources
+    apt-get update >&2 || true
+    echo -e "${yellow}PostgreSQL ${PG_TARGET_MAJOR} is not available for this system; installing distro PostgreSQL.${plain}" >&2
+    return 1
+}
+
+tune_postgres_local() {
+    command -v psql > /dev/null 2>&1 || return 0
+    local pg_conf
+    pg_conf=$(sudo -u postgres psql -tAc 'SHOW config_file' 2> /dev/null | tr -d '[:space:]')
+    [[ -n "$pg_conf" && -f "$pg_conf" ]] || return 0
+    local pg_dir conf_d dropin
+    pg_dir="$(dirname "$pg_conf")"
+    conf_d="${pg_dir}/conf.d"
+    mkdir -p "$conf_d"
+    dropin="${conf_d}/99-xui-tuning.conf"
+
+    local mem_mb
+    mem_mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2> /dev/null || echo 2048)
+    [[ "$mem_mb" =~ ^[0-9]+$ && "$mem_mb" -gt 0 ]] || mem_mb=2048
+
+    local shared_mb=$((mem_mb / 4))
+    (( shared_mb < 256 )) && shared_mb=256
+    (( shared_mb > 4096 )) && shared_mb=4096
+
+    local eff_mb=$((mem_mb * 60 / 100))
+    (( eff_mb < 512 )) && eff_mb=512
+    (( eff_mb > 16384 )) && eff_mb=16384
+
+    local work_mb=16
+    (( mem_mb >= 8192 )) && work_mb=32
+    local maint_mb=256
+    (( mem_mb >= 8192 )) && maint_mb=512
+
+    cat > "$dropin" << EOF
+# Managed by MaNixBlacks/x-ui — tuned for 100k-200k VPN clients
+max_connections = 100
+shared_buffers = ${shared_mb}MB
+effective_cache_size = ${eff_mb}MB
+work_mem = ${work_mb}MB
+maintenance_work_mem = ${maint_mb}MB
+synchronous_commit = off
+wal_compression = on
+checkpoint_completion_target = 0.9
+max_wal_size = 2GB
+min_wal_size = 512MB
+random_page_cost = 1.1
+autovacuum_max_workers = 4
+autovacuum_naptime = 15s
+autovacuum_vacuum_cost_limit = 1000
+EOF
+    chmod 644 "$dropin"
+    chown postgres:postgres "$dropin" 2> /dev/null || true
+
+    if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\.d'" "$pg_conf"; then
+        printf "\ninclude_dir = 'conf.d'\n" >> "$pg_conf"
+    fi
+
+    if command -v systemctl > /dev/null 2>&1; then
+        local pg_svc=""
+        for cand in postgresql postgresql-18 postgresql-17 postgresql-16 postgresql-15 postgresql-14; do
+            if systemctl is-active --quiet "$cand" 2> /dev/null; then
+                pg_svc="$cand"
+                break
+            fi
+        done
+        if [[ -n "$pg_svc" ]]; then
+            systemctl restart "$pg_svc" >&2 || systemctl reload "$pg_svc" >&2 || true
+        fi
+    elif command -v rc-service > /dev/null 2>&1; then
+        rc-service postgresql restart >&2 || true
+    fi
+    local i
+    for ((i = 0; i < 30; i++)); do
+        sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
+        sleep 1
+    done
+    echo -e "${green}PostgreSQL tuned for high client counts (${dropin}, shared_buffers=${shared_mb}MB, synchronous_commit=off).${plain}" >&2
+}
+
+install_postgres_local_for_update() {
+    local pg_user="xui_$(gen_random_string 8 | tr '[:upper:]' '[:lower:]')"
+    local pg_pass="$(gen_random_string 24)"
+    local pg_db="xui"
+    local pg_host="127.0.0.1"
+    local pg_port="5432"
+    local pg_service="postgresql"
+
+    if ! command -v psql > /dev/null 2>&1 || ! id -u postgres > /dev/null 2>&1; then
+        echo -e "${yellow}Installing PostgreSQL locally...${plain}" >&2
+        case "${release}" in
+            ubuntu | debian | armbian)
+                apt-get update >&2 && apt-get install -y -q sudo >&2 || return 1
+                install_postgres_apt_pgdg || apt-get install -y -q postgresql >&2 || return 1
+                ;;
+            fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
+                dnf install -y -q sudo postgresql-server postgresql-contrib >&2 || return 1
+                [[ -d /var/lib/pgsql/data && -f /var/lib/pgsql/data/PG_VERSION ]] || postgresql-setup --initdb >&2 || return 1
+                ;;
+            arch | manjaro | parch)
+                pacman -Sy --noconfirm sudo postgresql >&2 || return 1
+                [[ -f /var/lib/postgres/data/PG_VERSION ]] || sudo -u postgres initdb -D /var/lib/postgres/data >&2 || return 1
+                ;;
+            alpine)
+                apk add --no-cache sudo postgresql postgresql-contrib >&2 || return 1
+                [[ -f /var/lib/postgresql/data/PG_VERSION ]] || /etc/init.d/postgresql setup >&2 || return 1
+                rc-update add postgresql default >&2 2> /dev/null || true
+                rc-service postgresql start >&2 || return 1
+                ;;
+            *)
+                echo -e "${red}Unsupported distro for automatic PostgreSQL install: ${release}${plain}" >&2
+                return 1
+                ;;
+        esac
+    fi
+
+    if [[ "${release}" != "alpine" ]]; then
+        systemctl enable "${pg_service}" >&2 2> /dev/null || true
+        systemctl start "${pg_service}" >&2 || return 1
+    fi
+
+    local i
+    for ((i = 0; i < 30; i++)); do
+        sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
+        sleep 1
+    done
+    sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 || return 1
+
+    local existing_owner
+    existing_owner=$(sudo -u postgres psql -tAc "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null | tr -d '[:space:]')
+    if [[ -n "${existing_owner}" && "${existing_owner}" != "postgres" ]]; then
+        pg_user="${existing_owner}"
+    fi
+    sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
+        | grep -q 1 \
+        || sudo -u postgres psql -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+    sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
+        | grep -q 1 \
+        || sudo -u postgres psql -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
+    sudo -u postgres psql -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+
+    pg_ensure_hba_password_auth "${pg_db}" || true
+    tune_postgres_local || true
+
+    local pg_pass_enc
+    pg_pass_enc=$(printf '%s' "${pg_pass}" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/@/%40/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/#/%23/g')
+    echo "postgres://${pg_user}:${pg_pass_enc}@${pg_host}:${pg_port}/${pg_db}?sslmode=disable"
+    return 0
+}
+
+write_xui_postgres_env() {
+    local env_file="$1"
+    local dsn="$2"
+    install -d -m 755 "$(dirname "$env_file")"
+    local tmp_env
+    tmp_env=$(mktemp) || return 1
+    if [[ -f "$env_file" ]]; then
+        grep -Ev '^[[:space:]]*(export[[:space:]]+)?XUI_DB_(TYPE|DSN)=' "$env_file" > "$tmp_env" || true
+    fi
+    {
+        echo "XUI_DB_TYPE=postgres"
+        echo "XUI_DB_DSN=${dsn}"
+    } >> "$tmp_env"
+    chmod 600 "$tmp_env"
+    mv -f "$tmp_env" "$env_file"
+}
+
+ensure_postgres_and_migrate_sqlite() {
+    local env_file db_folder sqlite_db
+    env_file="$(xui_env_file_path)"
+    db_folder="${XUI_DB_FOLDER:-/etc/x-ui}"
+    sqlite_db="${db_folder%/}/x-ui.db"
+
+    if [[ "${XUI_DB_TYPE:-}" == "postgres" && -n "${XUI_DB_DSN:-}" ]]; then
+        echo -e "${green}PostgreSQL backend already configured (${env_file}). Applying tuning...${plain}"
+        tune_postgres_local || true
+        return 0
+    fi
+
+    echo -e "${yellow}SQLite / non-PostgreSQL backend detected — setting up PostgreSQL...${plain}"
+    local env_backup=""
+    if [[ -f "$env_file" ]]; then
+        env_backup="${env_file}.pre-pg-backup.$(date +%Y%m%d-%H%M%S)"
+        cp -a "$env_file" "$env_backup"
+    fi
+
+    local pg_dsn="${XUI_DB_DSN:-}"
+    if [[ -z "$pg_dsn" ]]; then
+        pg_dsn=$(install_postgres_local_for_update) || _fail "ERROR: Automatic PostgreSQL installation failed; SQLite database was left untouched."
+    fi
+
+    if [[ -f "$sqlite_db" ]]; then
+        local db_backup="${sqlite_db}.pre-pg-backup.$(date +%Y%m%d-%H%M%S)"
+        echo -e "${green}Backing up SQLite database to ${db_backup}...${plain}"
+        cp -a "$sqlite_db" "$db_backup" || _fail "ERROR: Failed to back up ${sqlite_db}"
+        [[ -f "${sqlite_db}-wal" ]] && cp -a "${sqlite_db}-wal" "${db_backup}-wal" 2> /dev/null || true
+        [[ -f "${sqlite_db}-shm" ]] && cp -a "${sqlite_db}-shm" "${db_backup}-shm" 2> /dev/null || true
+
+        echo -e "${green}Migrating SQLite (${sqlite_db}) -> PostgreSQL...${plain}"
+        if ! env -u XUI_DB_TYPE -u XUI_DB_DSN "${xui_folder}/x-ui" migrate-db --src "$sqlite_db" --dsn "$pg_dsn"; then
+            if [[ -n "$env_backup" && -f "$env_backup" ]]; then
+                cp -a "$env_backup" "$env_file"
+            fi
+            _fail "ERROR: SQLite -> PostgreSQL migration failed! Original SQLite DB and backup (${db_backup}) are untouched."
+        fi
+        echo -e "${green}SQLite -> PostgreSQL data migration succeeded (backup kept at ${db_backup}).${plain}"
+    fi
+
+    if ! write_xui_postgres_env "$env_file" "$pg_dsn"; then
+        if [[ -n "$env_backup" && -f "$env_backup" ]]; then
+            cp -a "$env_backup" "$env_file"
+        fi
+        _fail "ERROR: Failed to write PostgreSQL config to ${env_file}."
+    fi
+
+    export XUI_DB_TYPE=postgres
+    export XUI_DB_DSN="${pg_dsn}"
+    echo -e "${green}Panel switched to PostgreSQL (${env_file}).${plain}"
+}
+
 install_base() {
     echo -e "${green}Updating and install dependency packages...${plain}"
     case "${release}" in
@@ -744,7 +994,11 @@ update_x-ui() {
         chmod 640 ${xui_folder}/bin/config.json > /dev/null 2>&1
     fi
 
-    # Finish the schema/data migrations before the service starts.
+    # Ensure PostgreSQL is configured (automatically migrating legacy SQLite installs
+    # with timestamped backup and rollback protection on failure).
+    ensure_postgres_and_migrate_sqlite
+
+    # Finish the schema/data migrations (including partial indexes & blobless strip) before start.
     echo -e "${green}Migrating database...${plain}"
     if ! "${xui_folder}/x-ui" migrate; then
         if [[ $release == "alpine" ]]; then

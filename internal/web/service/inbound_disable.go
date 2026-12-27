@@ -260,6 +260,11 @@ func (s *InboundService) markClientsDisabledInSettings(tx *gorm.DB, inboundID in
 		return nil, nil, err
 	}
 	snapshot := ib
+	if isBloblessInbound(&ib) {
+		// Blobless local inbound: clients.enable and client_traffics.enable are the
+		// source of truth; never read or rewrite inbounds.settings JSON.
+		return &snapshot, &ib, nil
+	}
 
 	// A blob that does not parse (a node can send one) leaves the settings as they are: the
 	// stats and client rows still disable the client, and one inbound must not stop the tick.
@@ -316,9 +321,12 @@ func (s *InboundService) markClientsDisabledInSettings(tx *gorm.DB, inboundID in
 // markClientsDisabledInSettings: flip one email's stored entry back on.
 func (s *InboundService) markClientEnabledInSettings(tx *gorm.DB, inboundID int, email string) error {
 	var ib model.Inbound
-	if err := tx.Model(&model.Inbound{}).Select("settings").Where("id = ?", inboundID).
+	if err := tx.Model(&model.Inbound{}).Select("id", "protocol", "node_id", "settings").Where("id = ?", inboundID).
 		First(&ib).Error; err != nil {
 		return err
+	}
+	if isBloblessInbound(&ib) {
+		return nil
 	}
 	settings := map[string]any{}
 	if err := json.Unmarshal([]byte(ib.Settings), &settings); err != nil {

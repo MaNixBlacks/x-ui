@@ -4,11 +4,9 @@ import { useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { ConfigProvider, Tag, Tooltip, message } from 'antd';
 import {
-  ApartmentOutlined,
   CheckCircleFilled,
   ClockCircleOutlined,
   CloseCircleFilled,
-  CloudServerOutlined,
   ClusterOutlined,
   CodeOutlined,
   CopyOutlined,
@@ -84,7 +82,6 @@ export const PALETTE_KEYWORDS: Record<string, string[]> = {
   '/settings': ['settings', 'config', 'port', 'password', 'ssl', 'telegram'],
   '/xray': ['xray', 'templates', 'balancer', 'dns'],
   '/api-docs': ['api', 'api docs', 'swagger', 'rest api', 'endpoints'],
-  '/sponsors': ['sponsors', 'sponsor', 'partners'],
 };
 
 export default function CommandPalette() {
@@ -418,27 +415,6 @@ export default function CommandPalette() {
         subtitle: t('pages.settings.discordSettings'),
         keywords: ['discord', 'bot', 'channel', 'notifications', 'alerts'],
         icon: <DiscordOutlined aria-hidden />,
-      },
-      {
-        path: '/settings#subscription',
-        title: `${t('menu.settings')} · ${t('pages.settings.subSettings')}`,
-        subtitle: t('pages.settings.subSettings'),
-        keywords: ['subscription', 'subPort', 'subURI', 'subDomain', 'reverse proxy'],
-        icon: <CloudServerOutlined aria-hidden />,
-      },
-      {
-        path: '/settings#subscription-formats',
-        title: `${t('menu.settings')} · ${t('menu.subFormats')}`,
-        subtitle: t('menu.subFormats'),
-        keywords: ['formats', 'clash', 'sing-box', 'v2ray', 'json', 'sub formats'],
-        icon: <CodeOutlined aria-hidden />,
-      },
-      {
-        path: '/settings#subscription-balancers',
-        title: `${t('menu.settings')} · ${t('pages.settings.subBalancers.menu')}`,
-        subtitle: t('pages.settings.subBalancers.menu'),
-        keywords: ['balancers', 'sub balancers', 'balancer nodes'],
-        icon: <ApartmentOutlined aria-hidden />,
       },
       {
         path: '/xray#basic',

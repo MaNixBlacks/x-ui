@@ -20,7 +20,7 @@ const (
 	trafficWriterAccountingAdminBudget = 4
 )
 
-var trafficWriterSubmitTimeout = 5 * time.Second
+var trafficWriterSubmitTimeout = 30 * time.Second
 
 type trafficWriteLane uint8
 

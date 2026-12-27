@@ -851,16 +851,22 @@ func (j *CheckClientIpJob) disconnectClientTemporarily(inbound *model.Inbound, c
 	}
 	defer xrayAPI.Close()
 
-	// Find the client config
+	// Find the client config (O(1) normalized lookup for blobless inbounds; slice fallback for tunnels).
 	var clientConfig map[string]any
 	var reverseClient bool
 	for _, client := range clients {
 		if client.Email == clientEmail {
-			// Convert client to map for API
 			clientBytes, _ := json.Marshal(client)
 			_ = json.Unmarshal(clientBytes, &clientConfig)
 			reverseClient = client.Reverse != nil
 			break
+		}
+	}
+	if clientConfig == nil {
+		if client, found, err := service.LookupClientForInbound(inbound.Id, clientEmail); err == nil && found && client != nil {
+			clientBytes, _ := json.Marshal(client)
+			_ = json.Unmarshal(clientBytes, &clientConfig)
+			reverseClient = client.Reverse != nil
 		}
 	}
 

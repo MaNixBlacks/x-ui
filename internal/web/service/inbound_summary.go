@@ -48,6 +48,16 @@ func (s *InboundService) GetInboundSummaries(ctx context.Context, userID int) ([
 
 	onlineByGUID, activeByGUID := inboundSummaryPresence(settings.guid)
 	onlineSets := make(map[string]map[string]struct{}, len(onlineByGUID))
+	bloblessIDs := make([]int, 0, len(inbounds))
+	for _, ib := range inbounds {
+		if isBloblessInbound(ib) {
+			bloblessIDs = append(bloblessIDs, ib.Id)
+		}
+	}
+	bloblessMembersByInbound, err := loadBloblessSummaryMemberships(db, bloblessIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, ib := range inbounds {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -78,7 +88,11 @@ func (s *InboundService) GetInboundSummaries(ctx context.Context, userID int) ([
 					onlineSets[effectiveGUID] = online
 				}
 			}
-			counts, onlineCount, next := inboundsummary.ObserveIndexed(ib.Enable, inboundSummaryMemberships(ib.Settings), trafficByInbound[ib.Id], online, now.UnixMilli(), settings.expireDiff, settings.trafficDiff)
+			members := inboundSummaryMemberships(ib.Settings)
+			if len(members) == 0 && isBloblessInbound(ib) {
+				members = bloblessMembersByInbound[ib.Id]
+			}
+			counts, onlineCount, next := inboundsummary.ObserveIndexed(ib.Enable, members, trafficByInbound[ib.Id], online, now.UnixMilli(), settings.expireDiff, settings.trafficDiff)
 			row.Counts, row.OnlineAttribution, row.NextRefreshAt = counts, attribution, next
 			if includeOnline {
 				row.Online = new(onlineCount)
@@ -145,6 +159,35 @@ func inboundSummaryTracksClients(protocol model.Protocol) bool {
 	default:
 		return false
 	}
+}
+
+func loadBloblessSummaryMemberships(db *gorm.DB, inboundIDs []int) (map[int][]inboundsummary.Membership, error) {
+	out := make(map[int][]inboundsummary.Membership, len(inboundIDs))
+	if len(inboundIDs) == 0 {
+		return out, nil
+	}
+	type memberRow struct {
+		InboundID int    `gorm:"column:inbound_id"`
+		Email     string `gorm:"column:email"`
+		Enable    bool   `gorm:"column:enable"`
+	}
+	for _, batch := range chunkInts(uniqueInts(inboundIDs), sqlInChunk) {
+		var rows []memberRow
+		if err := db.Table("client_inbounds ci").
+			Select("ci.inbound_id, c.email, c.enable").
+			Joins("JOIN clients c ON c.id = ci.client_id").
+			Where("ci.inbound_id IN ?", batch).
+			Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			out[rows[i].InboundID] = append(out[rows[i].InboundID], inboundsummary.Membership{
+				Email:   rows[i].Email,
+				Enabled: rows[i].Enable,
+			})
+		}
+	}
+	return out, nil
 }
 
 func inboundSummaryMemberships(settings string) []inboundsummary.Membership {

@@ -280,9 +280,17 @@ func (s *ClientService) bulkAttachBatchedNonTunnel(
 		}
 		var prunedOrphans map[int]bool
 		var cErr error
-		idxByID, nextOrphanOffsets, prunedOrphans, cErr = compactAddOrphansBatched(tx, idxByID, locks, targetIDs)
-		if cErr != nil {
-			return cErr
+		nonBloblessTargetIDs := make([]int, 0, len(targetIDs))
+		for _, ibId := range targetIDs {
+			if !isBloblessInbound(inboundsByID[ibId]) {
+				nonBloblessTargetIDs = append(nonBloblessTargetIDs, ibId)
+			}
+		}
+		if len(nonBloblessTargetIDs) > 0 {
+			idxByID, nextOrphanOffsets, prunedOrphans, cErr = compactAddOrphansBatched(tx, idxByID, locks, nonBloblessTargetIDs)
+			if cErr != nil {
+				return cErr
+			}
 		}
 
 		for _, batch := range chunkStrings(emailsForFlow, sqlInChunk) {
@@ -309,6 +317,78 @@ func (s *ClientService) bulkAttachBatchedNonTunnel(
 				continue
 			}
 			idx := idxByID[ibId]
+			if isBloblessInbound(ib) {
+				existingAttached, aErr := bloblessAttachedEmailsInBatch(tx, ib.Id, emailsForFlow)
+				if aErr != nil {
+					return aErr
+				}
+				clientsToAdd := make([]model.Client, 0, len(records))
+				for _, rec := range records {
+					if _, dup := existingAttached[strings.ToLower(rec.Email)]; dup {
+						result.Skipped = append(result.Skipped, rec.Email)
+						continue
+					}
+					client := *rec.ToClient()
+					bindings.prepare(&client)
+					client.ForwardedPorts = nil
+					if flow, hasFlow := flowsByEmail[rec.Email]; hasFlow && flow != "" {
+						client.Flow = flow
+					}
+					client.UpdatedAt = nowMs
+					if err := s.fillProtocolDefaultsWithIdx(&client, ib, idx); err != nil {
+						logAttachError(result, "%s -> inbound %d: %v", rec.Email, ibId, err)
+						continue
+					}
+					propagateMintedRecordCredentials(rec, client)
+					finalClient := clientWithInboundFlowIdx(client, ib, idx)
+					if err := validateClientsRenewal([]model.Client{finalClient}); err != nil {
+						logAttachError(result, "%s -> inbound %d: %v", rec.Email, ibId, err)
+						continue
+					}
+					if err := validateTuicClientEmails(ib.Protocol, []model.Client{finalClient}); err != nil {
+						logAttachError(result, "%s -> inbound %d: %v", rec.Email, ibId, err)
+						continue
+					}
+					if err := validateClientRequiredCredentials(ib.Protocol, finalClient); err != nil {
+						logAttachError(result, "inbound %d: %v", ibId, err)
+						clientsToAdd = nil
+						break
+					}
+					clientsToAdd = append(clientsToAdd, finalClient)
+				}
+				if len(clientsToAdd) == 0 {
+					continue
+				}
+				ssMethod := ""
+				if ib.Protocol == model.Shadowsocks {
+					ssMethod = settingsTopString(ib.Settings, "method")
+				}
+				ibCopy := *ib
+				for i := range clientsToAdd {
+					if _, hasRow := trafficEnableByEmail[clientsToAdd[i].Email]; hasRow {
+						continue
+					}
+					if e := inboundSvc.AddClientStat(tx, ib.Id, &clientsToAdd[i]); e != nil {
+						return e
+					}
+					trafficEnableByEmail[clientsToAdd[i].Email] = clientsToAdd[i].Enable
+				}
+				deltas = append(deltas, inboundClientDelta{
+					inboundId: ib.Id,
+					protocol:  ib.Protocol,
+					nodeID:    ib.NodeID,
+					hasMeta:   true,
+					changed:   clientsToAdd,
+				})
+				plans = append(plans, attachPlan{
+					inbound:      &ibCopy,
+					prevSettings: ib.Settings,
+					newSettings:  ib.Settings,
+					added:        clientsToAdd,
+					ssMethod:     ssMethod,
+				})
+				continue
+			}
 			if idx != nil && idx.canSplice() {
 				clientsToAdd := make([]model.Client, 0, len(records))
 				for _, rec := range records {
@@ -1221,66 +1301,120 @@ func (s *ClientService) bulkAdjustInboundClients(
 	interfaceClients, _ := settings["clients"].([]any)
 	foundEmails := map[string]bool{}
 	changedEntries := make([]any, 0, len(wantedEmails))
+	var changedClients []model.Client
 	flowChanged := false
 	adTagChanged := false
 	hasInboundChanges := false
 	nowMs := time.Now().Unix() * 1000
-	for i, client := range interfaceClients {
-		c, ok := client.(map[string]any)
-		if !ok {
-			continue
+	blobless := isBloblessInbound(oldInbound)
+	if blobless {
+		wantedList := make([]string, 0, len(wantedEmails))
+		for em := range wantedEmails {
+			wantedList = append(wantedList, em)
 		}
-		targetEmail, _ := c["email"].(string)
-		if _, want := wantedEmails[targetEmail]; !want || targetEmail == "" {
-			continue
-		}
-		clientChanged := false
-		entry := plan[targetEmail]
-		if entry.applyExpiry {
-			c["expiryTime"] = entry.newExpiry
-			clientChanged = true
-		}
-		if entry.applyTotal {
-			c["totalGB"] = entry.newTotal
-			clientChanged = true
-		}
-		if flow != "" {
-			if flowEligible {
-				want := ""
-				if flow != bulkFlowClear {
-					want = flow
-				}
-				if cur, _ := c["flow"].(string); cur != want {
-					c["flow"] = want
-					flowChanged = true
-				}
-				res.flowHonored[targetEmail] = true
-				clientChanged = true
-			} else {
-				// Record separately so this never suppresses the expiry/total
-				// write for the same client (see flowIneligible doc).
-				res.flowIneligible[targetEmail] = true
+		matched, mErr := bloblessClientsForInboundBatch(database.GetDB(), inboundId, wantedList)
+		if mErr != nil {
+			for email := range wantedEmails {
+				res.perEmailSkipped[email] = mErr.Error()
 			}
+			return res
 		}
-		if adTag != "" {
-			if oldInbound.Protocol == model.MTProto {
-				if cur, _ := c["adTag"].(string); cur != wantAdTag {
-					c["adTag"] = wantAdTag
-					adTagChanged = true
-				}
-				res.adTagHonored[targetEmail] = true
+		changedClients = make([]model.Client, 0, len(matched))
+		for targetEmail, c := range matched {
+			clientChanged := false
+			entry := plan[targetEmail]
+			if entry.applyExpiry {
+				c.ExpiryTime = entry.newExpiry
 				clientChanged = true
-			} else {
+			}
+			if entry.applyTotal {
+				c.TotalGB = entry.newTotal
+				clientChanged = true
+			}
+			if flow != "" {
+				if flowEligible {
+					want := ""
+					if flow != bulkFlowClear {
+						want = flow
+					}
+					if c.Flow != want {
+						c.Flow = want
+						flowChanged = true
+					}
+					res.flowHonored[targetEmail] = true
+					clientChanged = true
+				} else {
+					res.flowIneligible[targetEmail] = true
+				}
+			}
+			if adTag != "" {
 				res.adTagIneligible[targetEmail] = true
 			}
+			if clientChanged {
+				c.UpdatedAt = nowMs
+				hasInboundChanges = true
+				changedClients = append(changedClients, c)
+			}
+			foundEmails[targetEmail] = true
 		}
-		if clientChanged {
-			c["updated_at"] = nowMs
-			hasInboundChanges = true
-			changedEntries = append(changedEntries, c)
+	} else {
+		for i, client := range interfaceClients {
+			c, ok := client.(map[string]any)
+			if !ok {
+				continue
+			}
+			targetEmail, _ := c["email"].(string)
+			if _, want := wantedEmails[targetEmail]; !want || targetEmail == "" {
+				continue
+			}
+			clientChanged := false
+			entry := plan[targetEmail]
+			if entry.applyExpiry {
+				c["expiryTime"] = entry.newExpiry
+				clientChanged = true
+			}
+			if entry.applyTotal {
+				c["totalGB"] = entry.newTotal
+				clientChanged = true
+			}
+			if flow != "" {
+				if flowEligible {
+					want := ""
+					if flow != bulkFlowClear {
+						want = flow
+					}
+					if cur, _ := c["flow"].(string); cur != want {
+						c["flow"] = want
+						flowChanged = true
+					}
+					res.flowHonored[targetEmail] = true
+					clientChanged = true
+				} else {
+					// Record separately so this never suppresses the expiry/total
+					// write for the same client (see flowIneligible doc).
+					res.flowIneligible[targetEmail] = true
+				}
+			}
+			if adTag != "" {
+				if oldInbound.Protocol == model.MTProto {
+					if cur, _ := c["adTag"].(string); cur != wantAdTag {
+						c["adTag"] = wantAdTag
+						adTagChanged = true
+					}
+					res.adTagHonored[targetEmail] = true
+					clientChanged = true
+				} else {
+					res.adTagIneligible[targetEmail] = true
+				}
+			}
+			if clientChanged {
+				c["updated_at"] = nowMs
+				hasInboundChanges = true
+				changedEntries = append(changedEntries, c)
+			}
+			interfaceClients[i] = c
+			foundEmails[targetEmail] = true
 		}
-		interfaceClients[i] = c
-		foundEmails[targetEmail] = true
 	}
 
 	for email := range wantedEmails {
@@ -1293,23 +1427,25 @@ func (s *ClientService) bulkAdjustInboundClients(
 		return res
 	}
 
-	settings["clients"] = interfaceClients
-	newSettings, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		for email := range foundEmails {
-			res.perEmailSkipped[email] = err.Error()
-		}
-		return res
-	}
 	prevSettings := oldInbound.Settings
-	oldInbound.Settings = string(newSettings)
-
-	changedClients, err := settingsEntriesToClients(changedEntries)
-	if err != nil {
-		for email := range foundEmails {
-			res.perEmailSkipped[email] = err.Error()
+	if !blobless {
+		settings["clients"] = interfaceClients
+		newSettings, err := json.MarshalIndent(settings, "", "  ")
+		if err != nil {
+			for email := range foundEmails {
+				res.perEmailSkipped[email] = err.Error()
+			}
+			return res
 		}
-		return res
+		oldInbound.Settings = string(newSettings)
+
+		changedClients, err = settingsEntriesToClients(changedEntries)
+		if err != nil {
+			for email := range foundEmails {
+				res.perEmailSkipped[email] = err.Error()
+			}
+			return res
+		}
 	}
 
 	// A flow change rewrites the user's xray config, which the lightweight
@@ -1342,8 +1478,10 @@ func (s *ClientService) bulkAdjustInboundClients(
 				return errGroupAdjustLimitsChanged
 			}
 		}
-		if err := commitInboundClientSettings(tx, oldInbound, prevSettings); err != nil {
-			return err
+		if !blobless {
+			if err := commitInboundClientSettings(tx, oldInbound, prevSettings); err != nil {
+				return err
+			}
 		}
 		if err := s.ApplyInboundClientDelta(tx, inboundId, changedClients, nil); err != nil {
 			return err
@@ -1720,9 +1858,30 @@ func (s *ClientService) bulkCreate(inboundSvc *InboundService, payloads []Client
 			}
 			var prunedOrphans map[int]bool
 			var cErr error
-			idxByID, nextOrphanOffsets, prunedOrphans, cErr = compactAddOrphansBatched(tx, idxByID, locks, allInboundIDs)
-			if cErr != nil {
-				return cErr
+			nonBloblessAllIDs := make([]int, 0, len(allInboundIDs))
+			bloblessAttachedByIb := make(map[int]map[string]struct{})
+			candEmails := make([]string, 0, len(prep))
+			for idx := range prep {
+				if !txFailed[idx] && txClients[idx].Email != "" {
+					candEmails = append(candEmails, txClients[idx].Email)
+				}
+			}
+			for _, ibId := range allInboundIDs {
+				if isBloblessInbound(inboundsByID[ibId]) {
+					attached, aErr := bloblessAttachedEmailsInBatch(tx, ibId, candEmails)
+					if aErr != nil {
+						return aErr
+					}
+					bloblessAttachedByIb[ibId] = attached
+				} else {
+					nonBloblessAllIDs = append(nonBloblessAllIDs, ibId)
+				}
+			}
+			if len(nonBloblessAllIDs) > 0 {
+				idxByID, nextOrphanOffsets, prunedOrphans, cErr = compactAddOrphansBatched(tx, idxByID, locks, nonBloblessAllIDs)
+				if cErr != nil {
+					return cErr
+				}
 			}
 
 			nowMs := time.Now().UnixMilli()
@@ -1819,6 +1978,47 @@ func (s *ClientService) bulkCreate(inboundSvc *InboundService, payloads []Client
 						break
 					}
 					propagateMintedCredentials(&candidate, clientForInbound)
+
+					if isBloblessInbound(ib) {
+						attachedSet := bloblessAttachedByIb[ibId]
+						if _, exists := attachedSet[le]; exists {
+							if txReused[idx] {
+								continue
+							}
+							failClient(common.NewError("Duplicate email:", clientForInbound.Email))
+							clientOK = false
+							break
+						}
+						c := clientWithInboundFlowIdx(clientForInbound, ib, fIdx)
+						if err := validateTuicClientEmails(ib.Protocol, []model.Client{c}); err != nil {
+							failClient(err)
+							clientOK = false
+							break
+						}
+						if err := validateClientRequiredCredentials(ib.Protocol, c); err != nil {
+							failClient(err)
+							clientOK = false
+							break
+						}
+						if c.CreatedAt == 0 {
+							c.CreatedAt = nowMs
+						}
+						c.UpdatedAt = nowMs
+						if strings.TrimSpace(c.SubID) == "" {
+							c.SubID = random.NumLower(16)
+						}
+						if attachedSet == nil {
+							attachedSet = make(map[string]struct{})
+							bloblessAttachedByIb[ibId] = attachedSet
+						}
+						attachedSet[le] = struct{}{}
+						staged = append(staged, stagedInboundItem{
+							ibId:     ibId,
+							client:   c,
+							isSplice: true,
+						})
+						continue
+					}
 
 					if !isTunnel && fIdx != nil && fIdx.canSplice() {
 						if fIdx.hasFoldEmail(clientForInbound.Email) {
@@ -2053,6 +2253,39 @@ func (s *ClientService) bulkCreate(inboundSvc *InboundService, payloads []Client
 					continue
 				}
 				writtenInbounds[ibId] = struct{}{}
+
+				if isBloblessInbound(ib) {
+					ssMethod := ""
+					if ib.Protocol == model.Shadowsocks {
+						ssMethod = settingsTopString(ib.Settings, "method")
+					}
+					ibCopy := *ib
+					for i := range batchClients {
+						if statAdded[batchClients[i].Email] {
+							continue
+						}
+						if e := inboundSvc.AddClientStat(tx, ib.Id, &batchClients[i]); e != nil {
+							return e
+						}
+						statAdded[batchClients[i].Email] = true
+					}
+					deltas = append(deltas, inboundClientDelta{
+						inboundId: ib.Id,
+						protocol:  ib.Protocol,
+						nodeID:    ib.NodeID,
+						hasMeta:   true,
+						changed:   batchClients,
+					})
+					txPlans = append(txPlans, bulkCreatePlan{
+						inbound:      &ibCopy,
+						prevSettings: ib.Settings,
+						newSettings:  ib.Settings,
+						clients:      batchClients,
+						prepIdxs:     batchIdxs,
+						ssMethod:     ssMethod,
+					})
+					continue
+				}
 
 				isTunnel := ib.Protocol == model.WireGuard || ib.Protocol == model.AmneziaWG
 				fIdx := idxByID[ibId]
@@ -2731,6 +2964,67 @@ func (s *ClientService) bulkSetEnableBatchedLocal(
 			)
 
 			idx := idxMap[ibId]
+			if isBloblessInbound(oldInbound) {
+				if oldInbound.Protocol == model.Shadowsocks {
+					cipher = settingsTopString(oldInbound.Settings, "method")
+				}
+				matched, mErr := bloblessClientsForInboundBatch(tx, oldInbound.Id, ibEmails)
+				if mErr != nil {
+					for _, e := range ibEmails {
+						if _, already := skippedReasons[e]; !already {
+							skippedReasons[e] = mErr.Error()
+						}
+					}
+					continue
+				}
+				seenInIb := make(map[string]struct{}, len(ibEmails))
+				for _, email := range ibEmails {
+					if email == "" {
+						if _, already := skippedReasons[email]; !already {
+							skippedReasons[email] = "Client Not Found In Inbound"
+						}
+						continue
+					}
+					if _, dup := seenInIb[email]; dup {
+						continue
+					}
+					seenInIb[email] = struct{}{}
+					c, ok := matched[email]
+					if !ok {
+						if _, already := skippedReasons[email]; !already {
+							skippedReasons[email] = "Client Not Found In Inbound"
+						}
+						continue
+					}
+					if c.Enable == enable {
+						continue
+					}
+					wasEnable := c.Enable
+					c.Enable = enable
+					c.UpdatedAt = nowMs
+					changed = append(changed, changedClient{email: email, wasEnable: wasEnable, client: c})
+					changedModels = append(changedModels, c)
+				}
+				if len(changed) == 0 {
+					continue
+				}
+				deltas = append(deltas, inboundClientDelta{
+					inboundId: oldInbound.Id,
+					protocol:  oldInbound.Protocol,
+					nodeID:    oldInbound.NodeID,
+					hasMeta:   true,
+					changed:   changedModels,
+				})
+				ibCopy := *oldInbound
+				enablePlans = append(enablePlans, enableInboundPlan{
+					inbound:      &ibCopy,
+					prevSettings: oldInbound.Settings,
+					newSettings:  oldInbound.Settings,
+					cipher:       cipher,
+					changed:      changed,
+				})
+				continue
+			}
 			if idx != nil && idx.canSplice() {
 				if oldInbound.Protocol == model.Shadowsocks {
 					cipher = idx.topMethod
@@ -3099,33 +3393,51 @@ func (s *ClientService) bulkSetEnableInboundClients(inboundSvc *InboundService, 
 	nowMs := time.Now().UnixMilli()
 
 	interfaceClients, _ := settings["clients"].([]any)
-	for i, c := range interfaceClients {
-		entry, ok := c.(map[string]any)
-		if !ok {
-			continue
+	blobless := isBloblessInbound(oldInbound)
+	if blobless {
+		matched, mErr := bloblessClientsForInboundBatch(database.GetDB(), inboundId, emails)
+		if mErr != nil {
+			for _, e := range emails {
+				res.perEmailSkipped[e] = mErr.Error()
+			}
+			return res
 		}
-		email, _ := entry["email"].(string)
-		if _, want := wanted[email]; !want || email == "" {
-			continue
+		for email, c := range matched {
+			found[email] = true
+			if c.Enable == enable {
+				continue
+			}
+			prev := c.Enable
+			c.Enable = enable
+			c.UpdatedAt = nowMs
+			changed = append(changed, changedClient{email: email, wasEnable: prev, client: c})
 		}
-		found[email] = true
-		prev, _ := entry["enable"].(bool)
-		if prev == enable {
-			continue
+	} else {
+		for i, c := range interfaceClients {
+			entry, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			email, _ := entry["email"].(string)
+			if _, want := wanted[email]; !want || email == "" {
+				continue
+			}
+			found[email] = true
+			prev, _ := entry["enable"].(bool)
+			if prev == enable {
+				continue
+			}
+			entry["enable"] = enable
+			entry["updated_at"] = nowMs
+			interfaceClients[i] = entry
+			var parsed model.Client
+			if b, mErr := json.Marshal(entry); mErr == nil {
+				_ = json.Unmarshal(b, &parsed)
+			}
+			parsed.Email = email
+			parsed.Enable = enable
+			changed = append(changed, changedClient{email: email, wasEnable: prev, client: parsed})
 		}
-		entry["enable"] = enable
-		entry["updated_at"] = nowMs
-		interfaceClients[i] = entry
-		// Build the pushed client from the inbound JSON (the per-inbound source of
-		// truth), so a remote UpdateUser carries every field and never zeroes
-		// subId/totalGB/expiry from drifting ClientRecord columns (#4628/#4792).
-		var parsed model.Client
-		if b, mErr := json.Marshal(entry); mErr == nil {
-			_ = json.Unmarshal(b, &parsed)
-		}
-		parsed.Email = email
-		parsed.Enable = enable
-		changed = append(changed, changedClient{email: email, wasEnable: prev, client: parsed})
 	}
 
 	for email := range wanted {
@@ -3138,16 +3450,18 @@ func (s *ClientService) bulkSetEnableInboundClients(inboundSvc *InboundService, 
 		return res
 	}
 
-	settings["clients"] = interfaceClients
-	newSettings, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		for _, ch := range changed {
-			res.perEmailSkipped[ch.email] = err.Error()
-		}
-		return res
-	}
 	prevSettings := oldInbound.Settings
-	oldInbound.Settings = string(newSettings)
+	if !blobless {
+		settings["clients"] = interfaceClients
+		newSettings, err := json.MarshalIndent(settings, "", "  ")
+		if err != nil {
+			for _, ch := range changed {
+				res.perEmailSkipped[ch.email] = err.Error()
+			}
+			return res
+		}
+		oldInbound.Settings = string(newSettings)
+	}
 
 	rt, push, _, perr := inboundSvc.nodePushPlan(oldInbound)
 	if perr != nil {
@@ -3169,8 +3483,10 @@ func (s *ClientService) bulkSetEnableInboundClients(inboundSvc *InboundService, 
 		if _, err := scope.inboundRecords(tx, inboundId, emails); err != nil {
 			return err
 		}
-		if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
-			return e
+		if !blobless {
+			if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
+				return e
+			}
 		}
 		if err := s.ApplyInboundClientDelta(tx, inboundId, changedClients, nil); err != nil {
 			return err

@@ -1066,6 +1066,8 @@ install_postgres_local() {
     pg_ensure_hba_password_auth "${pg_db}" \
         || echo -e "${yellow}Warning: could not update pg_hba.conf; PostgreSQL may reject the panel's TCP login (ident auth).${plain}" >&2
 
+    tune_postgres_local || true
+
     local pg_pass_enc
     pg_pass_enc=$(printf '%s' "${pg_pass}" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/@/%40/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/#/%23/g')
 
@@ -1089,6 +1091,80 @@ EOF
 
     echo "postgres://${pg_user}:${pg_pass_enc}@${pg_host}:${pg_port}/${pg_db}?sslmode=disable"
     return 0
+}
+
+tune_postgres_local() {
+    command -v psql > /dev/null 2>&1 || return 0
+    local pg_conf
+    pg_conf=$(sudo -u postgres psql -tAc 'SHOW config_file' 2> /dev/null | tr -d '[:space:]')
+    [[ -n "$pg_conf" && -f "$pg_conf" ]] || return 0
+    local pg_dir conf_d dropin
+    pg_dir="$(dirname "$pg_conf")"
+    conf_d="${pg_dir}/conf.d"
+    mkdir -p "$conf_d"
+    dropin="${conf_d}/99-xui-tuning.conf"
+
+    local mem_mb
+    mem_mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2> /dev/null || echo 2048)
+    [[ "$mem_mb" =~ ^[0-9]+$ && "$mem_mb" -gt 0 ]] || mem_mb=2048
+
+    local shared_mb=$((mem_mb / 4))
+    (( shared_mb < 256 )) && shared_mb=256
+    (( shared_mb > 4096 )) && shared_mb=4096
+
+    local eff_mb=$((mem_mb * 60 / 100))
+    (( eff_mb < 512 )) && eff_mb=512
+    (( eff_mb > 16384 )) && eff_mb=16384
+
+    local work_mb=16
+    (( mem_mb >= 8192 )) && work_mb=32
+    local maint_mb=256
+    (( mem_mb >= 8192 )) && maint_mb=512
+
+    cat > "$dropin" << EOF
+# Managed by MaNixBlacks/x-ui — tuned for 100k-200k VPN clients
+max_connections = 100
+shared_buffers = ${shared_mb}MB
+effective_cache_size = ${eff_mb}MB
+work_mem = ${work_mb}MB
+maintenance_work_mem = ${maint_mb}MB
+synchronous_commit = off
+wal_compression = on
+checkpoint_completion_target = 0.9
+max_wal_size = 2GB
+min_wal_size = 512MB
+random_page_cost = 1.1
+autovacuum_max_workers = 4
+autovacuum_naptime = 15s
+autovacuum_vacuum_cost_limit = 1000
+EOF
+    chmod 644 "$dropin"
+    chown postgres:postgres "$dropin" 2> /dev/null || true
+
+    if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\.d'" "$pg_conf"; then
+        printf "\ninclude_dir = 'conf.d'\n" >> "$pg_conf"
+    fi
+
+    if command -v systemctl > /dev/null 2>&1; then
+        local pg_svc=""
+        for cand in postgresql postgresql-18 postgresql-17 postgresql-16 postgresql-15 postgresql-14; do
+            if systemctl is-active --quiet "$cand" 2> /dev/null; then
+                pg_svc="$cand"
+                break
+            fi
+        done
+        if [[ -n "$pg_svc" ]]; then
+            systemctl restart "$pg_svc" >&2 || systemctl reload "$pg_svc" >&2 || true
+        fi
+    elif command -v rc-service > /dev/null 2>&1; then
+        rc-service postgresql restart >&2 || true
+    fi
+    local i
+    for ((i = 0; i < 30; i++)); do
+        sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
+        sleep 1
+    done
+    echo -e "${green}PostgreSQL tuned for high client counts (${dropin}, shared_buffers=${shared_mb}MB, synchronous_commit=off).${plain}" >&2
 }
 
 ensure_pg_client() {
@@ -1804,24 +1880,13 @@ config_after_install() {
             local config_password="${XUI_PASSWORD:-$(gen_random_string 10)}"
             local config_port=""
 
-            local db_label="SQLite (/etc/x-ui/x-ui.db)"
+            local db_label="PostgreSQL"
+            local db_choice="2"
             echo ""
             echo -e "${green}═══════════════════════════════════════════${plain}"
-            echo -e "${green}     Database Selection                    ${plain}"
+            echo -e "${green}     Database Setup (PostgreSQL)           ${plain}"
             echo -e "${green}═══════════════════════════════════════════${plain}"
-            echo -e "  1) SQLite     (default — recommended for < 500 clients)"
-            echo -e "  2) PostgreSQL (recommended for high client counts / many nodes)"
-            if [[ "$NONINTERACTIVE" == "1" ]]; then
-                if [[ "${XUI_DB_TYPE:-sqlite}" == "postgres" ]]; then
-                    db_choice="2"
-                else
-                    db_choice="1"
-                fi
-            else
-                read -rp "Choose [1]: " db_choice
-                db_choice="${db_choice:-1}"
-            fi
-            if [[ "$db_choice" == "2" ]]; then
+            if true; then
                 local xui_env_file
                 xui_env_file=$(xui_env_file_path)
 
@@ -1829,12 +1894,12 @@ config_after_install() {
                 local pg_mode=""
                 local pg_local_installed=0
                 while [[ -z "$xui_dsn" ]]; do
+                    if [[ -n "${XUI_DB_DSN:-}" ]]; then
+                        xui_dsn="${XUI_DB_DSN}"
+                        db_label="PostgreSQL (external)"
+                        break
+                    fi
                     if [[ "$NONINTERACTIVE" == "1" ]]; then
-                        if [[ -n "${XUI_DB_DSN:-}" ]]; then
-                            xui_dsn="${XUI_DB_DSN}"
-                            db_label="PostgreSQL (external)"
-                            break
-                        fi
                         echo -e "${yellow}Installing PostgreSQL locally (non-interactive)...${plain}"
                         local pg_cred_file
                         pg_cred_file=$(mktemp 2> /dev/null) || pg_cred_file=$(mktemp -t x-ui-pg-creds.XXXXXXXX)
@@ -1850,61 +1915,47 @@ config_after_install() {
                         fi
                         rm -f "${pg_cred_file}"
                         echo -e "${red}PostgreSQL installation failed in non-interactive mode; aborting.${plain}"
-                        echo -e "${yellow}Set XUI_DB_DSN to use an existing server, or XUI_DB_TYPE=sqlite.${plain}"
+                        echo -e "${yellow}Set XUI_DB_DSN to use an existing PostgreSQL server.${plain}"
                         exit 1
                     fi
-                    echo ""
-                    echo -e "  1) Install PostgreSQL locally and create a dedicated user/db (recommended)"
-                    echo -e "  2) Use an existing PostgreSQL server (enter DSN)"
-                    read -rp "Choose [1]: " pg_mode
-                    pg_mode="${pg_mode:-1}"
-                    if [[ "$pg_mode" == "2" ]]; then
-                        while [[ -z "$xui_dsn" ]]; do
-                            read -rp "Enter PostgreSQL DSN (postgres://user:pass@host:port/dbname?sslmode=disable): " xui_dsn
-                            xui_dsn="${xui_dsn// /}"
-                        done
-                        db_label="PostgreSQL (external)"
+                    echo -e "${yellow}Installing and tuning PostgreSQL locally for high-scale operation...${plain}"
+                    local pg_cred_file
+                    pg_cred_file=$(mktemp 2> /dev/null) || pg_cred_file=$(mktemp -t x-ui-pg-creds.XXXXXXXX)
+                    if [[ -z "${pg_cred_file}" ]]; then
+                        echo -e "${red}Failed to create temporary credentials file.${plain}"
+                        exit 1
+                    fi
+                    if xui_dsn=$(PG_CRED_FILE="${pg_cred_file}" install_postgres_local); then
+                        pg_local_installed=1
+                        if [[ -r "${pg_cred_file}" ]]; then
+                            # shellcheck disable=SC1090
+                            source "${pg_cred_file}"
+                        fi
+                        rm -f "${pg_cred_file}"
+                        db_label="PostgreSQL (${PG_USER}@${PG_HOST}:${PG_PORT}/${PG_DB})"
                     else
-                        echo -e "${yellow}Installing PostgreSQL — this may take a moment...${plain}"
-                        local pg_cred_file
-                        pg_cred_file=$(mktemp 2> /dev/null) || pg_cred_file=$(mktemp -t x-ui-pg-creds.XXXXXXXX)
-                        if [[ -z "${pg_cred_file}" ]]; then
-                            echo -e "${red}Failed to create temporary credentials file.${plain}"
-                            xui_dsn=""
-                            continue
-                        fi
-                        if xui_dsn=$(PG_CRED_FILE="${pg_cred_file}" install_postgres_local); then
-                            pg_local_installed=1
-                            if [[ -r "${pg_cred_file}" ]]; then
-                                # shellcheck disable=SC1090
-                                source "${pg_cred_file}"
-                            fi
-                            rm -f "${pg_cred_file}"
-                            db_label="PostgreSQL (${PG_USER}@${PG_HOST}:${PG_PORT}/${PG_DB})"
-                        else
-                            rm -f "${pg_cred_file}"
-                            echo ""
-                            echo -e "${red}PostgreSQL installation failed.${plain}"
-                            echo -e "  1) Retry local install"
-                            echo -e "  2) Enter an external DSN instead"
-                            echo -e "  3) Abort install"
-                            echo -e "  4) Fall back to SQLite"
-                            read -rp "Choose [1]: " pg_fail
-                            pg_fail="${pg_fail:-1}"
-                            case "$pg_fail" in
-                                2) pg_mode="2" ;;
-                                3)
-                                    echo -e "${red}Install aborted.${plain}"
-                                    exit 1
-                                    ;;
-                                4)
-                                    db_choice="1"
-                                    xui_dsn=""
-                                    break
-                                    ;;
-                                *) xui_dsn="" ;;
-                            esac
-                        fi
+                        rm -f "${pg_cred_file}"
+                        echo ""
+                        echo -e "${red}Local PostgreSQL installation failed.${plain}"
+                        echo -e "  1) Retry local PostgreSQL install"
+                        echo -e "  2) Enter an external PostgreSQL DSN"
+                        echo -e "  3) Abort install"
+                        read -rp "Choose [1]: " pg_fail
+                        pg_fail="${pg_fail:-1}"
+                        case "$pg_fail" in
+                            2)
+                                while [[ -z "$xui_dsn" ]]; do
+                                    read -rp "Enter PostgreSQL DSN (postgres://user:pass@host:port/dbname?sslmode=disable): " xui_dsn
+                                    xui_dsn="${xui_dsn// /}"
+                                done
+                                db_label="PostgreSQL (external)"
+                                ;;
+                            3)
+                                echo -e "${red}Install aborted.${plain}"
+                                exit 1
+                                ;;
+                            *) xui_dsn="" ;;
+                        esac
                     fi
                 done
                 if [[ -n "$xui_dsn" ]]; then

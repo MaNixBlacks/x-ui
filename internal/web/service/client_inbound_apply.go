@@ -288,7 +288,25 @@ func (s *ClientService) delInboundClients(inboundSvc *InboundService, inboundId 
 	db := database.GetDB()
 	var removed []removedClient
 	var newSettingsStr string
-	if fastRaw, fastRemoved, ok := removeClientsFast(db, inboundId, oldInbound.Settings, wanted); ok {
+	blobless := isBloblessInbound(oldInbound)
+	if blobless {
+		wantedList := make([]string, 0, len(wanted))
+		for em := range wanted {
+			wantedList = append(wantedList, em)
+		}
+		matched, bErr := bloblessClientsForInboundBatch(db, inboundId, wantedList)
+		if bErr != nil {
+			return false, bErr
+		}
+		if len(matched) == 0 {
+			return false, nil
+		}
+		removed = make([]removedClient, 0, len(matched))
+		for _, c := range matched {
+			removed = append(removed, removedClient{email: c.Email, needApiDel: c.Enable})
+		}
+		newSettingsStr = oldInbound.Settings
+	} else if fastRaw, fastRemoved, ok := removeClientsFast(db, inboundId, oldInbound.Settings, wanted); ok {
 		if len(fastRemoved) == 0 {
 			return false, nil
 		}
@@ -401,8 +419,10 @@ func (s *ClientService) delInboundClients(inboundSvc *InboundService, inboundId 
 		if e := inboundSvc.delClientIPsByEmails(tx, purgeIPs); e != nil {
 			return e
 		}
-		if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
-			return e
+		if !blobless {
+			if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
+				return e
+			}
 		}
 		detached := make([]string, 0, len(targets))
 		for _, t := range targets {
@@ -558,12 +578,16 @@ func (s *ClientService) addInboundClient(inboundSvc *InboundService, data *model
 	if err := validateVlessTestseed(string(oldInbound.Protocol), data.Settings); err != nil {
 		return false, err
 	}
-	existingClients, err := inboundSvc.GetClients(oldInbound)
-	if err != nil {
-		return false, err
-	}
-	if err := validateClientsKeepAliveAgainstExisting(oldInbound.Protocol, clients, existingClients); err != nil {
-		return false, err
+	blobless := isBloblessInbound(oldInbound)
+	var existingClients []model.Client
+	if !blobless {
+		existingClients, err = inboundSvc.GetClients(oldInbound)
+		if err != nil {
+			return false, err
+		}
+		if err := validateClientsKeepAliveAgainstExisting(oldInbound.Protocol, clients, existingClients); err != nil {
+			return false, err
+		}
 	}
 
 	var settings map[string]any
@@ -615,7 +639,38 @@ func (s *ClientService) addInboundClient(inboundSvc *InboundService, data *model
 	// same email inside a single settings array (#5770). clients and
 	// interfaceClients are parsed from the same data.Settings array, so they
 	// stay index-aligned while filtering.
-	if len(existingClients) > 0 && len(clients) > 0 {
+	if blobless && len(clients) > 0 {
+		inEmails := make([]string, 0, len(clients))
+		for _, c := range clients {
+			if c.Email != "" {
+				inEmails = append(inEmails, c.Email)
+			}
+		}
+		existingEmails, aErr := bloblessAttachedEmailsInBatch(database.GetDB(), oldInbound.Id, inEmails)
+		if aErr != nil {
+			return false, aErr
+		}
+		if len(existingEmails) > 0 {
+			keptClients := make([]model.Client, 0, len(clients))
+			keptWire := make([]any, 0, len(interfaceClients))
+			for i, c := range clients {
+				if c.Email != "" {
+					if _, dup := existingEmails[strings.ToLower(c.Email)]; dup {
+						continue
+					}
+				}
+				keptClients = append(keptClients, c)
+				if i < len(interfaceClients) {
+					keptWire = append(keptWire, interfaceClients[i])
+				}
+			}
+			if len(keptClients) == 0 {
+				return false, nil
+			}
+			clients = keptClients
+			interfaceClients = keptWire
+		}
+	} else if len(existingClients) > 0 && len(clients) > 0 {
 		existingEmails := make(map[string]struct{}, len(existingClients))
 		for _, c := range existingClients {
 			if c.Email != "" {
@@ -688,25 +743,31 @@ func (s *ClientService) addInboundClient(inboundSvc *InboundService, data *model
 	}
 
 	var oldSettings map[string]any
-	err = json.Unmarshal([]byte(oldInbound.Settings), &oldSettings)
-	if err != nil {
-		return false, err
-	}
-
-	if oldInbound.Protocol == model.Shadowsocks {
-		applyShadowsocksClientMethod(interfaceClients, oldSettings)
-	}
-
-	oldClients, _ := oldSettings["clients"].([]any)
-	oldSettings["clients"] = append(oldClients, interfaceClients...)
-
-	newSettings, err := json.MarshalIndent(oldSettings, "", "  ")
-	if err != nil {
-		return false, err
-	}
-
+	var oldClients []any
+	var newSettings []byte
 	prevSettings := oldInbound.Settings
-	oldInbound.Settings = string(newSettings)
+	if !blobless {
+		err = json.Unmarshal([]byte(oldInbound.Settings), &oldSettings)
+		if err != nil {
+			return false, err
+		}
+
+		if oldInbound.Protocol == model.Shadowsocks {
+			applyShadowsocksClientMethod(interfaceClients, oldSettings)
+		}
+
+		oldClients, _ = oldSettings["clients"].([]any)
+		oldSettings["clients"] = append(oldClients, interfaceClients...)
+
+		newSettings, err = json.MarshalIndent(oldSettings, "", "  ")
+		if err != nil {
+			return false, err
+		}
+
+		oldInbound.Settings = string(newSettings)
+	} else {
+		newSettings = []byte(oldInbound.Settings)
+	}
 
 	// From the stamped wire entries, not from clients: created_at / updated_at /
 	// subId are written onto interfaceClients above, after clients was parsed.
@@ -755,20 +816,22 @@ func (s *ClientService) addInboundClient(inboundSvc *InboundService, data *model
 				}
 			}
 		}
-		// Confirm absence in the writer so an earlier committed re-add survives.
-		compacted, next, err := compactAddOrphans(tx, oldClients, mutation.lock.orphanOffset)
-		if err != nil {
-			return err
-		}
-		nextOrphanOffset = next
-		if len(compacted) != len(oldClients) {
-			oldSettings["clients"] = append(compacted, interfaceClients...)
-			repaired, err := json.MarshalIndent(oldSettings, "", "  ")
+		if !blobless {
+			// Confirm absence in the writer so an earlier committed re-add survives.
+			compacted, next, err := compactAddOrphans(tx, oldClients, mutation.lock.orphanOffset)
 			if err != nil {
 				return err
 			}
-			oldInbound.Settings = string(repaired)
-			prunedOrphans = true
+			nextOrphanOffset = next
+			if len(compacted) != len(oldClients) {
+				oldSettings["clients"] = append(compacted, interfaceClients...)
+				repaired, err := json.MarshalIndent(oldSettings, "", "  ")
+				if err != nil {
+					return err
+				}
+				oldInbound.Settings = string(repaired)
+				prunedOrphans = true
+			}
 		}
 		for i := range clients {
 			if len(clients[i].Email) == 0 {
@@ -778,8 +841,10 @@ func (s *ClientService) addInboundClient(inboundSvc *InboundService, data *model
 				return e
 			}
 		}
-		if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
-			return e
+		if !blobless {
+			if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
+				return e
+			}
 		}
 		if err := s.ApplyInboundClientDelta(tx, oldInbound.Id, addedClients, nil); err != nil {
 			return err
@@ -814,7 +879,11 @@ func (s *ClientService) addInboundClient(inboundSvc *InboundService, data *model
 		} else {
 			cipher := ""
 			if oldInbound.Protocol == model.Shadowsocks {
-				cipher, _ = oldSettings["method"].(string)
+				if blobless {
+					cipher = settingsTopString(oldInbound.Settings, "method")
+				} else {
+					cipher, _ = oldSettings["method"].(string)
+				}
 			}
 			addOps := make([]runtime.UserAddOp, 0, len(clients))
 			for i := range clients {
@@ -917,17 +986,39 @@ func (s *ClientService) updateInboundClient(inboundSvc *InboundService, data *mo
 		return false, err
 	}
 
-	oldClients, err := inboundSvc.GetClients(oldInbound)
-	if err != nil {
-		return false, err
-	}
-	for i, client := range clients {
-		identityEmail := client.Email
-		if i == 0 {
-			identityEmail = oldEmail
+	blobless := isBloblessInbound(oldInbound)
+	var oldClients []model.Client
+	clientIndex := -1
+	if blobless {
+		oldC, found, bErr := bloblessClientForInbound(database.GetDB(), oldInbound.Id, oldEmail)
+		if bErr != nil {
+			return false, bErr
 		}
-		if err := validateClientKeepAliveAgainstExisting(oldInbound.Protocol, client, oldClients, identityEmail); err != nil {
-			return false, fmt.Errorf("client %q: %w", client.Email, err)
+		if found && oldC != nil {
+			oldEmail = oldC.Email
+			oldClients = []model.Client{*oldC}
+			clientIndex = 0
+		}
+	} else {
+		oldClients, err = inboundSvc.GetClients(oldInbound)
+		if err != nil {
+			return false, err
+		}
+		for i, client := range clients {
+			identityEmail := client.Email
+			if i == 0 {
+				identityEmail = oldEmail
+			}
+			if err := validateClientKeepAliveAgainstExisting(oldInbound.Protocol, client, oldClients, identityEmail); err != nil {
+				return false, fmt.Errorf("client %q: %w", client.Email, err)
+			}
+		}
+		for index, oldClient := range oldClients {
+			if strings.EqualFold(oldClient.Email, oldEmail) {
+				oldEmail = oldClient.Email
+				clientIndex = index
+				break
+			}
 		}
 	}
 
@@ -945,18 +1036,6 @@ func (s *ClientService) updateInboundClient(inboundSvc *InboundService, data *mo
 		newClientId = clients[0].Email
 	default:
 		newClientId = clients[0].ID
-	}
-
-	// Locate the client to replace by email — the client's stable identity.
-	// Credentials (uuid/password/auth) can drift from the inbound JSON, so they
-	// are never used for matching.
-	clientIndex := -1
-	for index, oldClient := range oldClients {
-		if strings.EqualFold(oldClient.Email, oldEmail) {
-			oldEmail = oldClient.Email
-			clientIndex = index
-			break
-		}
 	}
 
 	if newClientId == "" || clientIndex == -1 {
@@ -1059,108 +1138,138 @@ func (s *ClientService) updateInboundClient(inboundSvc *InboundService, data *mo
 	}
 
 	var oldSettings map[string]any
-	err = json.Unmarshal([]byte(oldInbound.Settings), &oldSettings)
-	if err != nil {
-		return false, err
-	}
-	settingsClients, _ := oldSettings["clients"].([]any)
-	var preservedCreated any
-	var preservedSubID string
-	var oldClientMap map[string]any
-	if clientIndex >= 0 && clientIndex < len(settingsClients) {
-		if oldMap, ok := settingsClients[clientIndex].(map[string]any); ok {
-			oldClientMap = oldMap
-			if v, ok2 := oldMap["created_at"]; ok2 {
-				preservedCreated = v
-			}
-			preservedSubID, _ = oldMap["subId"].(string)
-		}
-	}
-	if oldInbound.Protocol == model.Shadowsocks {
-		applyShadowsocksClientMethod(interfaceClients, oldSettings)
-	}
-	if len(interfaceClients) > 0 {
-		if newMap, ok := interfaceClients[0].(map[string]any); ok {
-			if preservedCreated == nil {
-				preservedCreated = time.Now().Unix() * 1000
-			}
-			newMap["created_at"] = preservedCreated
-			newSub, _ := newMap["subId"].(string)
-			if strings.TrimSpace(newSub) == "" {
-				if strings.TrimSpace(preservedSubID) != "" {
-					newMap["subId"] = preservedSubID
-				} else {
-					newMap["subId"] = random.NumLower(16)
-				}
-			}
-			if v, ok2 := newMap["subId"].(string); ok2 {
-				clients[0].SubID = v
-			}
-			if oldInbound.Protocol == model.WireGuard || oldInbound.Protocol == model.AmneziaWG {
-				newMap["privateKey"] = clients[0].PrivateKey
-				newMap["publicKey"] = clients[0].PublicKey
-				newMap["allowedIPs"] = clients[0].AllowedIPs
-				if oldInbound.Protocol == model.WireGuard {
-					newMap["wireguardDevices"] = clients[0].WireguardDevices
-					newMap["wgDeviceLimit"] = clients[0].WgDeviceLimit
-				}
-				if clients[0].PreSharedKey != "" {
-					newMap["preSharedKey"] = clients[0].PreSharedKey
-				}
-				if clients[0].KeepAlive != nil {
-					newMap["keepAlive"] = clients[0].KeepAlive
-				}
-				if oldInbound.Protocol == model.AmneziaWG && clients[0].ForwardedPortsSpec() != "" {
-					newMap["forwardedPorts"] = clients[0].ForwardedPortsSpec()
-				}
-			}
-			// Withdrawn forwards are stored as no spec at all, whatever the protocol.
-			if clients[0].ForwardedPortsSpec() == "" {
-				delete(newMap, "forwardedPorts")
-			}
-			if oldClientMap != nil && sameClientConfigExceptUpdatedAt(oldClientMap, newMap) {
-				if v, ok2 := oldClientMap["updated_at"]; ok2 {
-					newMap["updated_at"] = v
-				} else {
-					delete(newMap, "updated_at")
-				}
-			} else {
-				newMap["updated_at"] = time.Now().Unix() * 1000
-			}
-			interfaceClients[0] = newMap
-		}
-	}
-	settingsClients[clientIndex] = interfaceClients[0]
-	oldSettings["clients"] = settingsClients
-
-	if oldInbound.Protocol == model.VLESS {
-		hasVisionFlow := false
-		for _, c := range settingsClients {
-			cm, ok := c.(map[string]any)
-			if !ok {
-				continue
-			}
-			if flow, _ := cm["flow"].(string); flow == "xtls-rprx-vision" {
-				hasVisionFlow = true
-				break
-			}
-		}
-		if !hasVisionFlow {
-			delete(oldSettings, "testseed")
-		}
-	}
-
-	newSettings, err := json.MarshalIndent(oldSettings, "", "  ")
-	if err != nil {
-		return false, err
-	}
-
-	if string(newSettings) == oldInbound.Settings {
-		return false, nil
-	}
-
+	var newSettings []byte
 	prevSettings := oldInbound.Settings
-	oldInbound.Settings = string(newSettings)
+	if blobless {
+		if len(interfaceClients) > 0 {
+			if newMap, ok := interfaceClients[0].(map[string]any); ok {
+				preservedCreated := oldClients[clientIndex].CreatedAt
+				if preservedCreated == 0 {
+					preservedCreated = time.Now().Unix() * 1000
+				}
+				newMap["created_at"] = preservedCreated
+				newSub, _ := newMap["subId"].(string)
+				if strings.TrimSpace(newSub) == "" {
+					if strings.TrimSpace(oldClients[clientIndex].SubID) != "" {
+						newMap["subId"] = oldClients[clientIndex].SubID
+					} else {
+						newMap["subId"] = random.NumLower(16)
+					}
+				}
+				if v, ok2 := newMap["subId"].(string); ok2 {
+					clients[0].SubID = v
+				}
+				if clients[0].ForwardedPortsSpec() == "" {
+					delete(newMap, "forwardedPorts")
+				}
+				newMap["updated_at"] = time.Now().Unix() * 1000
+				interfaceClients[0] = newMap
+			}
+		}
+		newSettings = []byte(oldInbound.Settings)
+	} else {
+		err = json.Unmarshal([]byte(oldInbound.Settings), &oldSettings)
+		if err != nil {
+			return false, err
+		}
+		settingsClients, _ := oldSettings["clients"].([]any)
+		var preservedCreated any
+		var preservedSubID string
+		var oldClientMap map[string]any
+		if clientIndex >= 0 && clientIndex < len(settingsClients) {
+			if oldMap, ok := settingsClients[clientIndex].(map[string]any); ok {
+				oldClientMap = oldMap
+				if v, ok2 := oldMap["created_at"]; ok2 {
+					preservedCreated = v
+				}
+				preservedSubID, _ = oldMap["subId"].(string)
+			}
+		}
+		if oldInbound.Protocol == model.Shadowsocks {
+			applyShadowsocksClientMethod(interfaceClients, oldSettings)
+		}
+		if len(interfaceClients) > 0 {
+			if newMap, ok := interfaceClients[0].(map[string]any); ok {
+				if preservedCreated == nil {
+					preservedCreated = time.Now().Unix() * 1000
+				}
+				newMap["created_at"] = preservedCreated
+				newSub, _ := newMap["subId"].(string)
+				if strings.TrimSpace(newSub) == "" {
+					if strings.TrimSpace(preservedSubID) != "" {
+						newMap["subId"] = preservedSubID
+					} else {
+						newMap["subId"] = random.NumLower(16)
+					}
+				}
+				if v, ok2 := newMap["subId"].(string); ok2 {
+					clients[0].SubID = v
+				}
+				if oldInbound.Protocol == model.WireGuard || oldInbound.Protocol == model.AmneziaWG {
+					newMap["privateKey"] = clients[0].PrivateKey
+					newMap["publicKey"] = clients[0].PublicKey
+					newMap["allowedIPs"] = clients[0].AllowedIPs
+					if oldInbound.Protocol == model.WireGuard {
+						newMap["wireguardDevices"] = clients[0].WireguardDevices
+						newMap["wgDeviceLimit"] = clients[0].WgDeviceLimit
+					}
+					if clients[0].PreSharedKey != "" {
+						newMap["preSharedKey"] = clients[0].PreSharedKey
+					}
+					if clients[0].KeepAlive != nil {
+						newMap["keepAlive"] = clients[0].KeepAlive
+					}
+					if oldInbound.Protocol == model.AmneziaWG && clients[0].ForwardedPortsSpec() != "" {
+						newMap["forwardedPorts"] = clients[0].ForwardedPortsSpec()
+					}
+				}
+				// Withdrawn forwards are stored as no spec at all, whatever the protocol.
+				if clients[0].ForwardedPortsSpec() == "" {
+					delete(newMap, "forwardedPorts")
+				}
+				if oldClientMap != nil && sameClientConfigExceptUpdatedAt(oldClientMap, newMap) {
+					if v, ok2 := oldClientMap["updated_at"]; ok2 {
+						newMap["updated_at"] = v
+					} else {
+						delete(newMap, "updated_at")
+					}
+				} else {
+					newMap["updated_at"] = time.Now().Unix() * 1000
+				}
+				interfaceClients[0] = newMap
+			}
+		}
+		settingsClients[clientIndex] = interfaceClients[0]
+		oldSettings["clients"] = settingsClients
+
+		if oldInbound.Protocol == model.VLESS {
+			hasVisionFlow := false
+			for _, c := range settingsClients {
+				cm, ok := c.(map[string]any)
+				if !ok {
+					continue
+				}
+				if flow, _ := cm["flow"].(string); flow == "xtls-rprx-vision" {
+					hasVisionFlow = true
+					break
+				}
+			}
+			if !hasVisionFlow {
+				delete(oldSettings, "testseed")
+			}
+		}
+
+		newSettings, err = json.MarshalIndent(oldSettings, "", "  ")
+		if err != nil {
+			return false, err
+		}
+
+		if string(newSettings) == oldInbound.Settings {
+			return false, nil
+		}
+
+		oldInbound.Settings = string(newSettings)
+	}
 
 	// From the stamped wire entry, not from clients[0]: created_at, the
 	// preserved subId and the WireGuard carry-forward land on interfaceClients.
@@ -1278,8 +1387,10 @@ func (s *ClientService) updateInboundClient(inboundSvc *InboundService, data *mo
 			}
 		}
 
-		if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
-			return e
+		if !blobless {
+			if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
+				return e
+			}
 		}
 		// Rename the client record in the same transaction as the settings JSON
 		// so no concurrent SyncInbound can see one renamed without the other.
@@ -1355,7 +1466,11 @@ func (s *ClientService) updateInboundClient(inboundSvc *InboundService, data *mo
 					if clients[0].Enable {
 						cipher := ""
 						if oldInbound.Protocol == "shadowsocks" {
-							cipher, _ = oldSettings["method"].(string)
+							if blobless {
+								cipher = settingsTopString(oldInbound.Settings, "method")
+							} else {
+								cipher, _ = oldSettings["method"].(string)
+							}
 						}
 						err1 := rt.AddUser(context.Background(), oldInbound, coreUserFromClient(&clients[0], cipher))
 						if err1 == nil {
@@ -1392,6 +1507,7 @@ func (s *ClientService) DelInboundClientByEmail(inboundSvc *InboundService, inbo
 }
 
 func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc *InboundService, inboundId int, email string, keepTraffic, fullDelete bool, target *clientDeleteTarget) (restartNeeded bool, saveErr error) {
+	started := time.Now()
 	defer InvalidateSubData()
 	mutation := beginInboundClientMutation(inboundId)
 	defer mutation.close()
@@ -1411,7 +1527,22 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 	needApiDel := false
 	var newSettingsStr string
 	usedFast := false
-	if !boundLegacy {
+	blobless := !boundLegacy && isBloblessInbound(oldInbound)
+	if blobless {
+		existingClient, found, bErr := bloblessClientForInbound(db, inboundId, email)
+		if bErr != nil {
+			return false, bErr
+		}
+		if !found && (!fullDelete || oldInbound.NodeID == nil) {
+			return false, fmt.Errorf("%w for email: %s", ErrClientNotInInbound, email)
+		}
+		if found && existingClient != nil {
+			needApiDel = existingClient.Enable
+		}
+		newSettingsStr = oldInbound.Settings
+		usedFast = true
+	}
+	if !usedFast && !boundLegacy {
 		if fastRaw, fastRemoved, ok := removeClientsFast(db, inboundId, oldInbound.Settings, map[string]struct{}{email: {}}); ok {
 			if len(fastRemoved) == 0 && (!fullDelete || oldInbound.NodeID == nil) {
 				return false, fmt.Errorf("%w for email: %s", ErrClientNotInInbound, email)
@@ -1518,6 +1649,7 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 	if fullDelete {
 		work = nodeFullClientDelete
 	}
+	dbStart := time.Now()
 	if txErr := mutation.commit(oldInbound, work, func(tx *gorm.DB) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1539,8 +1671,10 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 				return e
 			}
 		}
-		if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
-			return e
+		if !blobless {
+			if e := commitInboundClientSettings(tx, oldInbound, prevSettings); e != nil {
+				return e
+			}
 		}
 		if err := s.ApplyInboundClientDelta(tx, inboundId, nil, []string{email}); err != nil {
 			return err
@@ -1553,6 +1687,8 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 	}); txErr != nil {
 		return false, txErr
 	}
+	dbDur := time.Since(dbStart)
+	grpcStart := time.Now()
 
 	// Apply the runtime delete after commit — outside the serialized writer so a
 	// slow node call can't stall traffic accounting. Independent of emailShared:
@@ -1619,6 +1755,7 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 		}
 	}
 
+	logSlowOp("client.delete", started, dbDur, time.Since(grpcStart), 1)
 	return needRestart, nil
 }
 

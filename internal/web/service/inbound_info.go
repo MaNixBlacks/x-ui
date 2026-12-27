@@ -207,6 +207,12 @@ func (s *InboundService) GetInboundInfo(ctx context.Context, userID, id, page in
 		if err != nil {
 			return nil, err
 		}
+	} else if snap.source == "clients" && isBloblessInbound(&snap.inbound) && page == 1 {
+		if firstClient, fcErr := bloblessFirstClientForInbound(db, id); fcErr == nil && firstClient != nil {
+			if raw, mErr := json.Marshal(firstClient); mErr == nil {
+				rows = append(rows, raw)
+			}
+		}
 	}
 	info, err := snap.page(rows, start)
 	if err != nil {

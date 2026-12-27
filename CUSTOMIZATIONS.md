@@ -1,0 +1,81 @@
+# Кастомизации `MaNixBlacks/x-ui` (поверх `MHSanaei/3x-ui`)
+
+Этот файл фиксирует все изменения нашего форка относительно официального `MHSanaei/3x-ui` и обновляется в каждом релизе.
+
+---
+
+## `v3.13.1` — O(1) Blobless PostgreSQL Edition (100k–200k+ клиентов)
+
+### 1. Истинное O(1) хранение клиентов без JSON-блоба `inbounds.settings`
+- **Проблема (#7207 / #7217):** на одном инбаунде со 100k–200k клиентами колонка `inbounds.settings` разрасталась до 40–80 МБ, и каждое добавление/изменение/удаление клиента, тик трафика или сохранение инбаунда переписывало этот JSON-блоб в PostgreSQL TOAST (и делало до 250–500 `SELECT` в `addOrphanPositions`).
+- **Решение (`internal/web/service/blobless.go` и сопутствующие сервисы):**
+  - Для локальных Xray-протоколов (`vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `masque`) единственным источником правды стали нормализованные таблицы `clients` + `client_inbounds` + `client_traffics`.
+  - В `inbounds.settings` хранится только конфигурация самого инбаунда с пустым массивом `"clients": []` (~200 байт вне зависимости от числа пользователей).
+  - При первом запуске и в `x-ui migrate` автоматически выполняется идемпотентная миграция `MigrateBloblessInboundSettingsOn(db)`: все существующие клиенты из `inbounds.settings["clients"]` гарантированно переносятся в `clients` / `client_inbounds` / `client_traffics`, после чего массив в `inbounds.settings` очищается до `[]`.
+  - Все пути записи переведены на O(1) без чтения/перезаписи `inbounds.settings`:
+    - Новый API: `/panel/api/clients/add`, `/clients/update`, `/clients/del`, `/clients/attach`, `/clients/bulkCreate`, `/clients/bulkDel`, `/clients/bulkAttach`, `/clients/bulkEnable`, `/clients/bulkDisable`, `/clients/bulkAdjust`.
+    - Классический API: `AddInboundClient`, `UpdateInboundClient`, `DelInboundClientByEmail`, `delInboundClients`.
+    - Сохранение настроек инбаунда (`UpdateInboundContext`): мгновенное обновление ~200 байт; метаданные (`Remark`, `Total`, `TrafficReset` и т.д.) не трогают Xray вовсе.
+    - Жизненный цикл трафика: `adjustTraffics`, `autoRenewClients`, `disableInvalidClients`, `ResetClientTraffic`, `DelDepletedClients`.
+  - Все пути чтения переведены на нормализованные таблицы: `GetXrayConfig`, `GetClients`, `GetAllEmails`, `GetInboundSummaries`, `GetInboundBadgeClients`, `GetInboundInfo`, `buildInboundForLocalRuntime`, `CheckClientIpJob`.
+  - Для `bin/config.json` (`internal/xray/process.go`) используется компактный `json.Marshal` вместо `json.MarshalIndent` (~35–40% меньше размер файла, быстрее запись и старт Xray).
+  - Из `removeClientsFast` удалён синхронный O(N) orphan-скан (250–500 SQL-запросов на удаление), а `inboundSettingsIdxCache` включён и для PostgreSQL.
+  - Протоколы `WireGuard`, `AmneziaWG`, `MTProto`, `TUIC` и удалённые ноды (`node_id IS NOT NULL`) сохраняют полную совместимость со старым форматом.
+
+### 2. Ускорение тиков трафика, пула PostgreSQL и диагностика
+- **PostgreSQL-батч трафика (`internal/web/service/inbound_traffic.go`):**
+  - Вместо цикла из 1,500+ отдельных `UPDATE client_traffics ... WHERE email = ?` выполняется батч-обновление через `UPDATE ... FROM jsonb_to_recordset(...)` по 500 строк за запрос (1–3 SQL-запроса вместо 1,500).
+  - Вместо сотен `SELECT ... WHERE email IN (...) AND expiry_time < 0` по неактивным клиентам выполняется 1 быстрый запрос по частичному индексу `idx_ct_delayed_expiry`.
+- **Индексы и тюнинг таблиц PostgreSQL (`internal/database/db.go`):**
+  - Включён `PrepareStmt: true` для PostgreSQL, пул по умолчанию поднят до `32/32` (`XUI_DB_MAX_OPEN_CONNS` / `XUI_DB_MAX_IDLE_CONNS`).
+  - Автоматически создаются частичные индексы `idx_ct_delayed_expiry`, `idx_ct_active_expiry`, `idx_ct_active_total` и композитный `idx_ci_inbound_client`.
+  - Для `client_traffics` и `inbounds` включаются `fillfactor = 70` (HOT-обновления без раздувания индексов) и более частый `autovacuum`.
+- **Таймауты и интервал опроса (`internal/web/web.go`, `traffic_writer.go`):**
+  - HTTP-таймауты панели подняты до `ReadTimeout=60s`, `WriteTimeout=120s`; `trafficWriterSubmitTimeout=30s`.
+  - Интервал опроса трафика Xray по умолчанию установлен в **`10s`** и настраивается через переменную окружения `XUI_TRAFFIC_POLL_INTERVAL` (например `5s`, `10s`, `15s`, `30s`).
+- **Лог медленных операций (`[SLOW_OP]`):** предупреждение в журнал при операциях > 500 мс с разбивкой `total_ms`, `db_ms`, `grpc_ms`, `count`.
+
+### 3. Удаление спонсоров, страниц подписок и Dependabot
+- **Спонсоры полностью удалены:** удалены `sponsor.go`, API-роуты `/sponsors` и `/sponsors/logo/:name`, страница `/sponsors`, `SponsorSlot` на логине и дашборде, кнопка Donate в сайдбаре и пункты CommandPalette.
+- **Сервер и страницы подписок удалены:**
+  - В `main.go` отключён запуск/перезапуск `sub.NewServer()` (порт подписок не слушается).
+  - В `web.go` отключён фоновый `RemoteRoutingJob`.
+  - Из фронтенда удалены `subpage.html`, `src/pages/sub/`, вкладки настроек подписок (`SubscriptionGeneralTab`, `SubscriptionFormatsTab`, `SubscriptionBalancersTab`, `HappSettingsContent`, `SubBalancerFormModal`), пункты сайдбара и CommandPalette.
+  - **Сохранено:** генерация одиночных ссылок ключей (`vless://...`, QR-коды) через `sub.NewLinkProvider()` и поле `subId` в БД/API для полной совместимости с внешними ботами/биллингом.
+- Удалён `.github/dependabot.yml`.
+
+### 4. PostgreSQL по умолчанию, тюнинг и автоперенос с SQLite
+- **`install.sh`:** без вопросов устанавливает и настраивает локальный PostgreSQL (либо использует переданный `XUI_DB_DSN`), применяет drop-in тюнинг `/etc/postgresql/*/main/conf.d/99-xui-tuning.conf` по объёму RAM (`shared_buffers`, `effective_cache_size`, `work_mem`, `synchronous_commit = off`, `wal_compression = on`, `random_page_cost = 1.1`, `autovacuum`).
+- **`update.sh`:** при обновлении старого сервера на SQLite автоматически:
+  1. Делает бэкап `/etc/x-ui/x-ui.db.pre-pg-backup.<timestamp>` и копию env-файла.
+  2. Устанавливает и тюнит локальный PostgreSQL.
+  3. Выполняет `x-ui migrate-db --src /etc/x-ui/x-ui.db --dsn ...` (при ошибке миграции откатывает env-файл и оставляет SQLite нетронутым).
+  4. Переключает `/etc/default/x-ui` на `XUI_DB_TYPE=postgres`, запускает `x-ui migrate` (индексы + blobless-конвертация) и стартует панель уже на PostgreSQL.
+  - Если сервер уже на PostgreSQL — просто применяет/обновляет `99-xui-tuning.conf`.
+
+---
+
+## `v3.13.0` — Базовый кастомный релиз поверх `MHSanaei/3x-ui v3.13.0`
+
+- **Вшитый кастомный Xray-core `v26.12.22` (`Xray-core v26.12.22 Karing Compatible`):**
+  - Собирается из официального `XTLS/Xray-core v26.12.22` + `XTLS/REALITY` (`4bb46b2afd8b`) с 4 патчами в `xray-patches/`:
+    - `01-reality-allow-classic-x25519-karing-compat.patch` — обратная совместимость с классическим `X25519` для старых клиентов Karing/sing-box при сохранении `X25519MLKEM768` и полной криптографической проверки REALITY.
+    - `02-reality-remove-servername-ack-padding-fix.patch` — удаление `serverNameAck` в `handshake_server_tls13.go` (фикс регрессии `padding: -4`, `XTLS/Xray-core#7243`).
+    - `04-xray-core-local-reality-and-build-id.patch` — подключение пропатченного REALITY и идентификатор сборки `Xray-core v26.12.22 Karing Compatible`.
+    - `05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch` — подавление внешнего `close_notify` в `xtls-rprx-vision` на коротких TLS 1.3 ответах (фикс `tls: bad record MAC`, `XTLS/Xray-core#6794`).
+- **Полная автономность от сторонних GitHub-репозиториев в рантайме:**
+  - Все обновления панели (`install.sh`, `update.sh`, `x-ui.sh`, `panel.go`), обновления Xray (`Xray-linux-64.zip` + `.dgst`, `Xray-linux-arm64-v8a.zip` + `.dgst`) и обновления GeoData (`geoip.dat`, `geosite.dat`, `geoip_RU.dat`, `geosite_RU.dat`, `geoip_IR.dat`, `geosite_IR.dat` + `.sha256sum`) скачиваются исключительно из `MaNixBlacks/x-ui`.
+  - Автоматическая установка и обновление на `releases/latest` через HTTP redirect (без лимита GitHub API 60 req/h) с сохранением возможности указать конкретный тег.
+  - Сборка в GitHub Actions для `linux/amd64` и `linux/arm64` со статической линковкой musl (Bootlin).
+
+---
+
+## Полезные переменные окружения (`/etc/default/x-ui`)
+
+| Переменная | По умолчанию | Описание |
+| --- | --- | --- |
+| `XUI_DB_TYPE` | `postgres` | Драйвер БД (`postgres`) |
+| `XUI_DB_DSN` | *(авто)* | Строка подключения PostgreSQL |
+| `XUI_DB_MAX_OPEN_CONNS` | `32` | Максимум открытых соединений пула PostgreSQL |
+| `XUI_DB_MAX_IDLE_CONNS` | `32` | Максимум idle-соединений пула PostgreSQL |
+| `XUI_TRAFFIC_POLL_INTERVAL` | `10s` | Интервал опроса трафика Xray gRPC (`5s`..`10m`) |

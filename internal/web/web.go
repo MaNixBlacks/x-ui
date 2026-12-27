@@ -338,7 +338,7 @@ const (
 	cadenceXrayRunning   = "@every 1s"
 	cadenceRealityWatch  = "@every 10m"
 	cadenceXrayRestart   = "@every 30s"
-	cadenceXrayTraffic   = "@every 5s"
+	cadenceXrayTraffic   = "@every 10s"
 	cadenceMtproto       = "@every 10s"
 	cadenceAmneziaWG     = "@every 10s"
 	cadenceTuic          = "@every 10s"
@@ -416,12 +416,6 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 
 	_, _ = s.cron.AddJob(cadenceReapOrphans, job.NewReapSyncOrphansJob())
 
-	// Warm permanent routing URLs immediately and refresh them outside the
-	// latency-sensitive subscription request path.
-	remoteRoutingJob := job.NewRemoteRoutingJob()
-	_, _ = s.cron.AddJob(cadenceRemoteRouting, remoteRoutingJob)
-	common.GoRecover("remote-routing-warm", gateDatabaseJob(remoteRoutingJob).Run)
-
 	// check client ips from log file every day
 	_, _ = s.cron.AddJob("@daily", job.NewClearLogsJob())
 	_, _ = s.cron.AddJob(cadenceXrayLogPrune, job.NewPruneXrayLogsJob())
@@ -479,9 +473,17 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 	}
 }
 
-// startXrayTraffic registers periodic traffic polling immediately without the legacy 5s sleep.
+// startXrayTraffic registers periodic traffic polling (default 10s, overridable via XUI_TRAFFIC_POLL_INTERVAL).
 func (s *Server) startXrayTraffic(trafficJob cron.Job) {
-	_, _ = s.cron.AddJob(cadenceXrayTraffic, trafficJob)
+	spec := cadenceXrayTraffic
+	if raw := strings.TrimSpace(os.Getenv("XUI_TRAFFIC_POLL_INTERVAL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= time.Second && d <= 10*time.Minute {
+			spec = "@every " + d.String()
+		} else {
+			logger.Warningf("Ignoring invalid XUI_TRAFFIC_POLL_INTERVAL=%q; using %s", raw, spec)
+		}
+	}
+	_, _ = s.cron.AddJob(spec, trafficJob)
 }
 
 // cpuAlarmWanted reports whether any notifier is configured to receive cpu.high
@@ -699,8 +701,8 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 	s.httpServer = &http.Server{
 		Handler:           engine,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 

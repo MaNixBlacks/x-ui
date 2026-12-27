@@ -497,6 +497,7 @@ func allLocalNonTunnelInbounds(ids []int) bool {
 }
 
 func (s *ClientService) createBatchedNonTunnel(inboundSvc *InboundService, client model.Client, uniqueIDs []int, limitHwid int, now int64, batch *createNodeBatch) (bool, bool, error) {
+	started := time.Now()
 	defer InvalidateSubData()
 	locks, unlock := lockInboundsSortedWithLocks(uniqueIDs)
 	defer unlock()
@@ -514,6 +515,7 @@ func (s *ClientService) createBatchedNonTunnel(inboundSvc *InboundService, clien
 			turn.release()
 		}
 	}()
+	dbStart := time.Now()
 	txErr := runSerializedTxThen(func(tx *gorm.DB) error {
 		existing := &model.ClientRecord{}
 		err := tx.Where("LOWER(email) = LOWER(?)", client.Email).First(existing).Error
@@ -581,9 +583,17 @@ func (s *ClientService) createBatchedNonTunnel(inboundSvc *InboundService, clien
 		}
 
 		var prunedOrphans map[int]bool
-		idxByID, nextOrphanOffsets, prunedOrphans, err = compactAddOrphansBatched(tx, idxByID, locks, uniqueIDs)
-		if err != nil {
-			return err
+		nonBloblessIDs := make([]int, 0, len(uniqueIDs))
+		for _, ibId := range uniqueIDs {
+			if !isBloblessInbound(inboundsByID[ibId]) {
+				nonBloblessIDs = append(nonBloblessIDs, ibId)
+			}
+		}
+		if len(nonBloblessIDs) > 0 {
+			idxByID, nextOrphanOffsets, prunedOrphans, err = compactAddOrphansBatched(tx, idxByID, locks, nonBloblessIDs)
+			if err != nil {
+				return err
+			}
 		}
 
 		settingsUpdates := make([]inboundSettingsUpdate, 0, len(uniqueIDs))
@@ -619,6 +629,36 @@ func (s *ClientService) createBatchedNonTunnel(inboundSvc *InboundService, clien
 			finalClient := clientWithInboundFlowIdx(clientForInbound, ib, idx)
 			if err := validateClientRequiredCredentials(ib.Protocol, finalClient); err != nil {
 				errs = append(errs, fmt.Errorf("inbound %d: %w", ibId, err))
+				continue
+			}
+
+			if isBloblessInbound(ib) {
+				attached, aErr := bloblessClientAttached(tx, ib.Id, finalClient.Email)
+				if aErr != nil {
+					return aErr
+				}
+				if attached {
+					continue
+				}
+				ssMethod := ""
+				if ib.Protocol == model.Shadowsocks {
+					ssMethod = settingsTopString(ib.Settings, "method")
+				}
+				ibCopy := *ib
+				plans = append(plans, createWritePlan{
+					inbound:      &ibCopy,
+					prevSettings: ib.Settings,
+					newSettings:  ib.Settings,
+					client:       finalClient,
+					ssMethod:     ssMethod,
+				})
+				deltas = append(deltas, inboundClientDelta{
+					inboundId: ib.Id,
+					protocol:  ib.Protocol,
+					nodeID:    ib.NodeID,
+					hasMeta:   true,
+					changed:   []model.Client{finalClient},
+				})
 				continue
 			}
 
@@ -768,6 +808,7 @@ func (s *ClientService) createBatchedNonTunnel(inboundSvc *InboundService, clien
 			}
 		}
 	})
+	dbDur := time.Since(dbStart)
 	if errors.Is(txErr, errFallbackSlowPath) {
 		return false, false, nil
 	}
@@ -794,6 +835,7 @@ func (s *ClientService) createBatchedNonTunnel(inboundSvc *InboundService, clien
 		return false, true, saveErr
 	}
 	needRestart := false
+	grpcStart := time.Now()
 	if len(plans) > 0 {
 		planIDs := make([]int, len(plans))
 		for i := range plans {
@@ -839,6 +881,7 @@ func (s *ClientService) createBatchedNonTunnel(inboundSvc *InboundService, clien
 			}
 		}
 	}
+	logSlowOp("client.create", started, dbDur, time.Since(grpcStart), len(plans))
 	return needRestart, true, errors.Join(errs...)
 }
 
@@ -1746,6 +1789,7 @@ func (s *ClientService) updateBatchedNonTunnel(
 	if !allLocalNonTunnelInbounds(inboundIds) {
 		return false, false, nil
 	}
+	started := time.Now()
 	defer InvalidateSubData()
 	unlock := lockInboundsSorted(inboundIds)
 	defer unlock()
@@ -1754,15 +1798,31 @@ func (s *ClientService) updateBatchedNonTunnel(
 	wasTrafficDisabled := false
 	nowMs := time.Now().UnixMilli()
 
+	dbStart := time.Now()
 	txErr := runSerializedTx(func(tx *gorm.DB) error {
 		inboundsByID, idxByID, err := loadInboundsForClientWrite(tx, inboundIds)
 		if err != nil {
 			return err
 		}
+		bloblessOldClients := make(map[int]*model.Client)
 		for _, ibId := range inboundIds {
 			ib := inboundsByID[ibId]
 			idx := idxByID[ibId]
-			if ib == nil || ib.NodeID != nil || ib.Protocol == model.WireGuard || ib.Protocol == model.AmneziaWG || idx == nil || !idx.canSplice() {
+			if ib == nil || ib.NodeID != nil || ib.Protocol == model.WireGuard || ib.Protocol == model.AmneziaWG {
+				return errFallbackSlowPath
+			}
+			if isBloblessInbound(ib) {
+				oldC, found, bErr := bloblessClientForInbound(tx, ib.Id, existing.Email)
+				if bErr != nil {
+					return bErr
+				}
+				if !found {
+					return errFallbackSlowPath
+				}
+				bloblessOldClients[ibId] = oldC
+				continue
+			}
+			if idx == nil || !idx.canSplice() {
 				return errFallbackSlowPath
 			}
 			if _, found := idx.findFoldIndex(existing.Email); !found {
@@ -1777,6 +1837,59 @@ func (s *ClientService) updateBatchedNonTunnel(
 		for _, ibId := range inboundIds {
 			ib := inboundsByID[ibId]
 			idx := idxByID[ibId]
+			if isBloblessInbound(ib) {
+				oldClient := *bloblessOldClients[ibId]
+				clientForInbound := updated
+				if err := s.fillProtocolDefaultsWithIdx(&clientForInbound, ib, idx); err != nil {
+					return err
+				}
+				propagateMintedCredentials(&updated, clientForInbound)
+				if keepInboundFlows {
+					clientForInbound.Flow = inboundFlows[ibId]
+				}
+				clientForInbound = clientWithInboundFlowIdx(clientForInbound, ib, idx)
+				if err := validateTuicClientEmails(ib.Protocol, []model.Client{clientForInbound}); err != nil {
+					return err
+				}
+				if err := validateClientRequiredCredentials(ib.Protocol, clientForInbound); err != nil {
+					return err
+				}
+				if oldClient.CreatedAt > 0 {
+					clientForInbound.CreatedAt = oldClient.CreatedAt
+				} else {
+					clientForInbound.CreatedAt = nowMs
+				}
+				if strings.TrimSpace(clientForInbound.SubID) == "" {
+					if strings.TrimSpace(oldClient.SubID) != "" {
+						clientForInbound.SubID = oldClient.SubID
+					} else {
+						clientForInbound.SubID = random.NumLower(16)
+					}
+				}
+				clientForInbound.UpdatedAt = nowMs
+				ssMethod := ""
+				if ib.Protocol == model.Shadowsocks {
+					ssMethod = settingsTopString(ib.Settings, "method")
+				}
+				ibCopy := *ib
+				plans = append(plans, updateWritePlan{
+					inbound:      &ibCopy,
+					prevSettings: ib.Settings,
+					newSettings:  ib.Settings,
+					oldClient:    oldClient,
+					newClient:    clientForInbound,
+					ssMethod:     ssMethod,
+					changed:      true,
+				})
+				deltas = append(deltas, inboundClientDelta{
+					inboundId: ib.Id,
+					protocol:  ib.Protocol,
+					nodeID:    ib.NodeID,
+					hasMeta:   true,
+					changed:   []model.Client{clientForInbound},
+				})
+				continue
+			}
 			pos, _ := idx.findFoldIndex(existing.Email)
 			sp := idx.spans[pos]
 			rawSlice := idx.raw[sp.start:sp.end]
@@ -1956,6 +2069,7 @@ func (s *ClientService) updateBatchedNonTunnel(
 		}
 		return nil
 	})
+	dbDur := time.Since(dbStart)
 	if errors.Is(txErr, errFallbackSlowPath) {
 		return false, false, nil
 	}
@@ -1979,9 +2093,11 @@ func (s *ClientService) updateBatchedNonTunnel(
 		activePlans = append(activePlans, wp)
 	}
 	if len(activePlans) == 0 {
+		logSlowOp("client.update", started, dbDur, 0, len(plans))
 		return false, true, nil
 	}
 
+	grpcStart := time.Now()
 	planIDs := make([]int, len(activePlans))
 	for i := range activePlans {
 		planIDs[i] = activePlans[i].inbound.Id
@@ -2043,6 +2159,7 @@ func (s *ClientService) updateBatchedNonTunnel(
 			errs = append(errs, out.err)
 		}
 	}
+	logSlowOp("client.update", started, dbDur, time.Since(grpcStart), len(activePlans))
 	return needRestart, true, errors.Join(errs...)
 }
 
@@ -2427,9 +2544,17 @@ func (s *ClientService) attachBatchedNonTunnel(inboundSvc *InboundService, clien
 		}
 
 		var prunedOrphans map[int]bool
-		idxByID, nextOrphanOffsets, prunedOrphans, err = compactAddOrphansBatched(tx, idxByID, locks, targetIDs)
-		if err != nil {
-			return err
+		nonBloblessIDs := make([]int, 0, len(targetIDs))
+		for _, ibId := range targetIDs {
+			if !isBloblessInbound(inboundsByID[ibId]) {
+				nonBloblessIDs = append(nonBloblessIDs, ibId)
+			}
+		}
+		if len(nonBloblessIDs) > 0 {
+			idxByID, nextOrphanOffsets, prunedOrphans, err = compactAddOrphansBatched(tx, idxByID, locks, nonBloblessIDs)
+			if err != nil {
+				return err
+			}
 		}
 
 		hasTrafficRow := false
@@ -2460,6 +2585,36 @@ func (s *ClientService) attachBatchedNonTunnel(inboundSvc *InboundService, clien
 			finalClient := clientWithInboundFlowIdx(clientForInbound, ib, idx)
 			if err := validateClientRequiredCredentials(ib.Protocol, finalClient); err != nil {
 				errs = append(errs, fmt.Errorf("inbound %d: %w", ibId, err))
+				continue
+			}
+
+			if isBloblessInbound(ib) {
+				attached, aErr := bloblessClientAttached(tx, ib.Id, finalClient.Email)
+				if aErr != nil {
+					return aErr
+				}
+				if attached {
+					continue
+				}
+				ssMethod := ""
+				if ib.Protocol == model.Shadowsocks {
+					ssMethod = settingsTopString(ib.Settings, "method")
+				}
+				ibCopy := *ib
+				plans = append(plans, createWritePlan{
+					inbound:      &ibCopy,
+					prevSettings: ib.Settings,
+					newSettings:  ib.Settings,
+					client:       finalClient,
+					ssMethod:     ssMethod,
+				})
+				deltas = append(deltas, inboundClientDelta{
+					inboundId: ib.Id,
+					protocol:  ib.Protocol,
+					nodeID:    ib.NodeID,
+					hasMeta:   true,
+					changed:   []model.Client{finalClient},
+				})
 				continue
 			}
 

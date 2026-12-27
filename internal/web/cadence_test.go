@@ -99,8 +99,8 @@ func TestStartXrayTrafficSchedulesImmediatelyAndDrainsOnStop(t *testing.T) {
 		if len(entries) != 1 {
 			t.Fatalf("cron entries immediately after startXrayTraffic = %d, want 1", len(entries))
 		}
-		if delay := entries[0].Next.Sub(before); delay <= 0 || delay > 6*time.Second {
-			t.Fatalf("first scheduled traffic tick delay = %s, want within normal 5s cadence", delay)
+		if delay := entries[0].Next.Sub(before); delay <= 0 || delay > 11*time.Second {
+			t.Fatalf("first scheduled traffic tick delay = %s, want within normal 10s cadence", delay)
 		}
 		// Stop scheduler ticks so only the two controlled overlap invocations run.
 		<-c.Stop().Done()
@@ -187,7 +187,7 @@ func TestStartXrayTrafficSchedulesImmediatelyAndDrainsOnStop(t *testing.T) {
 
 			select {
 			case <-entered:
-			case <-time.After(8 * time.Second):
+			case <-time.After(13 * time.Second):
 				t.Fatal("scheduled traffic job was not invoked by cron within cadence")
 			}
 

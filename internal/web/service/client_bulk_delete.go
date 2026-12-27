@@ -351,17 +351,36 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 		if len(detach) == 0 {
 			return errBulkDeleteChanged
 		}
-		var raw string
-		if err := tx.Model(&model.Inbound{}).Where("id = ?", inboundID).Pluck("settings", &raw).Error; err != nil {
-			return err
-		}
-		inbound.Settings, removeEmails, err = bulkRemoveClientSettings(tx, inbound, raw, wanted)
-		if err != nil {
-			return err
-		}
-		if inbound.Settings != raw {
-			if err := commitInboundSettingsDirectWithIdx(tx, inboundID, inbound.Settings, nil); err != nil {
+		if isBloblessInbound(inbound) {
+			enabledCandidates := make([]string, 0, len(detach))
+			for _, em := range detach {
+				if row := records[em]; row != nil && row.Enable {
+					enabledCandidates = append(enabledCandidates, em)
+				}
+			}
+			disabledStats, dErr := trafficDisabledEmails(tx, enabledCandidates)
+			if dErr != nil {
+				return dErr
+			}
+			removeEmails = make([]string, 0, len(enabledCandidates))
+			for _, em := range enabledCandidates {
+				if _, off := disabledStats[em]; !off {
+					removeEmails = append(removeEmails, em)
+				}
+			}
+		} else {
+			var raw string
+			if err := tx.Model(&model.Inbound{}).Where("id = ?", inboundID).Pluck("settings", &raw).Error; err != nil {
 				return err
+			}
+			inbound.Settings, removeEmails, err = bulkRemoveClientSettings(tx, inbound, raw, wanted)
+			if err != nil {
+				return err
+			}
+			if inbound.Settings != raw {
+				if err := commitInboundSettingsDirectWithIdx(tx, inboundID, inbound.Settings, nil); err != nil {
+					return err
+				}
 			}
 		}
 		if err := s.ApplyInboundClientDelta(tx, inboundID, nil, detach); err != nil {

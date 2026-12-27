@@ -144,20 +144,18 @@ func runWebServer() {
 		go watchPanelDatabaseLease(watch, lease)
 	}
 
+	if err := (&service.InboundService{}).MigrateBloblessInboundSettings(); err != nil {
+		log.Printf("Warning: blobless inbound settings migration failed: %v", err)
+	}
+
 	server := web.NewServer(sub.NewLinkProvider())
 	global.SetWebServer(server)
 	err = server.Start()
 	if err != nil {
 		log.Fatalf("Error starting web server: %v", err)
 	}
-
-	sub.SetDistFS(web.EmbeddedDist())
-	subServer := sub.NewServer()
-	global.SetSubServer(subServer)
-	err = subServer.Start()
-	if err != nil {
-		log.Fatalf("Error starting sub server: %v", err)
-	}
+	// Subscription server intentionally disabled; single client links (vless://) remain via sub.NewLinkProvider().
+	global.SetSubServer(nil)
 
 	sigCh := make(chan os.Signal, 8)
 	// Trap shutdown signals
@@ -205,19 +203,12 @@ func runWebServer() {
 			logger.Info("Received SIGHUP signal. Restarting servers...")
 
 			var nextWeb *web.Server
-			var nextSub *sub.Server
 			pending, err := runPanelRestart(sigCh, panelRestartTimeout,
 				panelRestartPhase{"panel shutdown", server.StopPanelOnly},
-				panelRestartPhase{"subscription shutdown", subServer.StopWithContext},
 				panelRestartPhase{"panel startup", func(context.Context) error {
 					nextWeb = web.NewServer(sub.NewLinkProvider())
 					global.SetWebServer(nextWeb)
 					return nextWeb.StartPanelOnly()
-				}},
-				panelRestartPhase{"subscription startup", func(context.Context) error {
-					nextSub = sub.NewServer()
-					global.SetSubServer(nextSub)
-					return nextSub.Start()
 				}},
 			)
 			if err != nil {
@@ -226,9 +217,8 @@ func runWebServer() {
 				}
 				log.Fatalf("Panel restart failed, exiting for supervisor recovery: %v", err)
 			}
-			server, subServer = nextWeb, nextSub
+			server = nextWeb
 			log.Println("Web server restarted successfully.")
-			log.Println("Sub server restarted successfully.")
 			shutdown = pending.shutdown
 			if pending.restartXray && !shutdown {
 				if err := server.RestartXray(service.XrayOriginSignal); err != nil {
@@ -262,7 +252,6 @@ func runWebServer() {
 	if err := server.Stop(); err != nil {
 		logger.Error("Server shutdown failed:", err)
 	}
-	_ = subServer.Stop()
 	log.Println("Shutting down servers.")
 }
 
@@ -594,6 +583,9 @@ func migrateDb() {
 	started := time.Now()
 	lease, err := openPanelDatabase(func(db *gorm.DB) error {
 		if err := inboundService.MigrateDBOn(db); err != nil {
+			return err
+		}
+		if err := inboundService.MigrateBloblessInboundSettingsOn(db); err != nil {
 			return err
 		}
 		if db.Name() == database.DialectPostgres {

@@ -677,7 +677,7 @@ func (p *Process) editInbounds(edit func([]InboundConfig) []InboundConfig) {
 // keeping it in step after a hot apply (Start only writes it on a cold start).
 func (p *Process) PersistConfig() error {
 	p.mu.RLock()
-	data, err := json.MarshalIndent(p.config.Redacted(), "", "  ")
+	data, err := json.Marshal(p.config.Redacted())
 	path := p.configPath
 	p.mu.RUnlock()
 	if err != nil {
@@ -1298,7 +1298,7 @@ func (p *process) StartFenced(fence func(launch func() error) error) (err error)
 	customConfigPath := p.configPath
 	p.mu.RUnlock()
 
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.Marshal(cfg)
 	if err != nil {
 		return common.NewErrorf("Failed to generate XRAY configuration files: %v", err)
 	}
@@ -1317,7 +1317,7 @@ func (p *process) StartFenced(fence func(launch func() error) error) (err error)
 		snapshot := data
 		if cfg != nil && cfg.OpenVPN != nil {
 			var err error
-			snapshot, err = json.MarshalIndent(cfg.Redacted(), "", "  ")
+			snapshot, err = json.Marshal(cfg.Redacted())
 			if err != nil {
 				return err
 			}

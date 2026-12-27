@@ -31,9 +31,6 @@ import TelegramTab from './TelegramTab';
 import EmailTab from './EmailTab';
 import DiscordTab from './DiscordTab';
 import WechatTab from './WechatTab';
-import SubscriptionGeneralTab from './SubscriptionGeneralTab';
-import SubscriptionFormatsTab from './SubscriptionFormatsTab';
-import SubscriptionBalancersTab from './SubscriptionBalancersTab';
 import { panelUrlAfterRestart } from './restart-url';
 import './SettingsPage.css';
 
@@ -49,9 +46,6 @@ const tabSlugs = [
   'email',
   'discord',
   'wechat',
-  'subscription',
-  'subscription-formats',
-  'subscription-balancers',
 ];
 
 function scrollTarget() {
@@ -135,32 +129,6 @@ export default function SettingsPage() {
     if (segs && allSetting.webBasePath === '/') {
       out.push(t('pages.settings.warnDefaultBasePath'));
     }
-    if (allSetting.subEnable) {
-      let subPath = allSetting.subPath;
-      if (allSetting.subURI) {
-        try {
-          subPath = new URL(allSetting.subURI).pathname;
-        } catch {
-          /* noop */
-        }
-      }
-      if (subPath === '/sub/') {
-        out.push(t('pages.settings.warnDefaultSubPath'));
-      }
-    }
-    if (allSetting.subJsonEnable) {
-      let p = allSetting.subJsonPath;
-      if (allSetting.subJsonURI) {
-        try {
-          p = new URL(allSetting.subJsonURI).pathname;
-        } catch {
-          /* noop */
-        }
-      }
-      if (p === '/json/') {
-        out.push(t('pages.settings.warnDefaultJsonPath'));
-      }
-    }
     return out;
   }, [allSetting, t]);
 
@@ -196,12 +164,6 @@ export default function SettingsPage() {
             hasPendingChanges={!saveDisabled}
           />
         );
-      case 'subscription':
-        return <SubscriptionGeneralTab allSetting={allSetting} updateSetting={updateSetting} />;
-      case 'subscription-formats':
-        return <SubscriptionFormatsTab allSetting={allSetting} updateSetting={updateSetting} />;
-      case 'subscription-balancers':
-        return <SubscriptionBalancersTab allSetting={allSetting} updateSetting={updateSetting} />;
       default:
         return <GeneralTab allSetting={allSetting} updateSetting={updateSetting} />;
     }

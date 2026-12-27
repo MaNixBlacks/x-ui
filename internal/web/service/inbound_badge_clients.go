@@ -117,6 +117,9 @@ func (s *InboundService) readInboundBadgePage(db *gorm.DB, ib *model.Inbound, q 
 		collation = ` COLLATE "C"`
 		digest = "ENCODE(SHA256(CONVERT_TO(COALESCE(STRING_AGG(OCTET_LENGTH(email)::text || ':' || email, '' ORDER BY pos), ''), 'UTF8')), 'hex')"
 	}
+	if isBloblessInbound(ib) {
+		members = normalizedBadgeMembers
+	}
 	var records []struct {
 		Email       *string
 		Comment     string
@@ -148,6 +151,16 @@ func (s *InboundService) readInboundBadgePage(db *gorm.DB, ib *model.Inbound, q 
 	}
 	return rows, nil
 }
+
+const normalizedBadgeMembers = `
+SELECT ci.client_id AS pos,
+  COALESCE(c.email, '') AS email,
+  COALESCE(c.comment, '') AS comment,
+  c.enable AS enabled
+FROM client_inbounds ci
+JOIN clients c ON c.id = ci.client_id
+JOIN inbounds i ON i.id = ci.inbound_id
+WHERE ci.inbound_id = ? AND i.user_id = ?`
 
 const sqliteBadgeMembers = `
 SELECT pos,
@@ -238,6 +251,53 @@ const postgresBadgeAttribution = `attributed AS MATERIALIZED (
 )`
 
 func (s *InboundService) legacyInboundBadgePage(db *gorm.DB, ib *model.Inbound, q inbounddetails.Query, online []string, now, freshSince, expires, quota int64) (inboundBadgeRows, error) {
+	if isBloblessInbound(ib) {
+		byInbound, err := indexInboundDisplayTraffic(db, []int{ib.Id}, freshSince)
+		if err != nil {
+			return inboundBadgeRows{}, err
+		}
+		traffic := byInbound[ib.Id]
+		onlineSet := make(map[string]struct{}, len(online))
+		for _, email := range online {
+			onlineSet[email] = struct{}{}
+		}
+		var normRows []struct {
+			Email   string
+			Comment string
+			Enable  bool
+		}
+		if err := db.Table("client_inbounds ci").
+			Select("c.email, COALESCE(c.comment, '') AS comment, c.enable").
+			Joins("JOIN clients c ON c.id = ci.client_id").
+			Joins("JOIN inbounds i ON i.id = ci.inbound_id").
+			Where("ci.inbound_id = ? AND i.user_id = ?", ib.Id, ib.UserId).
+			Order("ci.client_id ASC").
+			Scan(&normRows).Error; err != nil {
+			return inboundBadgeRows{}, err
+		}
+		rows := inboundBadgeRows{items: make([]inbounddetails.InboundBadgeClient, 0, q.PageSize)}
+		digest := database.NewOrderedTextDigest()
+		for i := range normRows {
+			member := inboundsummary.Membership{Email: normRows[i].Email, Enabled: normRows[i].Enable}
+			stats := traffic[strings.ToLower(member.Email)]
+			category, expiring := inboundsummary.Classify(ib.Enable, member, stats, now, expires, quota)
+			_, isOnline := onlineSet[member.Email]
+			match := q.Category == inbounddetails.All || q.Category == inbounddetails.Category(category) ||
+				(q.Category == inbounddetails.Expiring && expiring) ||
+				(q.Category == inbounddetails.Online && category == "active" && isOnline)
+			if match {
+				digest.Step(member.Email)
+				if rows.total >= q.Offset && len(rows.items) < q.PageSize {
+					rows.items = append(rows.items, inbounddetails.InboundBadgeClient{Email: member.Email, Comment: normRows[i].Comment})
+				}
+				rows.total++
+			}
+		}
+		if rows.total > 0 {
+			rows.digest = digest.Done()
+		}
+		return rows, nil
+	}
 	var projection struct {
 		Settings string
 	}

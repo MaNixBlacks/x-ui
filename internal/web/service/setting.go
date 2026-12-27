@@ -1087,15 +1087,15 @@ func loadSettingTimeLocation(l string) *time.Location {
 }
 
 func (s *SettingService) GetSubEnable() (bool, error) {
-	return s.getBool("subEnable")
+	return false, nil
 }
 
 func (s *SettingService) GetHappLinkEnable() (bool, error) {
-	return s.getBool("happLinkEnable")
+	return false, nil
 }
 
 func (s *SettingService) GetSubJsonEnable() (bool, error) {
-	return s.getBool("subJsonEnable")
+	return false, nil
 }
 
 func (s *SettingService) GetSubJsonAutoDetect() (bool, error) {
@@ -1468,7 +1468,7 @@ func (s *SettingService) GetSubJsonURI() (string, error) {
 }
 
 func (s *SettingService) GetSubClashEnable() (bool, error) {
-	return s.getBool("subClashEnable")
+	return false, nil
 }
 
 func (s *SettingService) GetSubClashPath() (string, error) {
