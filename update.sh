@@ -1047,12 +1047,15 @@ ensure_postgres_and_migrate_sqlite() {
             fi
             _fail "ERROR: PostgreSQL is unreachable before migration; original SQLite DB and backup (${db_backup}) are untouched."
         fi
-        if ! env -u XUI_DB_TYPE -u XUI_DB_DSN "${xui_folder}/x-ui" migrate-db --src "$sqlite_db" --dsn "$pg_dsn"; then
+        local migrate_out=""
+        if ! migrate_out=$(env -u XUI_DB_TYPE -u XUI_DB_DSN "${xui_folder}/x-ui" migrate-db --src "$sqlite_db" --dsn "$pg_dsn" 2>&1); then
+            [[ -n "$migrate_out" ]] && printf '%s\n' "$migrate_out" >&2
             if [[ -n "$env_backup" && -f "$env_backup" ]]; then
                 cp -a "$env_backup" "$env_file"
             fi
             _fail "ERROR: SQLite -> PostgreSQL migration failed! Original SQLite DB and backup (${db_backup}) are untouched."
         fi
+        [[ -n "$migrate_out" ]] && printf '%s\n' "$migrate_out"
         echo -e "${green}SQLite -> PostgreSQL data migration succeeded (backup kept at ${db_backup}).${plain}"
     fi
 

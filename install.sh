@@ -2455,16 +2455,33 @@ ensure_postgres_for_existing_install() {
         if [[ -n "$env_backup" && -f "$env_backup" ]]; then
             cp -a "$env_backup" "$env_file"
         fi
+        if [[ "${xui_was_running:-false}" == "true" ]]; then
+            if [[ "$release" == "alpine" ]]; then
+                rc-service x-ui start > /dev/null 2>&1 || true
+            else
+                systemctl start x-ui > /dev/null 2>&1 || true
+            fi
+        fi
         echo -e "${red}ERROR: PostgreSQL is unreachable before migration; original SQLite DB and backup (${db_backup}) are untouched.${plain}" >&2
         exit 1
     fi
-    if ! env -u XUI_DB_TYPE -u XUI_DB_DSN "${xui_folder}/x-ui" migrate-db --src "$sqlite_db" --dsn "$pg_dsn"; then
+    local migrate_out=""
+    if ! migrate_out=$(env -u XUI_DB_TYPE -u XUI_DB_DSN "${xui_folder}/x-ui" migrate-db --src "$sqlite_db" --dsn "$pg_dsn" 2>&1); then
+        [[ -n "$migrate_out" ]] && printf '%s\n' "$migrate_out" >&2
         if [[ -n "$env_backup" && -f "$env_backup" ]]; then
             cp -a "$env_backup" "$env_file"
+        fi
+        if [[ "${xui_was_running:-false}" == "true" ]]; then
+            if [[ "$release" == "alpine" ]]; then
+                rc-service x-ui start > /dev/null 2>&1 || true
+            else
+                systemctl start x-ui > /dev/null 2>&1 || true
+            fi
         fi
         echo -e "${red}ERROR: SQLite -> PostgreSQL migration failed! Original SQLite DB and backup (${db_backup}) are untouched.${plain}" >&2
         exit 1
     fi
+    [[ -n "$migrate_out" ]] && printf '%s\n' "$migrate_out"
     echo -e "${green}SQLite -> PostgreSQL migration succeeded (backup kept at ${db_backup}).${plain}"
 
     if ! write_xui_postgres_env "$env_file" "$pg_dsn"; then
@@ -3190,7 +3207,7 @@ _cleanup_install_exit() {
         fi
         if [[ "${restore_old_service:-}" == "true" ]] &&
             { [[ "${backup_moving:-}" != "true" ]] ||
-                [[ -d "${xui_folder}/bin" && ! -e "${custom_bin_backup}/bin" && ! -L "${custom_bin_backup}/bin" ]]; }; then
+                [[ -d "${xui_folder}/bin" && ( -z "${custom_bin_backup:-}" || ( ! -e "${custom_bin_backup}/bin" && ! -L "${custom_bin_backup}/bin" ) ) ]]; }; then
             if [[ "$release" == "alpine" ]]; then
                 rc-service x-ui start || echo "Failed to restart the previous x-ui service" >&2
             else
@@ -3223,6 +3240,7 @@ install_x-ui() {
     xui_script_temp=""
     xui_rc_temp=""
     restore_old_service=false
+    xui_was_running=false
     backup_moving=false
     trap _cleanup_install_exit EXIT
     trap 'exit 143' TERM
@@ -3364,6 +3382,7 @@ install_x-ui() {
         if [[ $release == "alpine" ]]; then
             if rc-service x-ui status > /dev/null 2>&1; then
                 restore_old_service=true
+                xui_was_running=true
                 rc-service x-ui stop || exit 1
             else
                 rc-service x-ui stop
@@ -3371,6 +3390,7 @@ install_x-ui() {
         else
             if systemctl is-active --quiet x-ui; then
                 restore_old_service=true
+                xui_was_running=true
                 systemctl stop x-ui || exit 1
             else
                 systemctl stop x-ui
@@ -3495,6 +3515,7 @@ install_x-ui() {
         done < "${restore_list}"
         if rm -rf -- "${custom_bin_backup}"; then
             custom_bin_backup=""
+            backup_moving=false
         else
             echo -e "${yellow}Custom files restored; backup remains at ${custom_bin_backup}${plain}"
         fi
