@@ -4,6 +4,17 @@
 
 ---
 
+## `2026-12-27 16:23 (UTC+3)` — `v3.13.2` — Реальный каталог версий Xray в окне «Обновления Xray»
+
+- **`internal/web/service/server.go`:**
+  - `fetchXrayReleaseCatalog()` извлекает реальную версию Xray (`vX.Y.Z`) из релизов `MaNixBlacks/x-ui` (поддерживаются: теги `xray-vX.Y.Z`, маркер `Xray-core vX.Y.Z` в описании/заголовке релиза и прямые semver-теги `v24+`), отфильтровывает черновики и релизы без `Xray-*.zip`, дедуплицирует версии (берётся самый свежий релиз с этой версией Xray) и никогда не возвращает теги панели `v3.x.y`.
+  - `UpdateXray(version)` разрешает выбранную версию Xray (например `v26.12.22`) в соответствующий релиз-тег `MaNixBlacks/x-ui` для скачивания `Xray-linux-*.zip` и `.dgst`.
+- **`frontend/src/pages/index/VersionModal.tsx`:**
+  - Корректно отмечает текущую запущенную версию Xray (`v26.12.22`), а если локально запущена версия, отсутствующая в списке релизов, также отображает её первой как текущую.
+- **Тесты и CI:** добавлен `TestGetXrayVersionsCatalogAndResolution` (`internal/web/service/server_xray_catalog_test.go`), включён `TestUpdateXray` в `test-postgres`, исправлены динамические release notes в `.github/workflows/release.yml`.
+
+---
+
 ## `2026-12-27 15:59 (UTC+3)` — `v3.13.1` — O(1) Blobless PostgreSQL Edition (100k–200k+ клиентов)
 
 ### 1. Истинное O(1) хранение клиентов без JSON-блоба `inbounds.settings`

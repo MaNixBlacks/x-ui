@@ -44,7 +44,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.s
 ### Установка конкретной версии (опционально)
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.1
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.2
 ```
 
 ### После установки
@@ -63,6 +63,13 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-27 16:23 (UTC+3)` — Релиз [`v3.13.2`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.2) — Исправление списка версий Xray
+- Исправлено окно **«Обновления Xray»** (`GET /panel/api/server/getXrayVersion`, `POST /panel/api/server/installXray/:version` и `VersionModal.tsx`):
+  - Вместо тегов панели (`v3.13.1`, `v3.13.0`) теперь извлекаются и дедуплицируются реальные версии нашего кастомного Xray (`v26.12.22`, а в будущем — любые новые сборки Xray из релизов `MaNixBlacks/x-ui` или отдельных тегов `xray-vX.Y.Z`).
+  - Активная радиокнопка корректно совпадает с текущей запущенной версией Xray (`v26.12.22`), а если локально установлена другая сборка — она также отображается как текущая.
+  - Установка выбранной версии Xray автоматически сопоставляет `v26.12.22` → самый свежий релиз-тег `MaNixBlacks/x-ui` с архивом `Xray-linux-*.zip` и проверкой `.dgst` SHA-256.
+- Исправлена генерация release notes в `.github/workflows/release.yml` (динамический тег релиза вместо жёстко прописанного `v3.13.0`) и добавлен unit-тест `TestGetXrayVersionsCatalogAndResolution` + прогон `TestUpdateXray` в CI.
 
 ### `2026-12-27 16:07 (UTC+3)` — Документация (`main`)
 - Переработана главная страница `README.md`: добавлены мини-инструкция о назначении проекта, актуальные команды установки/обновления и хронология изменений.

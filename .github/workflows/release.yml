@@ -216,7 +216,7 @@ jobs:
           CGO_ENABLED: "1"
           XUI_TEST_PG_DSN: "postgres://xui:xuipass@127.0.0.1:5432/xui_test?sslmode=disable"
         run: |
-          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseXrayDigestSHA256'
+          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseXrayDigestSHA256|TestGetXrayVersionsCatalogAndResolution|TestUpdateXray'
           go test -v ./internal/web -run 'TestJobCadences|TestStartXrayTraffic|TestRoutesContract'
 
   build-xui:
@@ -354,22 +354,26 @@ jobs:
           rm -f release-assets/xray-linux-amd64 release-assets/xray-linux-arm64
           ls -lh release-assets/
 
-          NOTES=$(cat <<'EOF'
-          Custom build of **3X-UI v3.13.0** with bundled **Xray-core v26.12.22 Karing Compatible**.
+          NOTES=$(cat <<EOF
+          Custom build of **3X-UI ${REL_TAG}** with bundled **Xray-core v26.12.22 Karing Compatible**.
 
           ### Included changes
-          - Bundled custom Xray-core v26.12.22 (`cb0b20e-karing-compat`):
-            - REALITY classic `X25519` backward compatibility for Karing / sing-box (while preserving `X25519MLKEM768` and full REALITY crypto checks)
-            - REALITY `serverNameAck` fix for `padding: -4` (`XTLS/Xray-core#7243`)
-            - XTLS Vision short-response `close_notify` leak fix (`XTLS/Xray-core#6794`)
-          - All panel updates, Xray updates, and GeoIP/GeoSite downloads strictly use `MaNixBlacks/x-ui`.
-          - Sponsor banner requests disabled.
-          - Architectures: `linux/amd64`, `linux/arm64`.
+          - Bundled custom Xray-core v26.12.22 (\`cb0b20e-karing-compat\`):
+            - REALITY classic \`X25519\` backward compatibility for Karing / sing-box (while preserving \`X25519MLKEM768\` and full REALITY crypto checks)
+            - REALITY \`serverNameAck\` fix for \`padding: -4\` (\`XTLS/Xray-core#7243\`)
+            - XTLS Vision short-response \`close_notify\` leak fix (\`XTLS/Xray-core#6794\`)
+          - O(1) blobless PostgreSQL client storage (100k–200k+ clients per inbound), batched traffic polling, partial indexes, and automatic SQLite -> PostgreSQL migration + tuning.
+          - Real Xray version catalog (\`v26.12.22\` + any future custom Xray builds from \`MaNixBlacks/x-ui\`) instead of panel \`v3.x.y\` tags in the Xray switcher modal.
+          - All panel updates, Xray updates, and GeoIP/GeoSite downloads strictly use \`MaNixBlacks/x-ui\`.
+          - Sponsors, subscription server/pages, and Dependabot removed (single \`vless://\` links + QR and \`subId\` preserved).
+          - Architectures: \`linux/amd64\`, \`linux/arm64\`.
 
-          ### Install (latest)
-          ```bash
+          ### Install / Update (latest)
+          \`\`\`bash
           bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh)
-          ```
+          # or update existing server:
+          bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
+          \`\`\`
           EOF
           )
 

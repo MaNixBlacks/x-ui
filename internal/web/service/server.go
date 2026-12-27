@@ -142,12 +142,20 @@ type Status struct {
 	} `json:"appStats"`
 }
 
+// ReleaseAsset represents a single file attached to a GitHub release.
+type ReleaseAsset struct {
+	Name string `json:"name"`
+}
+
 // Release represents information about a software release from GitHub.
 type Release struct {
-	TagName         string `json:"tag_name"`         // The tag name of the release
-	Body            string `json:"body"`             // The release notes; the dev channel reads its commit from here
-	TargetCommitish string `json:"target_commitish"` // The branch/commit the tag points at
-	Prerelease      bool   `json:"prerelease"`       // Whether this is a pre-release
+	TagName         string         `json:"tag_name"`         // The tag name of the release
+	Name            string         `json:"name"`             // The title of the release
+	Body            string         `json:"body"`             // The release notes; also declares bundled Xray-core version
+	TargetCommitish string         `json:"target_commitish"` // The branch/commit the tag points at
+	Prerelease      bool           `json:"prerelease"`       // Whether this is a pre-release
+	Draft           bool           `json:"draft"`            // Whether this is a draft release
+	Assets          []ReleaseAsset `json:"assets"`           // Attached release assets
 }
 
 // ServerService provides business logic for server monitoring and management.
@@ -1000,16 +1008,62 @@ var (
 	xrayDownloadURL = "https://github.com/MaNixBlacks/x-ui/releases/download"
 )
 
-func (s *ServerService) GetXrayVersions() ([]string, error) {
+var (
+	xrayVersionInNotesRe = regexp.MustCompile(`(?i)\bXray(?:-core)?\s+v?(\d+\.\d+\.\d+)\b`)
+	xraySemverTagRe      = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)$`)
+)
+
+func releaseHasXrayZipAsset(assets []ReleaseAsset) bool {
+	if len(assets) == 0 {
+		return true
+	}
+	for _, a := range assets {
+		if strings.HasPrefix(a.Name, "Xray-") && strings.HasSuffix(a.Name, ".zip") {
+			return true
+		}
+	}
+	return false
+}
+
+// extractXrayVersionFromRelease returns the Xray-core version ("vX.Y.Z")
+// shipped by a MaNixBlacks/x-ui GitHub release, never returning x-ui panel
+// tags like v3.13.x as Xray versions.
+func extractXrayVersionFromRelease(r Release) (string, bool) {
+	if r.Draft || !releaseHasXrayZipAsset(r.Assets) {
+		return "", false
+	}
+	// Standalone Xray release tag in MaNixBlacks/x-ui, e.g. "xray-v26.12.22".
+	if after, ok := strings.CutPrefix(r.TagName, "xray-"); ok {
+		if m := xraySemverTagRe.FindStringSubmatch(after); len(m) == 4 {
+			return "v" + m[1] + "." + m[2] + "." + m[3], true
+		}
+	}
+	// Bundled Xray-core version declared in release notes/title (e.g. "Xray-core v26.12.22").
+	for _, src := range []string{r.Body, r.Name} {
+		if m := xrayVersionInNotesRe.FindStringSubmatch(src); len(m) == 2 {
+			return "v" + m[1], true
+		}
+	}
+	// Direct Xray-core semver tag (YY.M.D scheme, major >= 24).
+	if m := xraySemverTagRe.FindStringSubmatch(r.TagName); len(m) == 4 {
+		major, err := strconv.Atoi(m[1])
+		if err == nil && major >= 24 {
+			return r.TagName, true
+		}
+	}
+	return "", false
+}
+
+func (s *ServerService) fetchXrayReleaseCatalog() ([]string, map[string]string, error) {
 	const bufferSize = 8192
 
 	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, xrayReleasesURL, nil)
 	if reqErr != nil {
-		return nil, reqErr
+		return nil, nil, reqErr
 	}
 	resp, err := s.settingService.NewProxiedHTTPClient(10 * time.Second).Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
@@ -1020,42 +1074,41 @@ func (s *ServerService) GetXrayVersions() ([]string, error) {
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(bodyBytes, &errorResponse) == nil && errorResponse.Message != "" {
-			return nil, fmt.Errorf("GitHub API error: %s", errorResponse.Message)
+			return nil, nil, fmt.Errorf("GitHub API error: %s", errorResponse.Message)
 		}
-		return nil, fmt.Errorf("GitHub API returned status %d: %s", resp.StatusCode, resp.Status)
+		return nil, nil, fmt.Errorf("GitHub API returned status %d: %s", resp.StatusCode, resp.Status)
 	}
 
 	buffer := bytes.NewBuffer(make([]byte, bufferSize))
 	buffer.Reset()
 	if _, err := buffer.ReadFrom(io.LimitReader(resp.Body, maxXrayReleasesBytes)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var releases []Release
 	if err := json.Unmarshal(buffer.Bytes(), &releases); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var versions []string
+	tagByVersion := make(map[string]string, len(releases))
 	for _, release := range releases {
-		tagVersion := strings.TrimPrefix(release.TagName, "v")
-		tagParts := strings.Split(tagVersion, ".")
-		if len(tagParts) != 3 {
+		xrayVer, ok := extractXrayVersionFromRelease(release)
+		if !ok {
 			continue
 		}
-
-		major, err1 := strconv.Atoi(tagParts[0])
-		_, err2 := strconv.Atoi(tagParts[1])
-		_, err3 := strconv.Atoi(tagParts[2])
-		if err1 != nil || err2 != nil || err3 != nil {
+		if _, exists := tagByVersion[xrayVer]; exists {
 			continue
 		}
-
-		if major >= 3 {
-			versions = append(versions, release.TagName)
-		}
+		tagByVersion[xrayVer] = release.TagName
+		versions = append(versions, xrayVer)
 	}
-	return versions, nil
+	return versions, tagByVersion, nil
+}
+
+func (s *ServerService) GetXrayVersions() ([]string, error) {
+	versions, _, err := s.fetchXrayReleaseCatalog()
+	return versions, err
 }
 
 func (s *ServerService) StopXrayService() error {
@@ -1242,17 +1295,18 @@ func parseXrayDigestSHA256(dgst []byte) (string, error) {
 }
 
 func (s *ServerService) UpdateXray(version string) error {
-	versions, err := s.GetXrayVersions()
+	_, tagByVersion, err := s.fetchXrayReleaseCatalog()
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(versions, version) {
+	releaseTag, ok := tagByVersion[version]
+	if !ok {
 		return fmt.Errorf("xray version %q is not in the fetched release list", version)
 	}
 
 	// Keep the running core up until the swap. The download may need its panel egress
 	// bridge, and if the candidate fails the config check, clients stay on the old core.
-	zipFileName, err := s.downloadXRay(version)
+	zipFileName, err := s.downloadXRay(releaseTag)
 	if err != nil {
 		return err
 	}

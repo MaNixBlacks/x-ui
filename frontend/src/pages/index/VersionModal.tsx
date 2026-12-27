@@ -102,6 +102,14 @@ export default function VersionModal({ open, status, onClose, onBusy }: VersionM
   }
 
   const activeKeyStr = Array.isArray(activeKey) ? activeKey[0] : activeKey;
+  const rawCurrentVersion = status?.xray?.version?.trim() ?? '';
+  const currentVersion =
+    rawCurrentVersion && rawCurrentVersion !== 'Unknown'
+      ? rawCurrentVersion.startsWith('v')
+        ? rawCurrentVersion
+        : `v${rawCurrentVersion}`
+      : '';
+  const hasCurrentInList = !!currentVersion && versions.includes(currentVersion);
 
   return (
     <Modal open={open} title={t('pages.index.xrayUpdates')} footer={null} onCancel={onClose}>
@@ -124,11 +132,17 @@ export default function VersionModal({ open, status, onClose, onBusy }: VersionM
                     showIcon
                   />
                   <div className="version-list">
+                    {currentVersion && !hasCurrentInList && (
+                      <div key={`current-${currentVersion}`} className="version-list-item">
+                        <Tag color="blue">{currentVersion}</Tag>
+                        <Radio checked disabled />
+                      </div>
+                    )}
                     {versions.map((version, index) => (
                       <div key={version} className="version-list-item">
                         <Tag color={index % 2 === 0 ? 'purple' : 'green'}>{version}</Tag>
                         <Radio
-                          checked={version === `v${status?.xray?.version}`}
+                          checked={version === currentVersion}
                           onClick={() => switchXrayVersion(version)}
                         />
                       </div>
