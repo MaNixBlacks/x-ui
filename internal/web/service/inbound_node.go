@@ -2850,14 +2850,18 @@ func filterGuidTreeKeys(tree map[string][]string, allowed map[string]struct{}) m
 }
 
 func (s *InboundService) GetClientsLastOnline() (map[string]int64, error) {
-	return clientsLastOnline(database.GetDB(), false)
+	return clientsLastOnline(database.GetDB())
 }
 
 func (s *InboundService) GetClientsLastOnlineNonZero() (map[string]int64, error) {
-	return clientsLastOnline(database.GetDB(), true)
+	return clientsLastOnlineFiltered(database.GetDB(), true)
 }
 
-func clientsLastOnline(db *gorm.DB, nonZeroOnly bool) (map[string]int64, error) {
+func clientsLastOnline(db *gorm.DB) (map[string]int64, error) {
+	return clientsLastOnlineFiltered(db, false)
+}
+
+func clientsLastOnlineFiltered(db *gorm.DB, nonZeroOnly bool) (map[string]int64, error) {
 	q := db.Table("client_traffics").Select("email, last_online")
 	if nonZeroOnly {
 		q = q.Where("last_online > 0")
