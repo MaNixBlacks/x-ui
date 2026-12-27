@@ -44,7 +44,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.s
 ### Установка конкретной версии (опционально)
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.2
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.3
 ```
 
 ### После установки
@@ -63,6 +63,12 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-27 16:38 (UTC+3)` — Релиз [`v3.13.3`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.3) — Исправление паники `x-ui migrate` на blobless PostgreSQL
+- Устранён `SIGSEGV` (`nil pointer dereference` в `ListForInbound`) при повторном запуске `x-ui migrate` / `update.sh` на серверах, где `inbounds.settings` уже переведён в blobless (`"clients": []`): внутри `openPanelDatabase` миграция выполняется до публикации глобального `database.GetDB()`.
+- В `migrationRequirements(tx)` добавлен быстрый путь для blobless-инбаундов: вместо загрузки 100k–200k клиентов в память, 200k `SELECT COUNT(*)` и повторного `SyncInbound` недостающие строки `client_traffics` досоздаются одним SQL-запросом `INSERT ... SELECT ... NOT EXISTS ... ON CONFLICT (email) DO NOTHING`, а `testseed` для Vision VLESS проверяется через `client_inbounds`.
+- Для legacy-инбаундов при первой миграции также убран N+1 цикл `COUNT(*)` (заменён на батч `WHERE email IN ?`) и убран вызов `database.GetDB()`.
+- Добавлен регрессионный CI-тест `TestBloblessMigrateOnNilPublishedDB` (в отдельном процессе `go test`, где `database.GetDB() == nil`) и замер `migrate_50k` на живом PostgreSQL 17.
 
 ### `2026-12-27 16:23 (UTC+3)` — Релиз [`v3.13.2`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.2) — Исправление списка версий Xray
 - Исправлено окно **«Обновления Xray»** (`GET /panel/api/server/getXrayVersion`, `POST /panel/api/server/installXray/:version` и `VersionModal.tsx`):

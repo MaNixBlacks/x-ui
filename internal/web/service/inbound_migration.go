@@ -131,6 +131,28 @@ func (s *InboundService) MigrationRequirements() error {
 	return runInboundMigration(database.GetDB(), true, s.migrationRequirements)
 }
 
+// ensureMissingBloblessClientTraffics backfills any missing client_traffics
+// rows for a blobless local inbound in one set-based SQL statement on tx
+// (never touching global database.GetDB() or loading 100k+ clients into RAM).
+func ensureMissingBloblessClientTraffics(tx *gorm.DB, inboundID int) error {
+	return tx.Exec(`
+		INSERT INTO client_traffics (
+			inbound_id, enable, email, up, down, expiry_time, total,
+			reset, reset_day, reset_weekday, reset_max
+		)
+		SELECT
+			ci.inbound_id, c.enable, c.email, 0, 0, c.expiry_time, c.total_gb,
+			c.reset, c.reset_day, c.reset_weekday, c.reset_max
+		FROM clients AS c
+		JOIN client_inbounds AS ci ON ci.client_id = c.id
+		WHERE ci.inbound_id = ?
+		  AND c.email <> ''
+		  AND NOT EXISTS (
+			SELECT 1 FROM client_traffics AS ct WHERE ct.email = c.email
+		  )
+		ON CONFLICT (email) DO NOTHING`, inboundID).Error
+}
+
 func (s *InboundService) migrationRequirements(tx *gorm.DB) (err error) {
 	if tx.Name() == database.DialectSQLite && tx.Migrator().HasColumn(&model.Inbound{}, "all_time") {
 		if err = tx.Migrator().DropColumn(&model.Inbound{}, "all_time"); err != nil {
@@ -152,13 +174,49 @@ func (s *InboundService) migrationRequirements(tx *gorm.DB) (err error) {
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return
 	}
+	var dirtyInbounds []*model.Inbound
 	for inbound_index := range inbounds {
+		ib := inbounds[inbound_index]
 		settings := map[string]any{}
-		_ = json.Unmarshal([]byte(inbounds[inbound_index].Settings), &settings)
+		_ = json.Unmarshal([]byte(ib.Settings), &settings)
 		if raw, exists := settings["clients"]; exists && raw == nil {
 			settings["clients"] = []any{}
 		}
 		clients, ok := settings["clients"].([]any)
+
+		// Fast path for already-blobless local inbounds: clients live solely in
+		// normalized clients + client_inbounds tables, so avoid reading 200k rows,
+		// avoid calling global database.GetDB() (nil during openDB), and backfill
+		// missing client_traffics in a single SQL query.
+		if ok && len(clients) == 0 && isBloblessInbound(ib) {
+			if ib.Protocol == model.VLESS {
+				if _, hasTestseed := settings["testseed"]; hasTestseed {
+					var hasVision []int
+					if err = tx.Table("client_inbounds").
+						Select("client_id").
+						Where("inbound_id = ? AND flow_override = ?", ib.Id, "xtls-rprx-vision").
+						Limit(1).
+						Pluck("client_id", &hasVision).Error; err != nil {
+						return
+					}
+					if len(hasVision) == 0 {
+						delete(settings, "testseed")
+						var modifiedSettings []byte
+						modifiedSettings, err = json.Marshal(settings)
+						if err != nil {
+							return
+						}
+						ib.Settings = string(modifiedSettings)
+						dirtyInbounds = append(dirtyInbounds, ib)
+					}
+				}
+			}
+			if err = ensureMissingBloblessClientTraffics(tx, ib.Id); err != nil {
+				return
+			}
+			continue
+		}
+
 		if ok {
 			// Fix Client configuration problems
 			newClients := make([]any, 0, len(clients))
@@ -204,7 +262,7 @@ func (s *InboundService) migrationRequirements(tx *gorm.DB) (err error) {
 			// one client uses the exact xtls-rprx-vision flow. Older versions saved it
 			// for any non-empty flow (including the UDP variant) or kept it after the
 			// flow was cleared from the client modal — clean those up here.
-			if inbounds[inbound_index].Protocol == model.VLESS && !hasVisionFlow {
+			if ib.Protocol == model.VLESS && !hasVisionFlow {
 				delete(settings, "testseed")
 			}
 
@@ -214,37 +272,58 @@ func (s *InboundService) migrationRequirements(tx *gorm.DB) (err error) {
 				return
 			}
 
-			inbounds[inbound_index].Settings = string(modifiedSettings)
+			ib.Settings = string(modifiedSettings)
+			dirtyInbounds = append(dirtyInbounds, ib)
 		}
 
-		// Add client traffic row for all clients which has email
+		// Add client traffic row for all clients which have email (parsed directly
+		// from ib.Settings so migration never calls global database.GetDB()).
 		var modelClients []model.Client
-		modelClients, err = s.GetClients(inbounds[inbound_index])
+		modelClients, err = ParseInboundSettingsClients(ib.Settings)
 		if err != nil {
 			return
 		}
-		for _, modelClient := range modelClients {
-			if len(modelClient.Email) > 0 {
-				var count int64
-				if err = tx.Model(xray.ClientTraffic{}).Where("email = ?", modelClient.Email).Count(&count).Error; err != nil {
+		if len(modelClients) > 0 {
+			emails := make([]string, 0, len(modelClients))
+			for i := range modelClients {
+				if len(modelClients[i].Email) > 0 {
+					emails = append(emails, modelClients[i].Email)
+				}
+			}
+			existingTraffic := make(map[string]struct{}, len(emails))
+			for _, batch := range chunkStrings(emails, sqlInChunk) {
+				var found []string
+				if err = tx.Model(xray.ClientTraffic{}).Where("email IN ?", batch).Pluck("email", &found).Error; err != nil {
 					return
 				}
-				if count == 0 {
-					if err = s.AddClientStat(tx, inbounds[inbound_index].Id, &modelClient); err != nil {
-						return
-					}
+				for _, e := range found {
+					existingTraffic[e] = struct{}{}
 				}
+			}
+			for i := range modelClients {
+				if len(modelClients[i].Email) == 0 {
+					continue
+				}
+				if _, exists := existingTraffic[modelClients[i].Email]; exists {
+					continue
+				}
+				if err = s.AddClientStat(tx, ib.Id, &modelClients[i]); err != nil {
+					return
+				}
+				existingTraffic[modelClients[i].Email] = struct{}{}
 			}
 		}
 
 		// Heal clients table for installs where the one-shot seeder
 		// skipped clients due to a tgId-string unmarshal error.
-		if err = s.clientService.SyncInbound(tx, inbounds[inbound_index].Id, modelClients); err != nil {
+		if err = s.clientService.SyncInbound(tx, ib.Id, modelClients); err != nil {
 			return
 		}
 	}
-	if err = saveInChunks(tx, inbounds); err != nil {
-		return
+	if len(dirtyInbounds) > 0 {
+		if err = saveInChunks(tx, dirtyInbounds); err != nil {
+			return
+		}
 	}
 
 	// Remove orphaned traffics
@@ -378,7 +457,7 @@ func (s *InboundService) migrationRestoreVisionFlow(tx *gorm.DB) error {
 		if !changed {
 			continue
 		}
-		clients, err := s.GetClients(&model.Inbound{Settings: restored})
+		clients, err := ParseInboundSettingsClients(restored)
 		if err != nil {
 			return fmt.Errorf("parse clients for inbound %d during flow migration: %w", ib.Id, err)
 		}

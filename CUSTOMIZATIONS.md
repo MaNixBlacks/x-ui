@@ -4,6 +4,16 @@
 
 ---
 
+## `2026-12-27 16:38 (UTC+3)` — `v3.13.3` — Фикс `x-ui migrate` (nil `publishedDB` + быстрая миграция на 200k клиентах)
+
+- **`internal/web/service/inbound.go`:** в `GetClients` добавлена защита `if db := database.GetDB(); db != nil` для предотвращения паники при вызове до публикации глобального пула.
+- **`internal/web/service/inbound_migration.go`:**
+  - `migrationRequirements(tx)` больше не вызывает `s.GetClients` (`database.GetDB()`) и не переписывает уже blobless-инбаунды через `json.MarshalIndent` / `SyncInbound`; недостающие строки `client_traffics` досоздаются одним SQL-запросом `ensureMissingBloblessClientTraffics(tx, ib.Id)`, а `testseed` проверяется по `client_inbounds.flow_override`.
+  - Для legacy-инбаундов при первичной миграции N+1 цикл `SELECT COUNT(*)` заменён батч-проверкой `WHERE email IN ?`; `migrationRestoreVisionFlow` парсит `restored` напрямую через `ParseInboundSettingsClients`.
+- **Тесты (`blobless_scale_test.go`, `release.yml`):** добавлен отдельный прогон `TestBloblessMigrateOnNilPublishedDB` (строго с `database.GetDB() == nil` внутри `MaintenanceLease.InitDB`) и замер `MigrateDBOn` на 50 000 клиентах в PostgreSQL 17.
+
+---
+
 ## `2026-12-27 16:23 (UTC+3)` — `v3.13.2` — Реальный каталог версий Xray в окне «Обновления Xray»
 
 - **`internal/web/service/server.go`:**

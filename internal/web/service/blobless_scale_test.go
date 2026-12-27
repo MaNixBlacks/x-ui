@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/dbtest"
@@ -376,8 +378,123 @@ func TestBloblessPostgresScaleBenchmark(t *testing.T) {
 	if checkTraffic.Up != 1024*1500 || checkTraffic.Down != 4096*1500 {
 		t.Fatalf("unexpected traffic for user_1500: up=%d down=%d", checkTraffic.Up, checkTraffic.Down)
 	}
+	// 6. Re-running CLI migration (MigrateDBOn + MigrateBloblessInboundSettingsOn)
+	// on an already-blobless 50k-client PostgreSQL server must stay fast and keep
+	// settings tiny without panicking or rewriting 50k rows.
+	if err := db.Where("email = ?", "user_1@scale.test").Delete(&xray.ClientTraffic{}).Error; err != nil {
+		t.Fatalf("delete sample traffic row: %v", err)
+	}
+	t5 := time.Now()
+	if err := inboundSvc.MigrateDBOn(db); err != nil {
+		t.Fatalf("MigrateDBOn at 50k failed: %v", err)
+	}
+	if err := inboundSvc.MigrateBloblessInboundSettingsOn(db); err != nil {
+		t.Fatalf("MigrateBloblessInboundSettingsOn at 50k failed: %v", err)
+	}
+	migrateDur := time.Since(t5)
+	var restoredTraffic xray.ClientTraffic
+	if err := db.Where("email = ?", "user_1@scale.test").First(&restoredTraffic).Error; err != nil {
+		t.Fatalf("expected MigrateDBOn to restore missing client_traffics row: %v", err)
+	}
 	assertSettingsBlobTiny(t, ib.Id)
 
-	t.Logf("POSTGRES 50K SCALE RESULTS: create=%dms update=%dms delete=%dms save_inbound=%dms traffic_1500_active_48500_idle=%dms",
-		createDur.Milliseconds(), updateDur.Milliseconds(), deleteDur.Milliseconds(), saveInboundDur.Milliseconds(), trafficDur.Milliseconds())
+	t.Logf("POSTGRES 50K SCALE RESULTS: create=%dms update=%dms delete=%dms save_inbound=%dms traffic_1500_active_48500_idle=%dms migrate_50k=%dms",
+		createDur.Milliseconds(), updateDur.Milliseconds(), deleteDur.Milliseconds(), saveInboundDur.Milliseconds(), trafficDur.Milliseconds(), migrateDur.Milliseconds())
+}
+
+// TestBloblessMigrateOnNilPublishedDB reproduces `x-ui migrate` (openPanelDatabase)
+// where MigrateDBOn runs inside MaintenanceLease.InitDB BEFORE publishedDB is set
+// (database.GetDB() == nil). It verifies zero nil-DB panic on already-blobless
+// inbounds, automatic client_traffics backfill, and preservation of Vision testseed.
+func TestBloblessMigrateOnNilPublishedDB(t *testing.T) {
+	if database.GetDB() != nil {
+		t.Skip("must be run in a fresh test binary where database.GetDB() starts nil")
+	}
+	dsn := os.Getenv("XUI_TEST_PG_DSN")
+	if dsn != "" {
+		t.Setenv("XUI_DB_TYPE", "postgres")
+		t.Setenv("XUI_DB_DSN", dsn)
+	} else {
+		t.Setenv("XUI_DB_TYPE", "sqlite")
+	}
+	dbPath := t.TempDir() + "/nil-published.db"
+
+	lease, err := database.AcquireStartupMaintenance(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireStartupMaintenance: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = database.CloseDB()
+		_ = lease.Close()
+	})
+
+	inboundSvc := &InboundService{}
+	var ibID int
+	err = lease.InitDB(dbPath, func(conn *gorm.DB) error {
+		if database.GetDB() != nil {
+			return fmt.Errorf("expected database.GetDB() == nil inside InitDB callback")
+		}
+		if conn.Name() == database.DialectPostgres {
+			if err := conn.Exec("TRUNCATE TABLE client_traffics, client_inbounds, clients, inbounds RESTART IDENTITY CASCADE").Error; err != nil {
+				return err
+			}
+		}
+		ib := &model.Inbound{
+			UserId:         1,
+			Enable:         true,
+			Remark:         "vless-vision-blobless",
+			Port:           14439,
+			Protocol:       model.VLESS,
+			Tag:            "inbound-14439",
+			Settings:       `{"clients":[],"decryption":"none","fallbacks":[],"testseed":[1,2,3,4]}`,
+			StreamSettings: `{"network":"tcp","security":"reality"}`,
+			Sniffing:       `{"enabled":true}`,
+		}
+		if err := conn.Create(ib).Error; err != nil {
+			return err
+		}
+		ibID = ib.Id
+		rec := &model.ClientRecord{
+			Email:      "vision-nil-db@test",
+			UUID:       uuid.NewString(),
+			Flow:       "xtls-rprx-vision",
+			Enable:     true,
+			TotalGB:    10 << 30,
+			ExpiryTime: 1893456000000,
+		}
+		if err := conn.Create(rec).Error; err != nil {
+			return err
+		}
+		if err := conn.Create(&model.ClientInbound{
+			ClientId:     rec.Id,
+			InboundId:    ib.Id,
+			FlowOverride: "xtls-rprx-vision",
+		}).Error; err != nil {
+			return err
+		}
+		// Intentionally omit client_traffics row; MigrateDBOn must backfill it
+		// without calling database.GetDB() (which is nil right here).
+		if err := inboundSvc.MigrateDBOn(conn); err != nil {
+			return err
+		}
+		return inboundSvc.MigrateBloblessInboundSettingsOn(conn)
+	})
+	if err != nil {
+		t.Fatalf("InitDB + MigrateDBOn with nil publishedDB failed: %v", err)
+	}
+
+	var ct xray.ClientTraffic
+	if err := database.GetDB().Where("email = ?", "vision-nil-db@test").First(&ct).Error; err != nil {
+		t.Fatalf("expected backfilled client_traffics row: %v", err)
+	}
+	if ct.InboundId != ibID || ct.Total != 10<<30 {
+		t.Fatalf("unexpected backfilled traffic row: %+v", ct)
+	}
+	var rawSettings string
+	if err := database.GetDB().Model(&model.Inbound{}).Where("id = ?", ibID).Pluck("settings", &rawSettings).Error; err != nil {
+		t.Fatalf("pluck settings: %v", err)
+	}
+	if !strings.Contains(rawSettings, "testseed") {
+		t.Fatalf("expected Vision testseed to be preserved on blobless inbound, got: %s", rawSettings)
+	}
 }

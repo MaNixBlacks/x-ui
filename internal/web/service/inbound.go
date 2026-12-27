@@ -763,7 +763,9 @@ func (s *InboundService) GetClients(inbound *model.Inbound) ([]model.Client, err
 		return nil, err
 	}
 	if len(clients) == 0 && inbound != nil && inbound.Id > 0 && isBloblessInbound(inbound) {
-		return s.clientService.ListForInbound(nil, inbound.Id)
+		if db := database.GetDB(); db != nil {
+			return s.clientService.ListForInbound(db, inbound.Id)
+		}
 	}
 	return clients, nil
 }
