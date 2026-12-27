@@ -805,8 +805,343 @@ select_panel_port() {
 }
 
 wait_apt_locks() {
+    [[ -d /var/lib/apt || -d /var/lib/dpkg ]] || return 0
+    if command -v python3 > /dev/null 2>&1; then
+        python3 - <<'PYAPT' >&2
+import os, sys, time, signal, subprocess
+
+LOCK_FILES = [
+    "/var/lib/apt/lists/lock",
+    "/var/lib/dpkg/lock",
+    "/var/lib/dpkg/lock-frontend",
+    "/var/cache/apt/archives/lock",
+]
+DPKG_LOCKS = {"/var/lib/dpkg/lock", "/var/lib/dpkg/lock-frontend"}
+WATCH_FILES = ["/var/log/dpkg.log", "/var/lib/dpkg/status", "/var/lib/dpkg/updates"]
+WATCH_DIRS = ["/var/lib/apt/lists/partial", "/var/cache/apt/archives/partial"]
+PROTECTED_COMM = {"systemd", "init", "sshd", "x-ui", "xray", "postgres", "dockerd", "containerd"}
+
+STUCK_IDLE_SEC = int(os.environ.get("XUI_APT_STUCK_SEC", "30"))
+OLD_STUCK_IDLE_SEC = 15
+OLD_AGE_SEC = 900
+STOPPED_STUCK_SEC = 10
+MAX_WAIT_ACTIVE_SEC = int(os.environ.get("XUI_APT_MAX_WAIT", "240"))
+SAMPLE_INTERVAL = 5
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+def log(msg):
+    print(msg, flush=True)
+
+def read_uptime():
+    try:
+        with open("/proc/uptime", "r") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return 0.0
+
+def read_proc_tree():
+    procs = {}
+    children = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/stat", "r") as f:
+                s = f.read()
+            lp = s.find("(")
+            rp = s.rfind(")")
+            comm = s[lp + 1:rp]
+            fields = s[rp + 2:].split()
+            state = fields[0]
+            ppid = int(fields[1])
+            cpu = int(fields[11]) + int(fields[12])
+            start_ticks = int(fields[19])
+            procs[pid] = (ppid, state, comm, cpu, start_ticks)
+            children.setdefault(ppid, []).append(pid)
+        except Exception:
+            continue
+    return procs, children
+
+def my_ancestors(procs):
+    anc = {1}
+    pid = os.getpid()
+    while pid > 1 and pid not in anc:
+        anc.add(pid)
+        info = procs.get(pid)
+        if not info:
+            break
+        pid = info[0]
+    return anc
+
+def read_io(pid):
+    rc = wc = rb = wb = 0
+    try:
+        with open(f"/proc/{pid}/io", "r") as f:
+            for line in f:
+                k, sep, v = line.partition(":")
+                if not sep:
+                    continue
+                v = int(v.strip())
+                if k == "rchar": rc = v
+                elif k == "wchar": wc = v
+                elif k == "read_bytes": rb = v
+                elif k == "write_bytes": wb = v
+    except Exception:
+        pass
+    return rc + wc, rb + wb
+
+def find_lock_holders(exclude_pids, procs):
+    by_devino = {}
+    by_majminino = {}
+    for p in LOCK_FILES:
+        try:
+            st = os.stat(p)
+            by_devino[(st.st_dev, st.st_ino)] = p
+            by_majminino[(os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)] = p
+        except OSError:
+            continue
+    if not by_devino:
+        return {}
+
+    holders = {}
+    ofd_locks = set()
+    try:
+        with open("/proc/locks", "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 6 or parts[1] == "->":
+                    continue
+                pid_s, dev_s = parts[4], parts[5]
+                dparts = dev_s.split(":")
+                if len(dparts) != 3:
+                    continue
+                try:
+                    key = (int(dparts[0], 16), int(dparts[1], 16), int(dparts[2], 10))
+                except ValueError:
+                    continue
+                lp = by_majminino.get(key)
+                if not lp:
+                    continue
+                if pid_s.isdigit():
+                    pid = int(pid_s)
+                    if pid in procs and pid not in exclude_pids:
+                        holders.setdefault(pid, set()).add(lp)
+                    elif pid not in procs:
+                        ofd_locks.add(lp)
+                else:
+                    ofd_locks.add(lp)
+    except Exception:
+        ofd_locks.update(by_devino.values())
+
+    if ofd_locks:
+        for pid in list(procs.keys()):
+            if pid in exclude_pids:
+                continue
+            fddir = f"/proc/{pid}/fd"
+            try:
+                fds = os.listdir(fddir)
+            except Exception:
+                continue
+            for fd in fds:
+                fp = f"{fddir}/{fd}"
+                try:
+                    lnk = os.readlink(fp)
+                except Exception:
+                    continue
+                if lnk in ofd_locks or lnk.endswith("/lock") or lnk.endswith("/lock-frontend"):
+                    try:
+                        st = os.stat(fp)
+                        lp = by_devino.get((st.st_dev, st.st_ino))
+                        if lp and lp in ofd_locks:
+                            holders.setdefault(pid, set()).add(lp)
+                    except Exception:
+                        pass
+    return holders
+
+def fs_activity_sig():
+    sig = []
+    for p in WATCH_FILES:
+        try:
+            st = os.stat(p)
+            sig.append((p, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((p, 0, 0))
+    for d in WATCH_DIRS:
+        try:
+            sz = mt = cnt = 0
+            for ent in os.scandir(d):
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                    sz += st.st_size
+                    if st.st_mtime_ns > mt:
+                        mt = st.st_mtime_ns
+                    cnt += 1
+                except OSError:
+                    pass
+            sig.append((d, cnt, sz, mt))
+        except OSError:
+            sig.append((d, 0, 0, 0))
+    return tuple(sig)
+
+def subtree_pids(roots, children, exclude_pids):
+    seen = set()
+    stack = list(roots)
+    while stack:
+        p = stack.pop()
+        if p in seen or p in exclude_pids:
+            continue
+        seen.add(p)
+        for ch in children.get(p, []):
+            stack.append(ch)
+    return seen
+
+def snapshot(holders, procs, children, exclude_pids):
+    tree = subtree_pids(holders.keys(), children, exclude_pids)
+    cpu = rw_char = rw_disk = 0
+    for p in tree:
+        info = procs.get(p)
+        if not info:
+            continue
+        cpu += info[3]
+        c, d = read_io(p)
+        rw_char += c
+        rw_disk += d
+    return {
+        "tree": frozenset(tree),
+        "cpu": cpu,
+        "rw_char": rw_char,
+        "rw_disk": rw_disk,
+        "fs": fs_activity_sig(),
+    }
+
+def terminate_pids(pids, procs):
+    targets = [
+        p for p in sorted(pids, reverse=True)
+        if p > 1 and (procs.get(p, (0, "", ""))[2] not in PROTECTED_COMM)
+    ]
+    if not targets:
+        return
+    for p in targets:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(6):
+        if not [p for p in targets if os.path.exists(f"/proc/{p}")]:
+            return
+        time.sleep(1)
+    alive = [p for p in targets if os.path.exists(f"/proc/{p}")]
+    for p in alive:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+    for _ in range(4):
+        if not [p for p in alive if os.path.exists(f"/proc/{p}")]:
+            return
+        time.sleep(1)
+
+killed_dpkg_lock = False
+for _pass in range(3):
+    procs, children = read_proc_tree()
+    excl = my_ancestors(procs)
+    holders = find_lock_holders(excl, procs)
+    if not holders:
+        break
+
+    up = read_uptime()
+    desc = ", ".join(
+        f"PID {p} ({procs.get(p, (0,'?','?'))[2]}, state={procs.get(p, (0,'?','?'))[1]}, age={max(0, int(up - (procs[p][4] / CLK_TCK))) if p in procs and up > 0 else 0}s)"
+        for p in sorted(holders.keys())
+    )
+    log(f"Waiting for another apt/dpkg process: {desc}...")
+
+    prev = snapshot(holders, procs, children, excl)
+    idle_sec = stopped_sec = waited = 0
+    did_kill = False
+
+    while waited < MAX_WAIT_ACTIVE_SEC:
+        time.sleep(SAMPLE_INTERVAL)
+        waited += SAMPLE_INTERVAL
+        procs, children = read_proc_tree()
+        excl = my_ancestors(procs)
+        holders = find_lock_holders(excl, procs)
+        if not holders:
+            log(f"apt/dpkg lock released after {waited}s.")
+            break
+
+        cur = snapshot(holders, procs, children, excl)
+        progressed = (
+            (cur["cpu"] - prev["cpu"] >= 10)
+            or (cur["rw_char"] - prev["rw_char"] >= 4096)
+            or (cur["rw_disk"] - prev["rw_disk"] >= 4096)
+            or (cur["fs"] != prev["fs"])
+            or (cur["tree"] != prev["tree"])
+        )
+        all_stopped = all((procs.get(p, (0, "S"))[1] in ("T", "t", "Z")) for p in holders)
+        stopped_sec = (stopped_sec + SAMPLE_INTERVAL) if all_stopped else 0
+        if progressed:
+            idle_sec = 0
+            if waited % 10 == 0:
+                log(f"apt/dpkg still active ({waited}s), waiting...")
+        else:
+            idle_sec += SAMPLE_INTERVAL
+            if waited % 10 == 0:
+                log(f"apt/dpkg idle for {idle_sec}s, checking if stuck...")
+
+        up = read_uptime()
+        max_age = max(
+            (max(0, int(up - (procs[p][4] / CLK_TCK))) for p in holders if p in procs and up > 0),
+            default=0,
+        )
+        reason = ""
+        if stopped_sec >= STOPPED_STUCK_SEC:
+            reason = f"stopped/zombie for {stopped_sec}s"
+        elif max_age >= OLD_AGE_SEC and idle_sec >= OLD_STUCK_IDLE_SEC:
+            reason = f"age {max_age}s and idle {idle_sec}s"
+        elif idle_sec >= STUCK_IDLE_SEC:
+            reason = f"no progress for {idle_sec}s"
+
+        prev = cur
+        if reason:
+            tree = subtree_pids(holders.keys(), children, excl)
+            info_txt = ", ".join(f"PID {p} ({procs.get(p, (0,'','?'))[2]})" for p in sorted(holders.keys()))
+            log(f"Terminating stuck apt/dpkg process ({reason}): {info_txt}...")
+            if any(lset & DPKG_LOCKS for lset in holders.values()):
+                killed_dpkg_lock = True
+            terminate_pids(tree, procs)
+            did_kill = True
+            time.sleep(2)
+            break
+
+    if not did_kill:
+        break
+
+need_repair = killed_dpkg_lock
+if not need_repair:
+    try:
+        aud = subprocess.run(["dpkg", "--audit"], capture_output=True, text=True, timeout=15)
+        if (aud.stdout or "").strip():
+            need_repair = True
+    except Exception:
+        pass
+
+if need_repair:
+    log("Repairing interrupted dpkg state (dpkg --configure -a)...")
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    subprocess.run(
+        ["timeout", "120", "dpkg", "--configure", "-a", "--force-confdef", "--force-confold"],
+        env=env,
+        check=False,
+    )
+PYAPT
+        return 0
+    fi
+
     local waited=0
-    while (( waited < 180 )); do
+    while (( waited < 60 )); do
         local busy=0
         if command -v fuser > /dev/null 2>&1; then
             fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend /var/cache/apt/archives/lock > /dev/null 2>&1 && busy=1
@@ -814,31 +1149,39 @@ wait_apt_locks() {
             busy=1
         fi
         (( busy == 0 )) && return 0
-        (( waited == 0 )) && echo -e "${yellow}Waiting for another apt/dpkg process to finish...${plain}" >&2
-        sleep 3
-        waited=$((waited + 3))
+        (( waited % 10 == 0 )) && echo -e "${yellow}Waiting for another apt/dpkg process to finish (${waited}s)...${plain}" >&2
+        sleep 5
+        waited=$((waited + 5))
     done
     return 0
 }
 
 apt_retry() {
-    local attempt out rc
+    local attempt rc tmp_log
+    tmp_log=$(mktemp) || tmp_log="/tmp/xui-apt-$$.log"
     for ((attempt = 1; attempt <= 24; attempt++)); do
         wait_apt_locks
-        rc=0
-        out=$(DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 "$@" 2>&1) || rc=$?
+        : > "$tmp_log"
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30 "$@" 2>&1 | tee "$tmp_log" >&2
+        rc=${PIPESTATUS[0]}
         if [[ $rc -eq 0 ]]; then
-            [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+            rm -f "$tmp_log"
             return 0
         fi
-        if grep -qiE 'Could not get lock|Unable to lock|dpkg frontend lock|is held by process' <<< "$out"; then
+        if grep -qiE 'dpkg was interrupted' "$tmp_log"; then
+            echo -e "${yellow}dpkg was interrupted; running dpkg --configure -a...${plain}" >&2
+            DEBIAN_FRONTEND=noninteractive timeout 120 dpkg --configure -a --force-confdef --force-confold >&2 || true
+            continue
+        fi
+        if grep -qiE 'Could not get lock|Unable to lock|dpkg frontend lock|is held by process' "$tmp_log"; then
             echo -e "${yellow}apt lock busy (attempt ${attempt}/24); retrying in 5s...${plain}" >&2
             sleep 5
             continue
         fi
-        printf '%s\n' "$out" >&2
+        rm -f "$tmp_log"
         return "$rc"
     done
+    rm -f "$tmp_log"
     echo -e "${red}Timed out waiting for apt/dpkg lock.${plain}" >&2
     return 1
 }
