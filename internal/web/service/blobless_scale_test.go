@@ -127,17 +127,14 @@ func TestBloblessLifecycleCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRecordByEmail: %v", err)
 	}
-	if _, err := clientSvc.Update(inboundSvc, rec.Id, &ClientCreatePayload{
-		InboundIds: []int{ib.Id},
-		Client: model.Client{
-			ID:      c1ID,
-			Email:   "alpha@test",
-			Flow:    "xtls-rprx-vision",
-			Enable:  true,
-			Comment: "updated-modern",
-			SubID:   "sub-alpha",
-		},
-	}); err != nil {
+	if _, err := clientSvc.Update(inboundSvc, rec.Id, model.Client{
+		ID:      c1ID,
+		Email:   "alpha@test",
+		Flow:    "xtls-rprx-vision",
+		Enable:  true,
+		Comment: "updated-modern",
+		SubID:   "sub-alpha",
+	}, 0); err != nil {
 		t.Fatalf("Update failed: %v", err)
 	}
 	assertSettingsBlobTiny(t, ib.Id)
@@ -321,17 +318,14 @@ func TestBloblessPostgresScaleBenchmark(t *testing.T) {
 		t.Fatalf("GetRecordByEmail: %v", err)
 	}
 	t1 := time.Now()
-	if _, err := clientSvc.Update(inboundSvc, rec.Id, &ClientCreatePayload{
-		InboundIds: []int{ib.Id},
-		Client: model.Client{
-			ID:      rec.UUID,
-			Email:   rec.Email,
-			Flow:    "xtls-rprx-vision",
-			Enable:  true,
-			Comment: "scale-updated",
-			SubID:   rec.SubID,
-		},
-	}); err != nil {
+	if _, err := clientSvc.Update(inboundSvc, rec.Id, model.Client{
+		ID:      rec.UUID,
+		Email:   rec.Email,
+		Flow:    "xtls-rprx-vision",
+		Enable:  true,
+		Comment: "scale-updated",
+		SubID:   rec.SubID,
+	}, 0); err != nil {
 		t.Fatalf("Update at 50k failed: %v", err)
 	}
 	updateDur := time.Since(t1)

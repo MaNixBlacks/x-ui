@@ -3548,7 +3548,7 @@ func (s *ClientService) bulkSetEnableInboundClients(inboundSvc *InboundService, 
 					return false
 				}
 			}
-			advancePushedInbound(rt, prevSettings, string(newSettings), oldInbound)
+			advancePushedInbound(rt, prevSettings, oldInbound.Settings, oldInbound)
 			return true
 		})
 	} else {
