@@ -18,6 +18,7 @@ type TuicJob struct {
 	inboundService  service.InboundService
 	runMu           sync.Mutex
 	lastSpeedSample time.Time
+	journalChecked  bool
 }
 
 func NewTuicJob() *TuicJob {
@@ -28,13 +29,6 @@ func (j *TuicJob) Run() {
 	j.runMu.Lock()
 	defer j.runMu.Unlock()
 
-	tuicJournalMu.Lock()
-	journalErr := j.replayTuicJournal()
-	tuicJournalMu.Unlock()
-	if journalErr != nil {
-		logger.Warning("tuic job: recover traffic journal failed:", journalErr)
-	}
-
 	desired, err := j.inboundService.DesiredTuicInstances()
 	if err != nil {
 		logger.Warning("tuic job: get desired instances failed:", err)
@@ -42,6 +36,23 @@ func (j *TuicJob) Run() {
 	}
 
 	mgr := tuic.GetManager()
+	running := mgr.HasRunning()
+	if !j.journalChecked || running || len(desired) > 0 {
+		tuicJournalMu.Lock()
+		journalErr := j.replayTuicJournal()
+		tuicJournalMu.Unlock()
+		if journalErr != nil {
+			logger.Warning("tuic job: recover traffic journal failed:", journalErr)
+			j.journalChecked = false
+		} else {
+			j.journalChecked = !running && len(desired) == 0
+		}
+	}
+
+	if len(desired) == 0 && !running {
+		return
+	}
+
 	mgr.Reconcile(desired)
 
 	_, clientDeltas := mgr.CollectAllTraffic()

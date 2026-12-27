@@ -29,6 +29,11 @@ func (j *MtprotoJob) Run() {
 		return
 	}
 
+	mgr := mtproto.GetManager()
+	if len(desired) == 0 && !mgr.HasRunning() {
+		return
+	}
+
 	routedTags := make(map[string]bool)
 	for _, inst := range desired {
 		if inst.RouteThroughXray {
@@ -36,7 +41,6 @@ func (j *MtprotoJob) Run() {
 		}
 	}
 
-	mgr := mtproto.GetManager()
 	mgr.Reconcile(desired)
 
 	deltas, fronted, onlineEmails, observedTags := mgr.CollectTraffic()

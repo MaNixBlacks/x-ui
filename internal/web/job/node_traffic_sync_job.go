@@ -153,6 +153,22 @@ func (j *NodeTrafficSyncJob) Run() {
 	}
 	j.inboundService.RetainSyncedNodeOnlineClients(nodes)
 
+	if len(nodes) == 0 && !j.hadNodes &&
+		len(j.polls) == 0 && len(j.configs) == 0 &&
+		len(j.retirements) == 0 && len(j.routing) == 0 && len(j.fences) == 0 {
+		if websocket.HasClients() && !j.inboundService.HasFreshXrayOnlineSample() {
+			// Standalone panels also need to refresh attribution while Xray is unpolled.
+			j.startPeriodicWorker("local-online-publish", &j.publishing, func() {
+				websocket.BroadcastTraffic(map[string]any{
+					"nodeTraffics":   []*xray.Traffic{},
+					"onlineByGuid":   j.inboundService.GetOnlineClientsByGuid(),
+					"activeInbounds": j.inboundService.GetActiveInboundsByGuid(),
+				})
+			})
+		}
+		return
+	}
+
 	present := make(map[int]*model.Node, len(nodes))
 	for _, node := range nodes {
 		present[node.Id] = node

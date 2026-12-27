@@ -1794,7 +1794,7 @@ func (x *XrayAPI) getTraffic(ctx context.Context, requireComplete bool, confirm 
 		x.statsBaselined = make(map[string]bool, len(statsFamilies))
 	}
 	var coverage TrafficCoverage
-	var live []*statsService.Stat
+	liveCount := 0
 	for i, family := range statsFamilies {
 		resp := responses[i]
 		if resp == nil {
@@ -1815,7 +1815,7 @@ func (x *XrayAPI) getTraffic(ctx context.Context, requireComplete bool, confirm 
 			if !strings.HasPrefix(stat.Name, family) {
 				continue
 			}
-			live = append(live, stat)
+			liveCount++
 			lastValue, ok := x.StatsLastValues[stat.Name]
 			x.StatsLastValues[stat.Name] = stat.Value
 			if baselinePass {
@@ -1847,12 +1847,21 @@ func (x *XrayAPI) getTraffic(ctx context.Context, requireComplete bool, confirm 
 	// Drop delta baselines for stats that no longer exist (deleted inbounds or
 	// clients), which otherwise linger until the next Xray restart. Only rebuild
 	// when the map has drifted past 2x the live set, so the steady-state hot path
-	// stays allocation-free.
+	// stays allocation-free (no 400k-element slice accumulated on every poll).
 	// A family that failed is not gone, so its baselines stay.
-	if n := len(live); n > 0 && len(failed) == 0 && len(x.StatsLastValues) > 2*n {
-		pruned := make(map[string]int64, n)
-		for _, stat := range live {
-			pruned[stat.Name] = x.StatsLastValues[stat.Name]
+	if liveCount > 0 && len(failed) == 0 && len(x.StatsLastValues) > 2*liveCount {
+		pruned := make(map[string]int64, liveCount)
+		for i, family := range statsFamilies {
+			resp := responses[i]
+			if resp == nil {
+				continue
+			}
+			for _, stat := range resp.GetStat() {
+				if !strings.HasPrefix(stat.Name, family) {
+					continue
+				}
+				pruned[stat.Name] = x.StatsLastValues[stat.Name]
+			}
 		}
 		x.StatsLastValues = pruned
 	}

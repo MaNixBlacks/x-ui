@@ -231,6 +231,7 @@ func (s *OutboundSubscriptionService) Create(remark, rawURL, tagPrefix, userAgen
 			return nil, err
 		}
 	}
+	InvalidatePresenceOutboundSubs()
 	return sub, nil
 }
 
@@ -289,7 +290,11 @@ func (s *OutboundSubscriptionService) Update(id int, remark, rawURL, tagPrefix, 
 	if oldEffective != newEffective {
 		s.rewriteStoredPrefix(sub, oldEffective, newEffective, updates)
 	}
-	return database.GetDB().Model(&model.OutboundSubscription{}).Where("id = ?", sub.Id).Updates(updates).Error
+	if err := database.GetDB().Model(&model.OutboundSubscription{}).Where("id = ?", sub.Id).Updates(updates).Error; err != nil {
+		return err
+	}
+	InvalidatePresenceOutboundSubs()
+	return nil
 }
 
 // rewriteStoredPrefix moves the stored tags and identities to the new prefix at edit time,
@@ -357,7 +362,11 @@ func (s *OutboundSubscriptionService) rewriteStoredPrefix(sub *model.OutboundSub
 
 // Delete removes a subscription.
 func (s *OutboundSubscriptionService) Delete(id int) error {
-	return database.GetDB().Delete(&model.OutboundSubscription{}, id).Error
+	if err := database.GetDB().Delete(&model.OutboundSubscription{}, id).Error; err != nil {
+		return err
+	}
+	InvalidatePresenceOutboundSubs()
+	return nil
 }
 
 // GetLastOutbounds returns the last successfully fetched outbounds for a subscription
@@ -392,9 +401,17 @@ func (s *OutboundSubscriptionService) Refresh(id int) ([]any, error) {
 // returning how many were refreshed and how many carried changed content.
 func (s *OutboundSubscriptionService) RefreshAllEnabled() (refreshed, changed int, err error) {
 	db := database.GetDB()
+	gen, empty := presenceCache.checkEmpty(db, presenceOutboundSubs)
+	if empty {
+		return 0, 0, nil
+	}
 	var subs []*model.OutboundSubscription
 	if err := db.Where("enabled = ?", true).Find(&subs).Error; err != nil {
 		return 0, 0, err
+	}
+	if len(subs) == 0 {
+		presenceCache.markEmpty(db, presenceOutboundSubs, gen)
+		return 0, 0, nil
 	}
 	now := time.Now().Unix()
 	refreshed, changed = 0, 0
@@ -932,9 +949,18 @@ func (s *OutboundSubscriptionService) AllActiveOutbounds() ([]any, error) {
 // ActiveAmneziaWGOutbounds returns the subscribed amneziawg outbounds config generation keeps,
 // without xray-core builds or drop logs: the AmneziaWG job calls it every tick.
 func (s *OutboundSubscriptionService) ActiveAmneziaWGOutbounds() ([]json.RawMessage, error) {
+	db := database.GetDB()
+	gen, empty := presenceCache.checkEmpty(db, presenceOutboundSubs)
+	if empty {
+		return nil, nil
+	}
 	var subs []*model.OutboundSubscription
-	if err := database.GetDB().Where("enabled = ?", true).Find(&subs).Error; err != nil {
+	if err := db.Where("enabled = ?", true).Find(&subs).Error; err != nil {
 		return nil, err
+	}
+	if len(subs) == 0 {
+		presenceCache.markEmpty(db, presenceOutboundSubs, gen)
+		return nil, nil
 	}
 	ownPorts := xrayOwnPorts()
 	var out []json.RawMessage

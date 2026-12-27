@@ -20,6 +20,10 @@ import (
 // every secret is filtered away are omitted so Reconcile stops their sidecar.
 func (s *InboundService) DesiredMtprotoInstances() ([]mtproto.Instance, error) {
 	db := database.GetDB()
+	gen, empty := presenceCache.checkEmpty(db, presenceMtproto)
+	if empty {
+		return nil, nil
+	}
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).
 		Where("protocol = ? AND enable = ? AND node_id IS NULL", model.MTProto, true).
@@ -28,6 +32,7 @@ func (s *InboundService) DesiredMtprotoInstances() ([]mtproto.Instance, error) {
 		return nil, err
 	}
 	if len(inbounds) == 0 {
+		presenceCache.markEmpty(db, presenceMtproto, gen)
 		return nil, nil
 	}
 

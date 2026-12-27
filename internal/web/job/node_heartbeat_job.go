@@ -175,6 +175,13 @@ func (j *NodeHeartbeatJob) Run() {
 	generation := database.ConnectionGeneration()
 	restored := j.generation != generation
 	j.generation = generation
+	if len(nodes) == 0 && len(j.nodes) == 0 &&
+		len(j.probes.active) == 0 && len(j.probes.pending) == 0 &&
+		len(j.descendants.active) == 0 && len(j.descendants.pending) == 0 &&
+		len(j.health) == 0 && len(j.transitions) == 0 {
+		j.tick++
+		return
+	}
 	j.nodes = make(map[int]*model.Node, len(nodes))
 	for _, n := range nodes {
 		if n.Enable {

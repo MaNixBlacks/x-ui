@@ -3949,6 +3949,7 @@ func migratePostgresScaleIndexes(conn *gorm.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_ct_active_total ON client_traffics (id) WHERE enable = true AND total > 0`,
 		`CREATE INDEX IF NOT EXISTS idx_ct_quota_exceeded ON client_traffics (id) WHERE enable = true AND total > 0 AND up + down >= total`,
 		`CREATE INDEX IF NOT EXISTS idx_ct_auto_renew ON client_traffics (expiry_time) WHERE (reset > 0 OR reset_day > 0 OR reset_weekday > 0) AND expiry_time > 0`,
+		`CREATE INDEX IF NOT EXISTS idx_ct_last_online_pos ON client_traffics (email, last_online) WHERE last_online > 0`,
 		`CREATE INDEX IF NOT EXISTS idx_ci_inbound_client ON client_inbounds (inbound_id, client_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_clients_limit_ip_pos ON clients (id) WHERE limit_ip > 0`,
 	}

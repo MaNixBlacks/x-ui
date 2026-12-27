@@ -27,6 +27,10 @@ import (
 // DesiredMtprotoInstances, which this mirrors exactly.
 func (s *InboundService) DesiredAmneziaWGInstances() ([]amneziawg.Instance, error) {
 	db := database.GetDB()
+	gen, empty := presenceCache.checkEmpty(db, presenceAmneziaWG)
+	if empty {
+		return nil, nil
+	}
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).
 		Where("protocol = ? AND enable = ? AND node_id IS NULL", model.AmneziaWG, true).
@@ -35,6 +39,7 @@ func (s *InboundService) DesiredAmneziaWGInstances() ([]amneziawg.Instance, erro
 		return nil, err
 	}
 	if len(inbounds) == 0 {
+		presenceCache.markEmpty(db, presenceAmneziaWG, gen)
 		return nil, nil
 	}
 

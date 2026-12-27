@@ -376,6 +376,9 @@ func loadAllClientInboundAggregated(db *gorm.DB, into map[int][]int) error {
 		return err
 	}
 	defer rows.Close()
+	// Most clients on high-scale nodes share the exact same inbound-id CSV (e.g. "3").
+	// Interning the parsed []int avoids 100k-200k duplicate slice allocations and Atoi loops.
+	interned := make(map[string][]int, 16)
 	for rows.Next() {
 		var clientID int
 		var csv sql.NullString
@@ -383,6 +386,10 @@ func loadAllClientInboundAggregated(db *gorm.DB, into map[int][]int) error {
 			return err
 		}
 		if !csv.Valid || csv.String == "" {
+			continue
+		}
+		if cached, ok := interned[csv.String]; ok {
+			into[clientID] = cached
 			continue
 		}
 		ids := make([]int, 0, strings.Count(csv.String, ",")+1)
@@ -397,6 +404,7 @@ func loadAllClientInboundAggregated(db *gorm.DB, into map[int][]int) error {
 			}
 			s = rest
 		}
+		interned[csv.String] = ids
 		into[clientID] = ids
 	}
 	return rows.Err()

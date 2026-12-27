@@ -1125,7 +1125,15 @@ func (a *ClientController) activeInbounds(c *gin.Context) {
 }
 
 func (a *ClientController) lastOnline(c *gin.Context) {
-	data, err := a.inboundService.GetClientsLastOnline()
+	var (
+		data map[string]int64
+		err  error
+	)
+	if c.Query("includeZero") == "1" {
+		data, err = a.inboundService.GetClientsLastOnline()
+	} else {
+		data, err = a.inboundService.GetClientsLastOnlineNonZero()
+	}
 	writeNodeObj(c, data, err, func() *nodepb.Envelope {
 		return &nodepb.Envelope{
 			Obj: &nodepb.Envelope_LastOnlineMap{

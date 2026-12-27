@@ -497,6 +497,7 @@ func ReadDisabledInboundMove(ctx context.Context, userID, inboundID int) (Inboun
 }
 
 func ChangeDisabledInboundMove(ctx context.Context, userID int, operationID, action string) error {
+	defer InvalidatePresenceInboundMoves()
 	end, ok := BeginDatabaseWork()
 	if !ok {
 		return ErrDatabaseRestoring
@@ -539,13 +540,19 @@ func RunOneDisabledInboundMove(ctx context.Context) error {
 		return ErrDatabaseRestoring
 	}
 	defer end()
-	db := database.GetDB().WithContext(ctx)
+	baseDB := database.GetDB()
+	gen, empty := presenceCache.checkEmpty(baseDB, presenceInboundMoves)
+	if empty {
+		return nil
+	}
+	db := baseDB.WithContext(ctx)
 	current := inboundmove.CurrentIncarnation()
 	var job model.InboundMoveJob
 	err := db.Select("id", "operation_id", "coordinator_incarnation", "phase").
 		Where("keep_disabled = ? AND phase IN ?", true, []string{inboundmove.Executing, inboundmove.CleanupPending}).
 		Order("id").Take(&job).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		presenceCache.markEmpty(baseDB, presenceInboundMoves, gen)
 		return nil
 	}
 	if err != nil {

@@ -72,7 +72,8 @@ jobs:
             08-xray-core-socks-outbound-splice.patch \
             09-xray-core-sharded-global-counters-and-fast-querystats.patch \
             10-xray-core-lockfree-log-and-hotpath-cpu.patch \
-            11-xray-core-lockfree-router-balancer-observatory-quic.patch; do
+            11-xray-core-lockfree-router-balancer-observatory-quic.patch \
+            12-xray-core-hotpath-copy-router-pipe-dns.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -81,7 +82,7 @@ jobs:
           cd "$WORK/Xray-core"
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
-            CGO_ENABLED=0 go test ./common/protocol ./common/protocol/quic/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./transport/internet/stat/...
+            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/protocol ./common/protocol/quic/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./transport/internet/stat/...
             CGO_ENABLED=0 go test -skip 'TestChinaSites' ./app/router/...
           fi
 
@@ -250,8 +251,8 @@ jobs:
           go test -v ./internal/util/version ./internal/util/sys
           go test -v ./internal/xray -run 'TestGetTraffic|TestDefaultXrayGCSettings|TestParse.*TrafficStat'
           go test -v ./internal/web/service -run '^TestBloblessMigrateOnNilPublishedDB$'
-          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseGeofileDigest|TestParseXrayDigest|TestGetXrayVersionsCatalogAndResolution|TestUpdateXray|TestParseProxyOutboundsJSON|TestDoGitHubRequest|TestXrayPerfSettings|TestCpuSupportsAMD64v3|TestGetInboundsSlim'
-          go test -v ./internal/web/job -run 'TestRun_SkipsWhenClientIpTrackingDisabled|TestRun_RecordsIpsWhenFail2banDisabled'
+          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseGeofileDigest|TestParseXrayDigest|TestGetXrayVersionsCatalogAndResolution|TestUpdateXray|TestParseProxyOutboundsJSON|TestDoGitHubRequest|TestXrayPerfSettings|TestCpuSupportsAMD64v3|TestGetInboundsSlim|TestPresenceCache|TestGetClientsLastOnlineNonZero|TestCanonicalizeClientTraffic|TestLoadAllClientInboundAggregated'
+          go test -v ./internal/web/job -run 'TestRun_SkipsWhenClientIpTrackingDisabled|TestRun_RecordsIpsWhenFail2banDisabled|TestTuicJob_TrafficAccounting|TestBackgroundNodeJobs_SkipNodeDashboardStatQueries|TestNodeTrafficSyncDropsOnlineClientsOfUnsyncedNodes'
           go test -v ./internal/web -run 'TestJobCadences|TestStartXrayTraffic|TestRoutesContract'
 
   build-xui:

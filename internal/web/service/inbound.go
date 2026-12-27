@@ -1604,6 +1604,7 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, boo
 
 func (s *InboundService) AddInboundContext(ctx context.Context, inbound *model.Inbound) (*model.Inbound, bool, error) {
 	defer InvalidateSubData()
+	defer InvalidatePresenceInbounds()
 	inbound.Id = 0
 	if err := normalizeVlessFallbacks(inbound); err != nil {
 		return nil, false, err
@@ -1948,6 +1949,7 @@ func differentInboundHosts(a, b *int) bool {
 
 func (s *InboundService) DelInbound(id int) (bool, error) {
 	defer InvalidateSubData()
+	defer InvalidatePresenceInbounds()
 	needRestart, nodePush, err := s.delInbound(id)
 	if nodePush != nil {
 		nodePush()
@@ -2111,6 +2113,7 @@ type BulkDelInboundReport struct {
 // xray at most once.
 func (s *InboundService) DelInbounds(ids []int) (BulkDelInboundResult, bool, error) {
 	defer InvalidateSubData()
+	defer InvalidatePresenceInbounds()
 	result := BulkDelInboundResult{}
 	needRestart := false
 	var pushIDs []int
@@ -2392,6 +2395,7 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 
 func (s *InboundService) UpdateInboundContext(ctx context.Context, inbound *model.Inbound) (*model.Inbound, bool, error) {
 	defer InvalidateSubData()
+	defer InvalidatePresenceInbounds()
 	var pushSum [32]byte
 	if s.FromNodeSync {
 		raw, _ := json.Marshal([2]any{strings.TrimSpace(s.MasterGuid), inbound})

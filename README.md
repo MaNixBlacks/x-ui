@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.8
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.9
 ```
 
 ### После установки
@@ -59,6 +59,19 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-27 23:55 (UTC+3)` — Релиз [`v3.13.0.9`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.9) — Глубокие оптимизации горячих путей Xray-core + экономия CPU/RAM на нодах X-UI
+- **Xray-core (патч `12-xray-core-hotpath-copy-router-pipe-dns.patch`, 100% без изменения поведения):**
+  - **Zero-alloc `buf.Copy`, `ReadVReader` и `BufferToBytesWriter` (`common/buf/`):** убраны аллокации среза/замыканий `[]dataHandler` и `readFn` на каждом TCP-соединении и `readv`-сисколле, убраны 3 `defer` на каждую запись `WriteMultiBuffer` + fast-path для одиночного буфера.
+  - **Оптимизация `common/pipe` (`common/pipe/impl.go`):** убраны лишние сигналы `writeSignal`/`readSignal` при отсутствии ожидающих писателей и непустом буфере, а `ReadMultiBufferTimeout` проверяет уже буферизованные данные до создания `time.NewTimer`.
+  - **Ленивое форматирование `errors.New` (`common/errors/errors.go`):** `runtime.FuncForPC` + кэш `sync.Map` вызываются только при реальном чтении `.Error()` или логировании (а не на каждом внутреннем `io.EOF` / `ErrClose`).
+  - **Ускорение маршрутизатора (`app/router/`):** встроены стековые `[1]net.IP` массивы в `session.Context` (0 heap-аллокаций на `GetSourceIPs`/`GetTargetIPs`/`GetLocalIPs`), однократный ASCII-lowercase домена на все правила, пропуск обёртки `*ConditionChan` для правил с 1 условием.
+  - **Устранение двойного DNS-запроса на каждом direct TCP-соединении (`proxy/freedom/freedom.go`, `app/dns/`):** `freedom` переиспользует IP, уже разрешённый для проверки приватных адресов (с сохранением RFC 6555 Happy Eyeballs для смешанных v4+v6 и откатом на домен при ошибке); precomputed `defaultClients` и защита debug-форматирования в `app/dns/dns.go`; 1 аллокация вместо 3 в `localdns`.
+- **X-UI и PostgreSQL (авто-экономия ресурсов на standalone-нодах):**
+  - **Кэш пустых таблиц (`presence_cache.go`) + idle fast-paths в фоновых джобах:** `NodeTrafficSyncJob`, `NodeHeartbeatJob`, `MtprotoJob`, `AmneziaWGJob`, `TuicJob`, `OutboundSubscriptionJob` и `InboundMoveJob` кэшируют «0 записей в БД» на 30с и мгновенно сбрасываются через GORM write-хуки + post-commit инвалидацию при добавлении любой ноды/сайдкар-инбаунда/подписки — 0 лишних SQL-запросов, горутин и `os.ReadDir` на нодах, с полной работоспособностью при подключении любой функции.
+  - **Адаптивный `RefreshStatus` + настройка `metricsHistoryPersistEnable` (выкл. по умолчанию):** сбор системных метрик и `XrayMetricsService.Sample` работают раз в **2с**, когда открыт браузер (WebSocket), и автоматически замедляются до **10с** в простое; минутная и shutdown-запись 7-дневной истории на диск отключена по умолчанию (живые графики в ОЗУ работают, включается тумблером в Настройки → Общие).
+  - **`gzip.BestSpeed` + лёгкий `/panel/api/clients/lastOnline`:** сжатие API переведено с уровня 6 на `BestSpeed` (1), `/panel/api/clients/lastOnline` по умолчанию опускает клиентов с `last_online = 0` (`?includeZero=1` для полного списка), добавлен покрывающий частичный индекс PostgreSQL `idx_ct_last_online_pos`.
+  - **Дополнительные zero-overhead оптимизации:** убран 8 МБ срез `live` на 400k счётчиков в `internal/xray/api.go`, закэшировано число физических ядер CPU (убран парсинг 120 КБ `/proc/cpuinfo` на каждом тике), zero-clone fast-path в `canonicalizeClientTraffic`, интернирование `[]int` в `loadAllClientInboundAggregated` (1 слайс вместо 200k в `ClientService.List()`).
 
 ### `2026-12-27 23:15 (UTC+3)` — Релиз [`v3.13.0.8`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.8) — Оптимизации CPU и RAM для нод (100% без изменения поведения)
 - **Xray-core (патч `11-xray-core-lockfree-router-balancer-observatory-quic.patch`):**

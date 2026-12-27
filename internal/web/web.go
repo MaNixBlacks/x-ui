@@ -241,7 +241,8 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	engine.Use(controller.CaptureInboundPeerExportWriter(basePath))
 	// The bundles are served below from a gzip copy made once per file: compressing them
 	// per request lets every stalled download pin its own compressor until WriteTimeout.
-	engine.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{assetsBasePath})))
+	// BestSpeed cuts API JSON compression CPU by ~3-4x with minimal size delta.
+	engine.Use(gzip.Gzip(gzip.BestSpeed, gzip.WithExcludedPaths([]string{assetsBasePath})))
 
 	store := cookie.NewStore(secret)
 	// Configure default session cookie options, including expiration (MaxAge)
@@ -924,8 +925,10 @@ func (s *Server) stop(ctx context.Context, stopXray bool, stopTgBot bool) error 
 			return nil
 		})
 	}
-	if err := runPanelStopPhase("system metrics", service.PersistSystemMetrics); err != nil {
-		logger.Warning("persist system metrics on shutdown failed:", err)
+	if persist, _ := s.settingService.GetMetricsHistoryPersistEnable(); persist {
+		if err := runPanelStopPhase("system metrics", service.PersistSystemMetrics); err != nil {
+			logger.Warning("persist system metrics on shutdown failed:", err)
+		}
 	}
 	if stopXray {
 		service.StopTrafficWriter()

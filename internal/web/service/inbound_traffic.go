@@ -346,6 +346,29 @@ func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTr
 }
 
 func canonicalizeClientTraffic(tx *gorm.DB, traffics []*xray.ClientTraffic) ([]*xray.ClientTraffic, error) {
+	if len(traffics) == 0 {
+		return nil, nil
+	}
+	// Fast path for normal Xray traffic polls: all entries non-nil, no TUIC
+	// identifiers, and unique emails. Avoids cloning every ClientTraffic struct
+	// and allocating a new output slice on every tick.
+	cleanUnique := true
+	seen := make(map[string]struct{}, len(traffics))
+	for _, traffic := range traffics {
+		if traffic == nil || traffic.TuicTrafficID > 0 || traffic.TuicUUID != "" || traffic.TuicInboundId != 0 {
+			cleanUnique = false
+			break
+		}
+		if _, dup := seen[traffic.Email]; dup {
+			cleanUnique = false
+			break
+		}
+		seen[traffic.Email] = struct{}{}
+	}
+	if cleanUnique {
+		return traffics, nil
+	}
+
 	byEmail := make(map[string]*xray.ClientTraffic, len(traffics))
 	for _, traffic := range traffics {
 		if traffic == nil {

@@ -11,12 +11,20 @@ import (
 
 func (s *InboundService) DesiredTuicInstances() ([]tuic.Instance, error) {
 	db := database.GetDB()
+	gen, empty := presenceCache.checkEmpty(db, presenceTuic)
+	if empty {
+		return nil, nil
+	}
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).
 		Where("protocol = ? AND enable = ? AND node_id IS NULL", model.TUIC, true).
 		Find(&inbounds).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(inbounds) == 0 {
+		presenceCache.markEmpty(db, presenceTuic, gen)
+		return nil, nil
 	}
 	return s.desiredTuicInstances(inbounds)
 }

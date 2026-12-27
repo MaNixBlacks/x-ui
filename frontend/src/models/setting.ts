@@ -25,6 +25,7 @@ export class AllSetting {
   ipLimitAllowlist = '';
   clientIpTrackingEnable = false;
   xrayDnsCacheEnable = true;
+  metricsHistoryPersistEnable = false;
   panelOutbound = '';
   networkTrafficMode: NetworkTrafficMode = 'legacy';
   networkTrafficInterface = '';

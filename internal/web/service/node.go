@@ -144,10 +144,18 @@ func (s *NodeService) ListOperational() ([]*model.Node, error) {
 }
 
 func listOperationalNodes(db *gorm.DB) ([]*model.Node, error) {
+	gen, empty := presenceCache.checkEmpty(db, presenceNodes)
+	if empty {
+		return nil, nil
+	}
 	var nodes []*model.Node
 	err := db.Model(model.Node{}).Order("id asc").Find(&nodes).Error
-	if err != nil || len(nodes) == 0 {
+	if err != nil {
 		return nodes, err
+	}
+	if len(nodes) == 0 {
+		presenceCache.markEmpty(db, presenceNodes, gen)
+		return nodes, nil
 	}
 	for _, n := range nodes {
 		decryptToken(n)
@@ -343,10 +351,14 @@ func (s *NodeService) Create(n *model.Node) error {
 	}
 	db := database.GetDB()
 	if !nodetoken.Enabled() {
-		return db.Create(n).Error
+		if err := db.Create(n).Error; err != nil {
+			return err
+		}
+		InvalidatePresenceNodes()
+		return nil
 	}
 	plaintext := n.ApiToken
-	return db.Transaction(func(tx *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		// The id-bound ciphertext can only be produced after insertion. Never put
 		// plaintext in the initial tuple: PostgreSQL WAL would retain it.
 		n.ApiToken = ""
@@ -364,7 +376,11 @@ func (s *NodeService) Create(n *model.Node) error {
 		// DB column gets ciphertext; the in-memory struct keeps plaintext so the
 		// create response echoes the same usable value GetById would return.
 		return tx.Model(model.Node{}).Where("id = ?", n.Id).Update("api_token", enc).Error
-	})
+	}); err != nil {
+		return err
+	}
+	InvalidatePresenceNodes()
+	return nil
 }
 
 func (s *NodeService) CreateFromRequest(req *NodeMutationRequest) (*NodeView, error) {
@@ -530,6 +546,7 @@ func (s *NodeService) saveNodeUpdate(db *gorm.DB, id int, updates map[string]any
 	}); err != nil {
 		return err
 	}
+	InvalidatePresenceNodes()
 	if enabledChanged {
 		invalidateNodeHealthEnrollment(id)
 	}
@@ -800,6 +817,7 @@ func (s *NodeService) Delete(id int) error {
 	}); err != nil {
 		return err
 	}
+	InvalidatePresenceNodes()
 	clearNodeReplicaRetirementHint(id)
 	clearDeferredDepletionHint(id)
 	invalidateNodeHealthEnrollment(id)

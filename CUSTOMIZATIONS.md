@@ -4,6 +4,22 @@
 
 ---
 
+## `2026-12-27 23:55 (UTC+3)` — `v3.13.0.9` — Глубокие hot-path оптимизации Xray-core (`12`) и экономия CPU/RAM на нодах X-UI
+
+- **`xray-patches/12-xray-core-hotpath-copy-router-pipe-dns.patch`:**
+  - `common/buf/copy.go`, `writer.go`, `readv_reader.go`: типизированные поля обработчиков вместо `[]dataHandler`/замыканий на каждом `buf.Copy`; кэшированный `readFn` в `ReadVReader`; удаление 3 `defer` и fast-path `len(mb)==1` в `BufferToBytesWriter.WriteMultiBuffer`.
+  - `common/pipe/impl.go` (+ `TestPipeSignalStress`): `writeWaiting` + `wasEmpty` для устранения лишних сигналов, fast-path немедленного чтения в `ReadMultiBufferTimeout` без `time.NewTimer`.
+  - `common/errors/errors.go`: ленивое разрешение `runtime.FuncForPC` с кэшем `sync.Map` (убрана стоимость на внутренних `io.EOF` / `ErrClose`).
+  - `app/router/session/context.go`, `condition.go`, `config.go`: стековые `[1]net.IP`, кэшированный ASCII-lowercase домена, прямой возврат одиночного условия без обёртки `*ConditionChan`.
+  - `proxy/freedom/freedom.go`, `app/dns/dns.go`, `app/dns/localdns/client.go`: переиспользование pre-resolved IP в `freedom` (убирает двойной DNS-запрос на каждый direct TCP-коннект, сохраняя Happy Eyeballs для смешанных v4+v6), precomputed `defaultClients` + debug-guard в `app/dns`, 1 слайс вместо 3 в `localdns`.
+- **X-UI (standalone-ноды 100k–200k клиентов):**
+  - `internal/web/service/presence_cache.go` (+ `presence_cache_test.go`), `node.go`, `inbound.go`, `inbound_mtproto.go`, `inbound_amneziawg.go`, `inbound_tuic.go`, `inbound_move_driver.go`, `outbound_subscription.go`, `node_snapshot_merge.go`, `internal/web/job/{node_traffic_sync_job,node_heartbeat_job,mtproto_job,tuic_job}.go`: отрицательный кэш «0 записей в БД» (30с TTL + GORM write-хуки + post-commit сброс) и idle fast-paths в фоновых задачах.
+  - `internal/web/controller/server.go`, `internal/web/web.go`, `internal/web/service/setting.go`, `internal/web/entity/entity.go`, `frontend/src/{models,schemas}/setting.ts`, `GeneralTab.tsx`, `translation/{en-US,ru-RU}.json`: адаптивный `RefreshStatus` (2с с WebSocket / 10с в простое) и настройка `metricsHistoryPersistEnable` (по умолчанию `false`).
+  - `internal/web/web.go`, `internal/database/db.go`, `internal/web/service/inbound_node.go`, `internal/web/controller/client.go`: `gzip.BestSpeed`, пропуск `last_online = 0` в `/panel/api/clients/lastOnline` (`?includeZero=1` для полного списка), покрывающий частичный индекс PostgreSQL `idx_ct_last_online_pos`.
+  - `internal/xray/api.go`, `internal/web/service/{server,inbound_traffic,client_lookup}.go`: удаление 400k-среза `live` в `getTraffic`, кэширование `cachedCpuCores`, zero-clone fast-path в `canonicalizeClientTraffic`, интернирование `[]int` по CSV в `loadAllClientInboundAggregated`.
+
+---
+
 ## `2026-12-27 23:15 (UTC+3)` — `v3.13.0.8` — Оптимизации CPU и RAM для нод (100% без изменения поведения)
 
 - **`xray-patches/11-xray-core-lockfree-router-balancer-observatory-quic.patch`:**

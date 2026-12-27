@@ -182,6 +182,7 @@ type ServerService struct {
 	hasLastCPUSample   bool
 	hasNativeCPUSample bool
 	emaCPU             float64
+	cachedCpuCores     int
 	cachedCpuSpeedMhz  float64
 	lastCpuInfoAttempt time.Time
 
@@ -715,6 +716,24 @@ func (s *ServerService) cpuSpeedMHz() float64 {
 	}
 }
 
+func (s *ServerService) cpuCoreCount() (int, error) {
+	s.mu.Lock()
+	if s.cachedCpuCores > 0 {
+		cores := s.cachedCpuCores
+		s.mu.Unlock()
+		return cores, nil
+	}
+	s.mu.Unlock()
+
+	cores, err := cpu.Counts(false)
+	if err == nil && cores > 0 {
+		s.mu.Lock()
+		s.cachedCpuCores = cores
+		s.mu.Unlock()
+	}
+	return cores, err
+}
+
 func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	now := time.Now()
 	status := &Status{
@@ -737,7 +756,7 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 			status.Cpu = util
 		}
 
-		status.CpuCores, err = cpu.Counts(false)
+		status.CpuCores, err = s.cpuCoreCount()
 		if err != nil {
 			logger.Warning("get cpu cores count failed:", err)
 		}
@@ -852,13 +871,11 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	}
 	status.Xray.Version = s.xrayService.GetXrayVersion()
 
-	var amneziawgCount int64
-	if err := database.GetDB().Model(model.Inbound{}).
-		Where("protocol = ? AND enable = ? AND node_id IS NULL", model.AmneziaWG, true).
-		Count(&amneziawgCount).Error; err != nil {
+	amneziawgConfigured, err := hasEnabledLocalAmneziaWG(database.GetDB())
+	if err != nil {
 		logger.Warning("count amneziawg inbounds failed:", err)
 	}
-	status.AmneziaWG.Configured = amneziawgCount > 0
+	status.AmneziaWG.Configured = amneziawgConfigured
 	status.AmneziaWG.Running = amneziawgnet.GetManager().HasRunning() || amneziawgkern.GetManager().HasRunning()
 
 	status.PanelVersion = config.GetPanelVersion()

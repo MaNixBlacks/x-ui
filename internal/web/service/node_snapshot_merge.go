@@ -233,6 +233,12 @@ func snapshotMembershipMatches(db *gorm.DB, nodeID int, snap *runtime.TrafficSna
 }
 
 func (s *InboundService) RetainNodeSnapshotCaches(nodes []*model.Node) error {
+	nodeSnapshotMergeMu.Lock()
+	empty := len(s.snapshotMerges) == 0
+	nodeSnapshotMergeMu.Unlock()
+	if empty {
+		return nil
+	}
 	active := make(map[int]bool, len(nodes))
 	for _, node := range nodes {
 		active[node.Id] = node.Enable && node.Status == "online"
