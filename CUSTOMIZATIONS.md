@@ -4,6 +4,13 @@
 
 ---
 
+## `2026-12-27 17:25 (UTC+3)` — `v3.13.0.5` — Маркировка ядра Xray `26.12.22+singbox`
+
+- **`xray-patches/04-xray-core-local-reality-and-build-id.patch`:** `common/version/version.go` возвращает `26.12.22+singbox` (при сохранении `Major/Minor/Patch = 26/12/22` в протоколе REALITY).
+- **`internal/web/service/server.go`, `VersionModal.tsx`, `server_xray_catalog_test.go`, `release.yml`:** поддержка build-суффиксов `+singbox` в каталоге версий Xray и `installXray/:version`.
+
+---
+
 ## `2026-12-27 16:55 (UTC+3)` — `v3.13.0.4` — Онлайн на входящих, возврат `suburl`, фолбэк GitHub и 4-значные версии
 
 - **Счётчики клиентов и «В сети» на странице входящих:**

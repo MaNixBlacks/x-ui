@@ -67,7 +67,7 @@ jobs:
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
             "$WORK/xray" version
-            "$WORK/xray" version | grep -q "Xray 26.12.22 (Xray-core v26.12.22 Karing Compatible)"
+            "$WORK/xray" version | grep -q "Xray 26.12.22+singbox (Xray-core v26.12.22 Karing Compatible)"
           fi
 
           cp "$WORK/xray" "$GITHUB_WORKSPACE/out-xray/xray-linux-${{ matrix.platform }}"
@@ -358,10 +358,10 @@ jobs:
           ls -lh release-assets/
 
           NOTES=$(cat <<EOF
-          Custom build of **3X-UI ${REL_TAG}** with bundled **Xray-core v26.12.22 Karing Compatible**.
+          Custom build of **3X-UI ${REL_TAG}** with bundled **Xray-core v26.12.22+singbox Karing Compatible**.
 
           ### Included changes
-          - Bundled custom Xray-core v26.12.22 (\`cb0b20e-karing-compat\`):
+          - Bundled custom Xray-core v26.12.22+singbox (\`cb0b20e-karing-compat\`):
             - REALITY classic \`X25519\` backward compatibility for Karing / sing-box (while preserving \`X25519MLKEM768\` and full REALITY crypto checks)
             - REALITY \`serverNameAck\` fix for \`padding: -4\` (\`XTLS/Xray-core#7243\`)
             - XTLS Vision short-response \`close_notify\` leak fix (\`XTLS/Xray-core#6794\`)

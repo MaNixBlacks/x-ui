@@ -1009,8 +1009,8 @@ var (
 )
 
 var (
-	xrayVersionInNotesRe = regexp.MustCompile(`(?i)\bXray(?:-core)?\s+v?(\d+\.\d+\.\d+)\b`)
-	xraySemverTagRe      = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)$`)
+	xrayVersionInNotesRe = regexp.MustCompile(`(?i)\bXray(?:-core)?\s+v?(\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?)`)
+	xraySemverTagRe      = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:\+([0-9A-Za-z.-]+))?$`)
 )
 
 func releaseHasXrayZipAsset(assets []ReleaseAsset) bool {
@@ -1032,20 +1032,24 @@ func extractXrayVersionFromRelease(r Release) (string, bool) {
 	if r.Draft || !releaseHasXrayZipAsset(r.Assets) {
 		return "", false
 	}
-	// Standalone Xray release tag in MaNixBlacks/x-ui, e.g. "xray-v26.12.22".
+	// Standalone Xray release tag in MaNixBlacks/x-ui, e.g. "xray-v26.12.22+singbox".
 	if after, ok := strings.CutPrefix(r.TagName, "xray-"); ok {
-		if m := xraySemverTagRe.FindStringSubmatch(after); len(m) == 4 {
-			return "v" + m[1] + "." + m[2] + "." + m[3], true
+		if m := xraySemverTagRe.FindStringSubmatch(after); len(m) == 5 {
+			ver := "v" + m[1] + "." + m[2] + "." + m[3]
+			if m[4] != "" {
+				ver += "+" + m[4]
+			}
+			return ver, true
 		}
 	}
-	// Bundled Xray-core version declared in release notes/title (e.g. "Xray-core v26.12.22").
+	// Bundled Xray-core version declared in release notes/title (e.g. "Xray-core v26.12.22+singbox").
 	for _, src := range []string{r.Body, r.Name} {
 		if m := xrayVersionInNotesRe.FindStringSubmatch(src); len(m) == 2 {
 			return "v" + m[1], true
 		}
 	}
 	// Direct Xray-core semver tag (YY.M.D scheme, major >= 24).
-	if m := xraySemverTagRe.FindStringSubmatch(r.TagName); len(m) == 4 {
+	if m := xraySemverTagRe.FindStringSubmatch(r.TagName); len(m) == 5 {
 		major, err := strconv.Atoi(m[1])
 		if err == nil && major >= 24 {
 			return r.TagName, true

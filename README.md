@@ -47,13 +47,13 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.s
 ### Установка конкретной версии (опционально)
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.4
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.5
 ```
 
 ### После установки
 
 - Меню управления в консоли: `x-ui`
-- Проверка встроенного Xray: `/usr/local/x-ui/bin/xray-linux-amd64 version` → `Xray 26.12.22 (Xray-core v26.12.22 Karing Compatible)`
+- Проверка встроенного Xray: `/usr/local/x-ui/bin/xray-linux-amd64 version` → `Xray 26.12.22+singbox (Xray-core v26.12.22 Karing Compatible)`
 - Основные параметры в `/etc/default/x-ui`:
 
 | Переменная | По умолчанию | Назначение |
@@ -66,6 +66,11 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-27 17:25 (UTC+3)` — Релиз [`v3.13.0.5`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.5) — Маркировка ядра Xray `26.12.22+singbox`
+- Встроенное пропатченное ядро Xray теперь возвращает версию **`26.12.22+singbox`** (`common/version/version.go`: `String()`), при этом байты протокола `Major/Minor/Patch` остаются `26/12/22` без изменений в REALITY handshake.
+- В каталоге версий Xray (`internal/web/service/server.go`) и `VersionModal.tsx` добавлена полная поддержка суффиксов вида `+singbox` (включая `encodeURIComponent` при установке).
+- Позволяет панели, `XuiManagerController` и расширению мгновенно отличать наше кастомное ядро от оригинального `26.12.22` прямо по web-API без SSH SHA-256 проверок.
 
 ### `2026-12-27 16:55 (UTC+3)` — Релиз [`v3.13.0.4`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.4) — Онлайн на входящих, возврат `suburl`, фолбэк GitHub через исходящие и 4-значные версии
 - **Исправлены счётчики клиентов и «В сети» на странице входящих (`InboundsPage`):**

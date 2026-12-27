@@ -1,3 +1,14 @@
+diff --git a/common/version/version.go b/common/version/version.go
+index 246f61f..a4e10d5 100644
+--- a/common/version/version.go
++++ b/common/version/version.go
+@@ -9,5 +9,5 @@ const (
+ )
+ 
+ func String() string {
+-	return fmt.Sprintf("%d.%d.%d", Major, Minor, Patch)
++	return fmt.Sprintf("%d.%d.%d+singbox", Major, Minor, Patch)
+ }
 diff --git a/core/core.go b/core/core.go
 index 6cf50ea..a3e0692 100644
 --- a/core/core.go

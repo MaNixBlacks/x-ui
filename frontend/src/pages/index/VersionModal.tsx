@@ -69,7 +69,7 @@ export default function VersionModal({ open, status, onClose, onBusy }: VersionM
         onClose();
         onBusy({ busy: true, tip: t('pages.index.dontRefresh') });
         try {
-          await HttpUtil.post(`/panel/api/server/installXray/${version}`);
+          await HttpUtil.post(`/panel/api/server/installXray/${encodeURIComponent(version)}`);
         } finally {
           onBusy({ busy: false });
         }
