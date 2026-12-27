@@ -22,6 +22,9 @@ type AmneziaWGJob struct {
 	inboundService service.InboundService
 	settingService service.SettingService
 	xrayService    service.XrayService
+	hasCachedTmpl  bool
+	cachedTmpl     string
+	cachedTmplRaws []json.RawMessage
 }
 
 // NewAmneziaWGJob creates a new AmneziaWG reconcile job instance.
@@ -134,14 +137,29 @@ func (j *AmneziaWGJob) desiredOutboundInstances() ([]amneziawgnet.OutboundDesire
 	}
 	var raws []json.RawMessage
 	if template != "" {
-		cfg := &xray.Config{}
-		if err := json.Unmarshal([]byte(template), cfg); err != nil {
-			return nil, err
-		}
-		if len(cfg.OutboundConfigs) > 0 {
-			if err := json.Unmarshal(cfg.OutboundConfigs, &raws); err != nil {
+		if j.hasCachedTmpl && j.cachedTmpl == template {
+			raws = append(raws, j.cachedTmplRaws...)
+		} else {
+			cfg := &xray.Config{}
+			if err := json.Unmarshal([]byte(template), cfg); err != nil {
 				return nil, err
 			}
+			var parsedRaws []json.RawMessage
+			if len(cfg.OutboundConfigs) > 0 {
+				if err := json.Unmarshal(cfg.OutboundConfigs, &parsedRaws); err != nil {
+					return nil, err
+				}
+			}
+			var awgRaws []json.RawMessage
+			for _, raw := range parsedRaws {
+				if amneziawg.IsAmneziaWGOutbound(raw) {
+					awgRaws = append(awgRaws, raw)
+				}
+			}
+			j.cachedTmpl = template
+			j.cachedTmplRaws = awgRaws
+			j.hasCachedTmpl = true
+			raws = append(raws, awgRaws...)
 		}
 	}
 	subscribed, err := (&service.OutboundSubscriptionService{}).ActiveAmneziaWGOutbounds()

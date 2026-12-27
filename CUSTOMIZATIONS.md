@@ -4,6 +4,24 @@
 
 ---
 
+## `2026-12-27 23:15 (UTC+3)` — `v3.13.0.8` — Оптимизации CPU и RAM для нод (100% без изменения поведения)
+
+- **`xray-patches/11-xray-core-lockfree-router-balancer-observatory-quic.patch`:**
+  - `app/proxyman/outbound/outbound.go`: lock-free `GetHandler`/`GetDefaultHandler`/`Select` через `atomic.Pointer[outboundSnapshot]`.
+  - `app/observatory/observer.go`, `app/router/balancing.go`, `strategy_random.go`: race-free/zero-alloc `observerSnapshot` (`AliveMap()`), lock-free `RoundRobinStrategy` (`atomic.Uint64`) с zero-alloc проверкой живых аутбаундов.
+  - `app/router/condition.go`: `O(1)` map-поиск для `UserMatcher` и `InboundTagMatcher` при >8 записях.
+  - `common/protocol/quic/sniff.go`: быстрая проверка заголовка/версии до аллокации 32 КБ + 8 КБ буферов.
+  - `common/pipe/pipe.go`, `app/dispatcher/default.go`: `pipe.NewWithLimit` без аллокаций `[]Option` и замыкания на соединение.
+- **X-UI и PostgreSQL:**
+  - `internal/util/sys/sys_linux.go` (+ `sockstat_linux_test.go`): `O(1)` чтение `/proc/net/sockstat[6]` вместо сканирования `/proc/net/tcp[6]` и `udp[6]` каждые 2с.
+  - `internal/web/service/xray_metrics.go`, `internal/web/job/amneziawg_job.go`: кэширование парсинга `xrayTemplateConfig` по строке шаблона.
+  - `internal/web/service/inbound_node.go`: стриминг `clientsLastOnline` через `sql.Rows`.
+  - `internal/web/service/inbound_util.go`, `inbound.go`, `inbound_traffic_global.go`, `internal/database/db.go`: zero-copy `attachClientStats` для 1 инбаунда, `O(1)` пропуск backfill JOIN (+ индекс `idx_ct_inbound_id`), ранняя проверка `hasFreshGlobalTraffic` до аллокации слайса указателей.
+  - `internal/web/service/blobless.go`: типизированный `[]bloblessRuntimeClient` из `sql.Rows` вместо 200k `map[string]any`.
+  - `internal/web/service/metric_history.go`: in-place сдвиг кольца `tierBuf.flush()`.
+
+---
+
 ## `2026-12-27 20:05 (UTC+3)` — `v3.13.0.7` — Глубокие кодовые CPU-оптимизации Xray-core (`09`–`10`) + PostgreSQL и удаление `xrayLowLogEnable`/`xrayFastSniffingEnable`
 
 - **Удалены настройки `xrayLowLogEnable` и `xrayFastSniffingEnable`** (бэкенд, фронтенд, переводы, `xray_perf.go`); `sniffing` и `log` в конфиге Xray больше не модифицируются панелью. Оставлены `clientIpTrackingEnable` (выкл. по умолчанию) и `xrayDnsCacheEnable` (вкл. по умолчанию).

@@ -4,6 +4,7 @@ package sys
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -45,10 +46,64 @@ func countConnections(path string) (int, error) {
 	return n, nil
 }
 
-// GetTCPCount returns the number of active TCP connections by reading
-// /proc/net/tcp and /proc/net/tcp6 when available.
+// parseSockstatLine parses one protocol line from /proc/net/sockstat[6], e.g.:
+//
+//	TCP: inuse 124426 orphan 12 tw 3891 alloc 125100 mem 48231
+//	TCP6: inuse 15
+//	UDP: inuse 12174 mem 5210
+func parseSockstatBytes(data []byte, protoPrefix string) (inuse int, tw int, ok bool) {
+	prefix := []byte(protoPrefix)
+	for len(data) > 0 {
+		line := data
+		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
+			line = data[:idx]
+			data = data[idx+1:]
+		} else {
+			data = nil
+		}
+		if !bytes.HasPrefix(line, prefix) {
+			continue
+		}
+		fields := strings.Fields(string(line[len(prefix):]))
+		for i := 0; i+1 < len(fields); i += 2 {
+			switch fields[i] {
+			case "inuse":
+				v, err := strconv.Atoi(fields[i+1])
+				if err != nil {
+					return 0, 0, false
+				}
+				inuse = v
+				ok = true
+			case "tw":
+				v, err := strconv.Atoi(fields[i+1])
+				if err == nil {
+					tw = v
+				}
+			}
+		}
+		return inuse, tw, ok
+	}
+	return 0, 0, false
+}
+
+func readSockstat(path, protoPrefix string) (inuse int, tw int, ok bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	return parseSockstatBytes(data, protoPrefix)
+}
+
+// GetTCPCount returns the number of active TCP sockets (including TIME_WAIT)
+// in O(1) via /proc/net/sockstat + /proc/net/sockstat6 (~400 bytes), avoiding
+// multi-megabyte /proc/net/tcp kernel hash-table scans on 100k+ socket nodes.
+// Falls back to scanning /proc/net/tcp[6] if sockstat is unavailable.
 func GetTCPCount() (int, error) {
 	root := HostProc()
+	if inuse4, tw4, ok := readSockstat(root+"/net/sockstat", "TCP:"); ok {
+		inuse6, _, _ := readSockstat(root+"/net/sockstat6", "TCP6:")
+		return inuse4 + tw4 + inuse6, nil
+	}
 	tcp4, err := countConnections(root + "/net/tcp")
 	if err != nil {
 		return 0, err
@@ -60,10 +115,14 @@ func GetTCPCount() (int, error) {
 	return tcp4 + tcp6, nil
 }
 
-// GetUDPCount returns the number of active UDP connections by reading
-// /proc/net/udp and /proc/net/udp6 when available.
+// GetUDPCount returns the number of active UDP sockets in O(1) via
+// /proc/net/sockstat + /proc/net/sockstat6, falling back to /proc/net/udp[6].
 func GetUDPCount() (int, error) {
 	root := HostProc()
+	if inuse4, _, ok := readSockstat(root+"/net/sockstat", "UDP:"); ok {
+		inuse6, _, _ := readSockstat(root+"/net/sockstat6", "UDP6:")
+		return inuse4 + inuse6, nil
+	}
 	udp4, err := countConnections(root + "/net/udp")
 	if err != nil {
 		return 0, err

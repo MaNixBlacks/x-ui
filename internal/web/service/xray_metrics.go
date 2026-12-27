@@ -43,11 +43,15 @@ func SetEventBus(b *eventbus.Bus) { eventBus = b }
 type XrayMetricsService struct {
 	settingService SettingService
 
-	mu       sync.RWMutex
-	state    xrayMetricsState
-	client   *http.Client
-	obsByTag map[string]ObsTagSnapshot
-	health   map[string]outboundHealth
+	mu            sync.RWMutex
+	state         xrayMetricsState
+	client        *http.Client
+	obsByTag      map[string]ObsTagSnapshot
+	health        map[string]outboundHealth
+	tmplMu        sync.Mutex
+	hasCachedTmpl bool
+	cachedTmpl    string
+	cachedListen  string
 }
 
 // outboundHealth debounces observatory flapping. Xray flips an outbound's
@@ -136,7 +140,24 @@ func (s *XrayMetricsService) discoverListen() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return templateMetricsListen(tmpl)
+	s.tmplMu.Lock()
+	if s.hasCachedTmpl && s.cachedTmpl == tmpl {
+		listen := s.cachedListen
+		s.tmplMu.Unlock()
+		return listen, nil
+	}
+	s.tmplMu.Unlock()
+
+	listen, err := templateMetricsListen(tmpl)
+	if err != nil {
+		return "", err
+	}
+	s.tmplMu.Lock()
+	s.cachedTmpl = tmpl
+	s.cachedListen = listen
+	s.hasCachedTmpl = true
+	s.tmplMu.Unlock()
+	return listen, nil
 }
 
 func templateMetricsListen(tmpl string) (string, error) {

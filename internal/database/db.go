@@ -3943,6 +3943,7 @@ func migratePostgresScaleIndexes(conn *gorm.DB) error {
 		return nil
 	}
 	stmts := []string{
+		`CREATE INDEX IF NOT EXISTS idx_ct_inbound_id ON client_traffics (inbound_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_ct_delayed_expiry ON client_traffics (email) WHERE expiry_time < 0`,
 		`CREATE INDEX IF NOT EXISTS idx_ct_active_expiry ON client_traffics (expiry_time) WHERE enable = true AND expiry_time > 0`,
 		`CREATE INDEX IF NOT EXISTS idx_ct_active_total ON client_traffics (id) WHERE enable = true AND total > 0`,

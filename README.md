@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.7
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.8
 ```
 
 ### После установки
@@ -59,6 +59,21 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-27 23:15 (UTC+3)` — Релиз [`v3.13.0.8`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.8) — Оптимизации CPU и RAM для нод (100% без изменения поведения)
+- **Xray-core (патч `11-xray-core-lockfree-router-balancer-observatory-quic.patch`):**
+  - **Lock-free `OutboundManager` (`app/proxyman/outbound/outbound.go`):** убран глобальный `RWMutex` с `GetHandler`, `GetDefaultHandler` и `Select` через неизменяемый `atomic.Pointer[outboundSnapshot]` + zero-alloc ключ для одиночных селекторов.
+  - **Race-free и zero-alloc `Observatory` + lock-free `RoundRobinStrategy` (`app/observatory/observer.go`, `app/router/balancing.go`, `strategy_random.go`):** устранён data race на `o.status`, убраны `sync.Mutex` (заменён на `atomic.Uint64`) и аллокации `map`/`slice` на каждом соединении через балансир.
+  - **`O(1)` `UserMatcher` и `InboundTagMatcher` (`app/router/condition.go`):** списки пользователей >8 (правила `user: [...]`) и тегов переводятся в хэш-таблицу вместо линейного сканирования на каждом соединении.
+  - **Zero-alloc быстрый отказ в `SniffQUIC` (`common/protocol/quic/sniff.go`):** проверка заголовка и версии QUIC до выделения 32 КБ + 8 КБ буферов на каждом non-QUIC UDP пакете.
+  - **`pipe.NewWithLimit` (`common/pipe/pipe.go`, `app/dispatcher/default.go`):** убраны лишние аллокации `[]Option` и замыкания на каждом соединении.
+- **X-UI и PostgreSQL (ноды со 100k–200k клиентов и 150k+ сокетов):**
+  - **`O(1)` подсчёт TCP/UDP сокетов (`internal/util/sys/sys_linux.go`):** вместо чтения ~25 МБ `/proc/net/tcp[6]` и `/proc/net/udp[6]` каждые 2 секунды читаются ~400 байт `/proc/net/sockstat[6]` (с прозрачным откатом на старый метод при отсутствии файла).
+  - **Кэширование разбора шаблона Xray:** `XrayMetricsService.Sample` (@2s) и `AmneziaWGJob` (@10s) больше не вызывают `json.Unmarshal` на всём 50–200 КБ шаблоне Xray при неизменном конфиге.
+  - **Стриминг `/panel/api/clients/lastOnline` (`inbound_node.go`):** чтение `email, last_online` напрямую из `sql.Rows` без промежуточного слайса на 200k структур `ClientTraffic` (−32…50 МБ RAM и 3–5× быстрее).
+  - **Ускорение `/panel/api/inbounds/list/slim` и `clients/list`:** zero-copy `attachClientStats` для одиночного инбаунда, `O(1)` пропуск 200k-строчного backfill-JOIN при отсутствии сторонних `inbound_id` (+ индекс `idx_ct_inbound_id`), и ранняя проверка `hasFreshGlobalTraffic` до аллокации 200k-указателей.
+  - **Компактная сборка `config.json` при рестарте Xray (`blobless.go`):** типизированный `[]bloblessRuntimeClient` из `sql.Rows` вместо 200k `map[string]any` (−150 МБ пиковой RAM на рестарте).
+  - **In-place сдвиг буфера метрик (`metric_history.go`):** убраны периодические реаллокации 16 серий истории.
 
 ### `2026-12-27 20:05 (UTC+3)` — Релиз [`v3.13.0.7`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.7) — Глубокие кодовые оптимизации CPU (Xray-core патчи `09`–`10` + PostgreSQL) и чистка настроек
 - **Удалены настройки `xrayFastSniffingEnable` («Оптимизация Sniffing Xray (routeOnly)») и `xrayLowLogEnable` («Минимальное логирование Xray»):** конфиги `sniffing` и `log` больше не переопределяются панелью; оставлены только **«Сбор IP пользователей и проверка лимитов»** (выкл. по умолчанию) и **«Встроенный DNS-кэш Xray»** (вкл. по умолчанию).

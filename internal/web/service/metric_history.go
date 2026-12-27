@@ -66,9 +66,13 @@ func (tb *tierBuf) flush() {
 		tb.open = false
 		return
 	}
-	tb.samples = append(tb.samples, MetricSample{T: tb.openStart, V: tb.openSum / float64(tb.openCount)})
-	if len(tb.samples) > tb.capacity {
-		tb.samples = tb.samples[len(tb.samples)-tb.capacity:]
+	sample := MetricSample{T: tb.openStart, V: tb.openSum / float64(tb.openCount)}
+	if tb.capacity > 0 && len(tb.samples) >= tb.capacity {
+		copy(tb.samples, tb.samples[len(tb.samples)-tb.capacity+1:])
+		tb.samples = tb.samples[:tb.capacity]
+		tb.samples[tb.capacity-1] = sample
+	} else {
+		tb.samples = append(tb.samples, sample)
 	}
 	tb.open = false
 	tb.openStart = 0

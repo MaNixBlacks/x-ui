@@ -228,22 +228,26 @@ func bloblessFirstClientForInbound(tx *gorm.DB, inboundID int) (*model.Client, e
 	return c, nil
 }
 
+// bloblessRuntimeClient is a compact typed struct for Xray config serialization,
+// avoiding 100k-200k map[string]any heap allocations on every Xray restart.
+type bloblessRuntimeClient struct {
+	Email    string               `json:"email"`
+	Enable   bool                 `json:"enable"`
+	ID       string               `json:"id,omitempty"`
+	Flow     string               `json:"flow,omitempty"`
+	Reverse  *model.ClientReverse `json:"reverse,omitempty"`
+	Security string               `json:"security,omitempty"`
+	Password string               `json:"password,omitempty"`
+	Method   string               `json:"method,omitempty"`
+	Auth     string               `json:"auth,omitempty"`
+}
+
 // loadBloblessRuntimeClients builds the Xray-ready client entry slice for a
 // blobless local inbound directly from clients + client_inbounds (+ filtering
 // disabled client_traffics when filterDisabled is true) in a single SQL query.
-func loadBloblessRuntimeClients(tx *gorm.DB, ib *model.Inbound, filterDisabled bool) ([]any, error) {
+func loadBloblessRuntimeClients(tx *gorm.DB, ib *model.Inbound, filterDisabled bool) ([]bloblessRuntimeClient, error) {
 	if tx == nil {
 		tx = database.GetDB()
-	}
-	type runtimeRow struct {
-		Email        string
-		UUID         string
-		Password     string
-		Auth         string
-		Security     string
-		Reverse      string
-		Enable       bool
-		FlowOverride string
 	}
 	q := tx.Table("clients c").
 		Select("c.email, c.uuid, c.password, c.auth, c.security, c.reverse, c.enable, ci.flow_override").
@@ -253,10 +257,11 @@ func loadBloblessRuntimeClients(tx *gorm.DB, ib *model.Inbound, filterDisabled b
 		q = q.Where("c.enable = ?", true).
 			Where("NOT EXISTS (SELECT 1 FROM client_traffics ct WHERE ct.email = c.email AND ct.enable = ?)", false)
 	}
-	var rows []runtimeRow
-	if err := q.Order("c.id ASC").Scan(&rows).Error; err != nil {
+	rows, err := q.Order("c.id ASC").Rows()
+	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 
 	flowAllowed := !ib.DisableFlow &&
 		inboundCanEnableTlsFlow(string(ib.Protocol), ib.StreamSettings, ib.Settings)
@@ -265,14 +270,20 @@ func loadBloblessRuntimeClients(tx *gorm.DB, ib *model.Inbound, filterDisabled b
 		ssMethod = settingsTopString(ib.Settings, "method")
 	}
 
-	out := make([]any, 0, len(rows))
-	for i := range rows {
-		r := &rows[i]
-		entry := map[string]any{
-			"email":  r.Email,
-			"enable": r.Enable,
+	out := make([]bloblessRuntimeClient, 0)
+	for rows.Next() {
+		var (
+			email, uuidStr, password, auth, security, reverseStr, flowOverride string
+			enable                                                             bool
+		)
+		if scanErr := rows.Scan(&email, &uuidStr, &password, &auth, &security, &reverseStr, &enable, &flowOverride); scanErr != nil {
+			return nil, scanErr
 		}
-		flow := r.FlowOverride
+		entry := bloblessRuntimeClient{
+			Email:  email,
+			Enable: enable,
+		}
+		flow := flowOverride
 		if flow == "xtls-rprx-vision-udp443" {
 			flow = "xtls-rprx-vision"
 		}
@@ -281,49 +292,32 @@ func loadBloblessRuntimeClients(tx *gorm.DB, ib *model.Inbound, filterDisabled b
 		}
 		switch ib.Protocol {
 		case model.VLESS:
-			if r.UUID != "" {
-				entry["id"] = r.UUID
-			}
-			if flow != "" {
-				entry["flow"] = flow
-			}
-			if r.Reverse != "" {
+			entry.ID = uuidStr
+			entry.Flow = flow
+			if reverseStr != "" {
 				var rev model.ClientReverse
-				if json.Unmarshal([]byte(r.Reverse), &rev) == nil && rev.Tag != "" {
-					entry["reverse"] = &rev
+				if json.Unmarshal([]byte(reverseStr), &rev) == nil && rev.Tag != "" {
+					entry.Reverse = &rev
 				}
 			}
 		case model.VMESS:
-			if r.UUID != "" {
-				entry["id"] = r.UUID
-			}
-			if r.Security != "" {
-				entry["security"] = r.Security
-			}
+			entry.ID = uuidStr
+			entry.Security = security
 		case model.Trojan:
-			if r.Password != "" {
-				entry["password"] = r.Password
-			}
-			if flow != "" {
-				entry["flow"] = flow
-			}
+			entry.Password = password
+			entry.Flow = flow
 		case model.Shadowsocks:
-			if r.Password != "" {
-				entry["password"] = r.Password
-			}
-			if ssMethod != "" {
-				entry["method"] = ssMethod
-			}
+			entry.Password = password
+			entry.Method = ssMethod
 		case model.Hysteria:
-			if r.Auth != "" {
-				entry["auth"] = r.Auth
-			}
+			entry.Auth = auth
 		case model.MASQUE:
-			if r.Password != "" {
-				entry["password"] = r.Password
-			}
+			entry.Password = password
 		}
 		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

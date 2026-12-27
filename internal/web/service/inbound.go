@@ -336,8 +336,18 @@ func (s *InboundService) GetInboundsSlim(userId int) ([]*model.Inbound, error) {
 	s.annotateLocalOriginGuid(inbounds)
 	// Top up stats rows owned by sibling inbounds (multi-attached clients)
 	// so the list's depleted/expiring badges see every client; the UUID/SubId
-	// enrichment stays skipped.
-	s.backfillClientStats(db, inbounds)
+	// enrichment stays skipped. On single-inbound nodes where every traffic row
+	// already has inbound_id = ib.Id, no sibling backfill row can exist.
+	needBackfill := true
+	if len(inbounds) == 1 {
+		var hasOther bool
+		if qErr := db.Raw("SELECT EXISTS (SELECT 1 FROM client_traffics WHERE inbound_id <> ? OR inbound_id IS NULL)", inbounds[0].Id).Scan(&hasOther).Error; qErr == nil && !hasOther {
+			needBackfill = false
+		}
+	}
+	if needBackfill {
+		s.backfillClientStats(db, inbounds)
+	}
 	// Slim feeds the panel UI only (masters poll the full list), so the badge
 	// math may see the cross-panel totals a master pushed.
 	s.overlayInboundsClientStats(db, inbounds)
@@ -3282,7 +3292,7 @@ type runtimeInboundSnapshot struct {
 	fallbacks       []map[string]any
 	disabled        map[string]struct{}
 	tuicTrafficIDs  map[string]int
-	bloblessClients []any
+	bloblessClients []bloblessRuntimeClient
 }
 
 func clientEmailsFromClients(clients []model.Client) []string {
@@ -3363,7 +3373,9 @@ func buildRuntimeInboundFromParsed(built *model.Inbound, settings map[string]any
 		settings["clients"] = snap.bloblessClients
 		switch built.Protocol {
 		case model.Shadowsocks:
-			xray.LockShadowsocks2022(settings)
+			if len(snap.bloblessClients) == 0 {
+				xray.LockShadowsocks2022(settings)
+			}
 		case model.VLESS:
 			delete(settings, "encryption")
 		}

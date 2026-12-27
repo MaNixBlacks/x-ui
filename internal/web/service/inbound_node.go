@@ -2854,14 +2854,25 @@ func (s *InboundService) GetClientsLastOnline() (map[string]int64, error) {
 }
 
 func clientsLastOnline(db *gorm.DB) (map[string]int64, error) {
-	var rows []xray.ClientTraffic
-	err := db.Model(&xray.ClientTraffic{}).Select("email, last_online").Find(&rows).Error
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	rows, err := db.Table("client_traffics").Select("email, last_online").Rows()
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return map[string]int64{}, nil
+		}
 		return nil, err
 	}
-	result := make(map[string]int64, len(rows))
-	for _, r := range rows {
-		result[r.Email] = r.LastOnline
+	defer rows.Close()
+	result := make(map[string]int64)
+	for rows.Next() {
+		var email string
+		var lastOnline int64
+		if scanErr := rows.Scan(&email, &lastOnline); scanErr != nil {
+			return nil, scanErr
+		}
+		result[email] = lastOnline
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

@@ -211,11 +211,17 @@ func overlayGlobalTrafficValues(db *gorm.DB, rows []xray.ClientTraffic) {
 	if len(rows) == 0 {
 		return
 	}
-	ptrs := make([]*xray.ClientTraffic, 0, len(rows))
-	for i := range rows {
-		ptrs = append(ptrs, &rows[i])
+	freshSince := globalTrafficFreshSince(db.NowFunc())
+	if !hasFreshGlobalTraffic(db, freshSince) {
+		return
 	}
-	overlayGlobalTraffic(db, ptrs)
+	ptrs := make([]*xray.ClientTraffic, len(rows))
+	for i := range rows {
+		ptrs[i] = &rows[i]
+	}
+	if err := applyFreshGlobalTraffic(db, ptrs, freshSince); err != nil {
+		logger.Warning("overlayGlobalTraffic:", err)
+	}
 }
 
 // GetNodeClientTraffics returns this panel's aggregated traffic rows for the
@@ -250,11 +256,28 @@ func (s *InboundService) GetNodeClientTraffics(nodeID int) ([]*xray.ClientTraffi
 // snapshot masters poll: overlaying that would leak pushed globals back into
 // the masters' delta accounting.
 func (s *InboundService) overlayInboundsClientStats(db *gorm.DB, inbounds []*model.Inbound) {
-	overlayGlobalTraffic(db, inboundClientStatsPointers(inbounds))
+	total := 0
+	for _, ib := range inbounds {
+		total += len(ib.ClientStats)
+	}
+	if total == 0 {
+		return
+	}
+	freshSince := globalTrafficFreshSince(db.NowFunc())
+	if !hasFreshGlobalTraffic(db, freshSince) {
+		return
+	}
+	if err := applyFreshGlobalTraffic(db, inboundClientStatsPointers(inbounds), freshSince); err != nil {
+		logger.Warning("overlayGlobalTraffic:", err)
+	}
 }
 
 func inboundClientStatsPointers(inbounds []*model.Inbound) []*xray.ClientTraffic {
-	rows := make([]*xray.ClientTraffic, 0)
+	total := 0
+	for _, ib := range inbounds {
+		total += len(ib.ClientStats)
+	}
+	rows := make([]*xray.ClientTraffic, 0, total)
 	for _, ib := range inbounds {
 		for j := range ib.ClientStats {
 			rows = append(rows, &ib.ClientStats[j])

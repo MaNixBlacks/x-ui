@@ -1,0 +1,666 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 3d6117c..cdd99e3 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -131,9 +131,9 @@ func (*DefaultDispatcher) Start() error {
+ func (*DefaultDispatcher) Close() error { return nil }
+ 
+ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) {
+-	opt := pipe.OptionsFromContext(ctx)
+-	uplinkReader, uplinkWriter := pipe.New(opt...)
+-	downlinkReader, downlinkWriter := pipe.New(opt...)
++	limit := pipe.LimitFromContext(ctx)
++	uplinkReader, uplinkWriter := pipe.NewWithLimit(limit)
++	downlinkReader, downlinkWriter := pipe.NewWithLimit(limit)
+ 
+ 	inboundLink := &buf.Link{
+ 		Reader: downlinkReader,
+diff --git a/app/observatory/observer.go b/app/observatory/observer.go
+index 9d3fc88..9b55c31 100644
+--- a/app/observatory/observer.go
++++ b/app/observatory/observer.go
+@@ -8,6 +8,7 @@ import (
+ 	"slices"
+ 	"sort"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/app/outbound"
+@@ -20,6 +21,11 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
++type observerSnapshot struct {
++	result *ObservationResult
++	alive  map[string]bool
++}
++
+ type Observer struct {
+ 	config *Config
+ 	ctx    context.Context
+@@ -27,13 +33,46 @@ type Observer struct {
+ 
+ 	statusLock sync.Mutex
+ 	status     []*OutboundStatus
++	snap       atomic.Pointer[observerSnapshot]
+ 
+ 	ohm        outbound.Manager
+ 	dispatcher routing.Dispatcher
+ }
+ 
++func (o *Observer) publishSnapshotLocked() {
++	cloned := make([]*OutboundStatus, len(o.status))
++	alive := make(map[string]bool, len(o.status))
++	for i, st := range o.status {
++		cp := &OutboundStatus{
++			Alive:           st.Alive,
++			Delay:           st.Delay,
++			LastErrorReason: st.LastErrorReason,
++			OutboundTag:     st.OutboundTag,
++			LastSeenTime:    st.LastSeenTime,
++			LastTryTime:     st.LastTryTime,
++			HealthPing:      st.HealthPing,
++		}
++		cloned[i] = cp
++		alive[st.OutboundTag] = st.Alive
++	}
++	o.snap.Store(&observerSnapshot{
++		result: &ObservationResult{Status: cloned},
++		alive:  alive,
++	})
++}
++
++func (o *Observer) AliveMap() map[string]bool {
++	if s := o.snap.Load(); s != nil {
++		return s.alive
++	}
++	return nil
++}
++
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+-	return &ObservationResult{Status: o.status}, nil
++	if s := o.snap.Load(); s != nil {
++		return s.result, nil
++	}
++	return &ObservationResult{}, nil
+ }
+ 
+ func (o *Observer) Start() error {
+@@ -126,6 +165,7 @@ func (o *Observer) clearRemovedOutbounds(outbounds []string) {
+ 		}
+ 	}
+ 	o.status = pruned
++	o.publishSnapshotLocked()
+ }
+ 
+ func (o *Observer) probe(outbound string) ProbeResult {
+@@ -208,6 +248,7 @@ func (o *Observer) updateStatusForResult(outbound string, result *ProbeResult) {
+ 		status.LastErrorReason = result.LastErrorReason
+ 		status.Delay = 99999999
+ 	}
++	o.publishSnapshotLocked()
+ }
+ 
+ func (o *Observer) findStatusLocationLockHolderOnly(outbound string) int {
+diff --git a/app/proxyman/outbound/outbound.go b/app/proxyman/outbound/outbound.go
+index d006b1b..428b02d 100644
+--- a/app/proxyman/outbound/outbound.go
++++ b/app/proxyman/outbound/outbound.go
+@@ -2,9 +2,11 @@ package outbound
+ 
+ import (
+ 	"context"
++	"maps"
+ 	"sort"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/app/outbound"
+ 	"github.com/xtls/xray-core/app/proxyman"
+@@ -12,6 +14,12 @@ import (
+ 	"github.com/xtls/xray-core/common/errors"
+ )
+ 
++type outboundSnapshot struct {
++	defaultHandler outbound.Handler
++	taggedHandler  map[string]outbound.Handler
++	tagsCache      sync.Map
++}
++
+ // Manager is to manage all outbound handlers.
+ type Manager struct {
+ 	access           sync.RWMutex
+@@ -19,18 +27,27 @@ type Manager struct {
+ 	taggedHandler    map[string]outbound.Handler
+ 	untaggedHandlers []outbound.Handler
+ 	running          bool
+-	tagsCache        *sync.Map
++	snap             atomic.Pointer[outboundSnapshot]
+ }
+ 
+ // New creates a new Manager.
+ func New(ctx context.Context, config *proxyman.OutboundConfig) (*Manager, error) {
+ 	m := &Manager{
+ 		taggedHandler: make(map[string]outbound.Handler),
+-		tagsCache:     &sync.Map{},
+ 	}
++	m.publishSnapshotLocked()
+ 	return m, nil
+ }
+ 
++func (m *Manager) publishSnapshotLocked() {
++	cloned := make(map[string]outbound.Handler, len(m.taggedHandler))
++	maps.Copy(cloned, m.taggedHandler)
++	m.snap.Store(&outboundSnapshot{
++		defaultHandler: m.defaultHandler,
++		taggedHandler:  cloned,
++	})
++}
++
+ // Start implements common.Runnable
+ func (m *Manager) Start() error {
+ 	m.access.Lock()
+@@ -73,20 +90,15 @@ func (m *Manager) Close() error {
+ }
+ 
+ func (m *Manager) GetDefaultHandler() outbound.Handler {
+-	m.access.RLock()
+-	defer m.access.RUnlock()
+-
+-	if m.defaultHandler == nil {
+-		return nil
++	if snap := m.snap.Load(); snap != nil {
++		return snap.defaultHandler
+ 	}
+-	return m.defaultHandler
++	return nil
+ }
+ 
+ func (m *Manager) GetHandler(tag string) outbound.Handler {
+-	m.access.RLock()
+-	defer m.access.RUnlock()
+-	if handler, found := m.taggedHandler[tag]; found {
+-		return handler
++	if snap := m.snap.Load(); snap != nil {
++		return snap.taggedHandler[tag]
+ 	}
+ 	return nil
+ }
+@@ -104,7 +116,6 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
+ 			return err
+ 		}
+ 	}
+-	m.tagsCache = &sync.Map{}
+ 	if m.defaultHandler == nil {
+ 		m.defaultHandler = handler
+ 	}
+@@ -113,6 +124,7 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
+ 	} else {
+ 		m.untaggedHandlers = append(m.untaggedHandlers, handler)
+ 	}
++	m.publishSnapshotLocked()
+ 
+ 	return nil
+ }
+@@ -142,11 +154,11 @@ func (m *Manager) RemoveHandlerIfCurrent(handler outbound.Handler) {
+ }
+ 
+ func (m *Manager) removeHandler(tag string) {
+-	m.tagsCache = &sync.Map{}
+ 	delete(m.taggedHandler, tag)
+ 	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
+ 		m.defaultHandler = nil
+ 	}
++	m.publishSnapshotLocked()
+ }
+ 
+ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
+@@ -165,17 +177,23 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
+ 
+ // Select implements outbound.Manager.
+ func (m *Manager) Select(selectors []string) []string {
+-	key := strings.Join(selectors, ",")
+-	m.access.RLock()
+-	defer m.access.RUnlock()
+-
+-	if cache, ok := m.tagsCache.Load(key); ok {
++	snap := m.snap.Load()
++	if snap == nil {
++		return nil
++	}
++	var key string
++	if len(selectors) == 1 {
++		key = selectors[0]
++	} else {
++		key = strings.Join(selectors, ",")
++	}
++	if cache, ok := snap.tagsCache.Load(key); ok {
+ 		return cache.([]string)
+ 	}
+ 
+ 	tags := make([]string, 0, len(selectors))
+ 
+-	for tag := range m.taggedHandler {
++	for tag := range snap.taggedHandler {
+ 		for _, selector := range selectors {
+ 			if strings.HasPrefix(tag, selector) {
+ 				tags = append(tags, tag)
+@@ -185,7 +203,7 @@ func (m *Manager) Select(selectors []string) []string {
+ 	}
+ 
+ 	sort.Strings(tags)
+-	m.tagsCache.Store(key, tags)
++	snap.tagsCache.Store(key, tags)
+ 
+ 	return tags
+ }
+diff --git a/app/router/balancing.go b/app/router/balancing.go
+index c9b0911..4b5c92c 100644
+--- a/app/router/balancing.go
++++ b/app/router/balancing.go
+@@ -2,13 +2,99 @@ package router
+ 
+ import (
+ 	"context"
+-	sync "sync"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/app/observatory"
+ 	"github.com/xtls/xray-core/app/outbound"
+ 	"github.com/xtls/xray-core/common/errors"
+ )
+ 
++type aliveMapObserver interface {
++	AliveMap() map[string]bool
++}
++
++func filterAliveOutbounds(ctx context.Context, obs observatory.Observatory, tags []string) []string {
++	if obs == nil || len(tags) == 0 {
++		return tags
++	}
++	if fast, ok := obs.(aliveMapObserver); ok {
++		alive := fast.AliveMap()
++		if len(alive) == 0 {
++			return tags
++		}
++		allAlive := true
++		for _, candidate := range tags {
++			if isAlive, found := alive[candidate]; found && !isAlive {
++				allAlive = false
++				break
++			}
++		}
++		if allAlive {
++			return tags
++		}
++		aliveTags := make([]string, 0, len(tags)-1)
++		for _, candidate := range tags {
++			if isAlive, found := alive[candidate]; !found || isAlive {
++				aliveTags = append(aliveTags, candidate)
++			}
++		}
++		return aliveTags
++	}
++	observeReport, err := obs.GetObservation(ctx)
++	if err != nil {
++		return tags
++	}
++	result, ok := observeReport.(*observatory.ObservationResult)
++	if !ok || len(result.Status) == 0 {
++		return tags
++	}
++	status := result.Status
++	if len(status) <= 16 {
++		allAlive := true
++		for _, candidate := range tags {
++			for _, st := range status {
++				if st.OutboundTag == candidate {
++					if !st.Alive {
++						allAlive = false
++					}
++					break
++				}
++			}
++			if !allAlive {
++				break
++			}
++		}
++		if allAlive {
++			return tags
++		}
++		aliveTags := make([]string, 0, len(tags)-1)
++		for _, candidate := range tags {
++			dead := false
++			for _, st := range status {
++				if st.OutboundTag == candidate {
++					dead = !st.Alive
++					break
++				}
++			}
++			if !dead {
++				aliveTags = append(aliveTags, candidate)
++			}
++		}
++		return aliveTags
++	}
++	statusMap := make(map[string]bool, len(status))
++	for _, outboundStatus := range status {
++		statusMap[outboundStatus.OutboundTag] = outboundStatus.Alive
++	}
++	aliveTags := make([]string, 0, len(tags))
++	for _, candidate := range tags {
++		if isAlive, found := statusMap[candidate]; !found || isAlive {
++			aliveTags = append(aliveTags, candidate)
++		}
++	}
++	return aliveTags
++}
++
+ type BalancingStrategy interface {
+ 	PickOutbound([]string) string
+ }
+@@ -20,8 +106,7 @@ type BalancingPrincipleTarget interface {
+ type RoundRobinStrategy struct {
+ 	ctx         context.Context
+ 	observatory observatory.Observatory
+-	mu          sync.Mutex
+-	index       int
++	index       atomic.Uint64
+ }
+ 
+ func (s *RoundRobinStrategy) GetPrincipleTarget(strings []string) []string {
+@@ -29,42 +114,19 @@ func (s *RoundRobinStrategy) GetPrincipleTarget(strings []string) []string {
+ }
+ 
+ func (s *RoundRobinStrategy) PickOutbound(tags []string) string {
+-	if s.observatory != nil {
+-		observeReport, err := s.observatory.GetObservation(s.ctx)
+-		if err == nil {
+-			aliveTags := make([]string, 0)
+-			if result, ok := observeReport.(*observatory.ObservationResult); ok {
+-				status := result.Status
+-				statusMap := make(map[string]*observatory.OutboundStatus)
+-				for _, outboundStatus := range status {
+-					statusMap[outboundStatus.OutboundTag] = outboundStatus
+-				}
+-				for _, candidate := range tags {
+-					if outboundStatus, found := statusMap[candidate]; found {
+-						if outboundStatus.Alive {
+-							aliveTags = append(aliveTags, candidate)
+-						}
+-					} else {
+-						// unfound candidate is considered alive
+-						aliveTags = append(aliveTags, candidate)
+-					}
+-				}
+-				tags = aliveTags
+-			}
+-		}
+-	}
++	tags = filterAliveOutbounds(s.ctx, s.observatory, tags)
+ 
+ 	n := len(tags)
+ 	if n == 0 {
+ 		// goes to fallbackTag
+ 		return ""
+ 	}
++	if n == 1 {
++		return tags[0]
++	}
+ 
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	tag := tags[s.index%n]
+-	s.index = (s.index + 1) % n
+-	return tag
++	idx := s.index.Add(1) - 1
++	return tags[idx%uint64(n)]
+ }
+ 
+ type Balancer struct {
+diff --git a/app/router/condition.go b/app/router/condition.go
+index c4a0e91..499d740 100644
+--- a/app/router/condition.go
++++ b/app/router/condition.go
+@@ -157,12 +157,13 @@ func (v NetworkMatcher) Apply(ctx routing.Context) bool {
+ 
+ type UserMatcher struct {
+ 	user    []string
++	userSet map[string]struct{}
+ 	pattern []*regexp.Regexp
+ }
+ 
+ func NewUserMatcher(users []string) *UserMatcher {
+ 	usersCopy := make([]string, 0, len(users))
+-	patternsCopy := make([]*regexp.Regexp, 0, len(users))
++	patternsCopy := make([]*regexp.Regexp, 0)
+ 	for _, user := range users {
+ 		if len(user) > 0 {
+ 			if len(user) > 7 && strings.HasPrefix(user, "regexp:") {
+@@ -175,8 +176,17 @@ func NewUserMatcher(users []string) *UserMatcher {
+ 			usersCopy = append(usersCopy, user)
+ 		}
+ 	}
++	var userSet map[string]struct{}
++	if len(usersCopy) > 8 {
++		userSet = make(map[string]struct{}, len(usersCopy))
++		for _, u := range usersCopy {
++			userSet[u] = struct{}{}
++		}
++		usersCopy = nil
++	}
+ 	return &UserMatcher{
+ 		user:    usersCopy,
++		userSet: userSet,
+ 		pattern: patternsCopy,
+ 	}
+ }
+@@ -187,10 +197,16 @@ func (v *UserMatcher) Apply(ctx routing.Context) bool {
+ 	if len(user) == 0 {
+ 		return false
+ 	}
+-	for _, u := range v.user {
+-		if u == user {
++	if v.userSet != nil {
++		if _, ok := v.userSet[user]; ok {
+ 			return true
+ 		}
++	} else {
++		for _, u := range v.user {
++			if u == user {
++				return true
++			}
++		}
+ 	}
+ 	for _, re := range v.pattern {
+ 		if re.MatchString(user) {
+@@ -201,7 +217,8 @@ func (v *UserMatcher) Apply(ctx routing.Context) bool {
+ }
+ 
+ type InboundTagMatcher struct {
+-	tags []string
++	tags   []string
++	tagSet map[string]struct{}
+ }
+ 
+ func NewInboundTagMatcher(tags []string) *InboundTagMatcher {
+@@ -211,8 +228,17 @@ func NewInboundTagMatcher(tags []string) *InboundTagMatcher {
+ 			tagsCopy = append(tagsCopy, tag)
+ 		}
+ 	}
++	var tagSet map[string]struct{}
++	if len(tagsCopy) > 8 {
++		tagSet = make(map[string]struct{}, len(tagsCopy))
++		for _, t := range tagsCopy {
++			tagSet[t] = struct{}{}
++		}
++		tagsCopy = nil
++	}
+ 	return &InboundTagMatcher{
+-		tags: tagsCopy,
++		tags:   tagsCopy,
++		tagSet: tagSet,
+ 	}
+ }
+ 
+@@ -222,6 +248,10 @@ func (v *InboundTagMatcher) Apply(ctx routing.Context) bool {
+ 	if len(tag) == 0 {
+ 		return false
+ 	}
++	if v.tagSet != nil {
++		_, ok := v.tagSet[tag]
++		return ok
++	}
+ 	for _, t := range v.tags {
+ 		if t == tag {
+ 			return true
+diff --git a/app/router/condition_test.go b/app/router/condition_test.go
+index ea1ce44..8c8a4fe 100644
+--- a/app/router/condition_test.go
++++ b/app/router/condition_test.go
+@@ -429,3 +429,37 @@ func BenchmarkMultiGeoIPMatcher(b *testing.B) {
+ 		_ = matcher.Apply(ctx)
+ 	}
+ }
++
++func TestUserMatcherLargeSetAndInboundTagSet(t *testing.T) {
++	users := make([]string, 0, 512)
++	for i := range 500 {
++		users = append(users, "user_"+strconv.Itoa(i)+"@example.com")
++	}
++	users = append(users, "regexp:^vip_[0-9]+$")
++	um := NewUserMatcher(users)
++
++	if !um.Apply(withInbound(&session.Inbound{User: &protocol.MemoryUser{Email: "user_0@example.com"}})) {
++		t.Fatal("expected first user to match")
++	}
++	if !um.Apply(withInbound(&session.Inbound{User: &protocol.MemoryUser{Email: "user_499@example.com"}})) {
++		t.Fatal("expected last user to match")
++	}
++	if !um.Apply(withInbound(&session.Inbound{User: &protocol.MemoryUser{Email: "vip_42"}})) {
++		t.Fatal("expected regexp user to match")
++	}
++	if um.Apply(withInbound(&session.Inbound{User: &protocol.MemoryUser{Email: "absent@example.com"}})) {
++		t.Fatal("expected absent user not to match")
++	}
++
++	tags := make([]string, 0, 20)
++	for i := range 20 {
++		tags = append(tags, "inbound-"+strconv.Itoa(i))
++	}
++	tm := NewInboundTagMatcher(tags)
++	if !tm.Apply(withInbound(&session.Inbound{Tag: "inbound-19"})) {
++		t.Fatal("expected inbound-19 to match")
++	}
++	if tm.Apply(withInbound(&session.Inbound{Tag: "inbound-999"})) {
++		t.Fatal("expected inbound-999 not to match")
++	}
++}
+diff --git a/app/router/strategy_random.go b/app/router/strategy_random.go
+index 2a3f20d..09cbe01 100644
+--- a/app/router/strategy_random.go
++++ b/app/router/strategy_random.go
+@@ -18,35 +18,15 @@ func (s *RandomStrategy) GetPrincipleTarget(strings []string) []string {
+ }
+ 
+ func (s *RandomStrategy) PickOutbound(candidates []string) string {
+-	if s.observatory != nil {
+-		observeReport, err := s.observatory.GetObservation(s.ctx)
+-		if err == nil {
+-			aliveTags := make([]string, 0)
+-			if result, ok := observeReport.(*observatory.ObservationResult); ok {
+-				status := result.Status
+-				statusMap := make(map[string]*observatory.OutboundStatus)
+-				for _, outboundStatus := range status {
+-					statusMap[outboundStatus.OutboundTag] = outboundStatus
+-				}
+-				for _, candidate := range candidates {
+-					if outboundStatus, found := statusMap[candidate]; found {
+-						if outboundStatus.Alive {
+-							aliveTags = append(aliveTags, candidate)
+-						}
+-					} else {
+-						// unfound candidate is considered alive
+-						aliveTags = append(aliveTags, candidate)
+-					}
+-				}
+-				candidates = aliveTags
+-			}
+-		}
+-	}
++	candidates = filterAliveOutbounds(s.ctx, s.observatory, candidates)
+ 
+ 	count := len(candidates)
+ 	if count == 0 {
+ 		// goes to fallbackTag
+ 		return ""
+ 	}
++	if count == 1 {
++		return candidates[0]
++	}
+ 	return candidates[dice.Roll(count)]
+ }
+diff --git a/common/pipe/pipe.go b/common/pipe/pipe.go
+index 4c7455c..cba2eca 100644
+--- a/common/pipe/pipe.go
++++ b/common/pipe/pipe.go
+@@ -46,6 +46,35 @@ func OptionsFromContext(ctx context.Context) []Option {
+ 	return opt
+ }
+ 
++// LimitFromContext returns the pipe size limit configured in context (-1 for unlimited).
++func LimitFromContext(ctx context.Context) int32 {
++	bp := policy.BufferPolicyFromContext(ctx)
++	if bp.PerConnection >= 0 {
++		return bp.PerConnection
++	}
++	return -1
++}
++
++// NewWithLimit creates a new Reader and Writer with the given byte limit,
++// avoiding per-connection []Option slice and closure allocations on hot paths.
++func NewWithLimit(limit int32) (*Reader, *Writer) {
++	p := &pipe{
++		readSignal:  signal.NewNotifier(),
++		writeSignal: signal.NewNotifier(),
++		done:        done.New(),
++		errChan:     make(chan error, 1),
++		option: pipeOption{
++			limit: limit,
++		},
++	}
++
++	return &Reader{
++		pipe: p,
++	}, &Writer{
++		pipe: p,
++	}
++}
++
+ // New creates a new Reader and Writer that connects to each other.
+ func New(opts ...Option) (*Reader, *Writer) {
+ 	p := &pipe{
+diff --git a/common/protocol/quic/sniff.go b/common/protocol/quic/sniff.go
+index 7ffbe38..5f9507d 100644
+--- a/common/protocol/quic/sniff.go
++++ b/common/protocol/quic/sniff.go
+@@ -70,6 +70,17 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
+ 	if len(b) == 0 {
+ 		return nil, common.ErrNoClue
+ 	}
++	// Fast-reject non-QUIC UDP datagrams (DNS, VoIP, games, WireGuard, uTP)
++	// before allocating 32 KiB + 8 KiB buffers from bytespool.
++	if (b[0] & 0xc0) != 0xc0 {
++		return nil, errNotQUICInitial
++	}
++	if len(b) < 5 {
++		return nil, errNotQUIC
++	}
++	if _, ok := quicVersionSpecMap[binary.BigEndian.Uint32(b[1:5])]; !ok {
++		return nil, errNotQUIC
++	}
+ 
+ 	// Crypto data separated across packets
+ 	cryptoLen := int32(0)

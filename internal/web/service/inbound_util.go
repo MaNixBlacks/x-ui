@@ -113,6 +113,17 @@ func chunkCount(n, size int) int {
 // attachClientStats fills each inbound's ClientStats in chunks: GORM's Preload binds one
 // variable per inbound, and nodes alone can report more inbounds than SQLite binds.
 func attachClientStats(db *gorm.DB, inbounds []*model.Inbound, columns ...string) error {
+	if len(inbounds) == 0 {
+		return nil
+	}
+	if len(inbounds) == 1 {
+		var stats []xray.ClientTraffic
+		if err := db.Select(columns).Where("inbound_id = ?", inbounds[0].Id).Order("id ASC").Find(&stats).Error; err != nil {
+			return err
+		}
+		inbounds[0].ClientStats = stats
+		return nil
+	}
 	byID := make(map[int]*model.Inbound, len(inbounds))
 	ids := make([]int, 0, len(inbounds))
 	for _, ib := range inbounds {
@@ -124,9 +135,20 @@ func attachClientStats(db *gorm.DB, inbounds []*model.Inbound, columns ...string
 		if err := db.Select(columns).Where("inbound_id IN ?", batch).Order("id ASC").Find(&stats).Error; err != nil {
 			return err
 		}
-		for _, st := range stats {
-			if ib := byID[st.InboundId]; ib != nil {
-				ib.ClientStats = append(ib.ClientStats, st)
+		counts := make(map[int]int, len(batch))
+		for i := range stats {
+			counts[stats[i].InboundId]++
+		}
+		for ibID, n := range counts {
+			if ib := byID[ibID]; ib != nil && cap(ib.ClientStats)-len(ib.ClientStats) < n {
+				grown := make([]xray.ClientTraffic, len(ib.ClientStats), len(ib.ClientStats)+n)
+				copy(grown, ib.ClientStats)
+				ib.ClientStats = grown
+			}
+		}
+		for i := range stats {
+			if ib := byID[stats[i].InboundId]; ib != nil {
+				ib.ClientStats = append(ib.ClientStats, stats[i])
 			}
 		}
 	}
