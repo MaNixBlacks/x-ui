@@ -25,26 +25,19 @@
 
 Поддерживаемые архитектуры: **`linux/amd64`**, **`linux/arm64`**.
 
-### Чистая установка (всегда последняя версия + PostgreSQL)
+Одна команда для **новой установки** и **обновления любого существующего сервера** (всегда ставит последнюю версию):
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh)
 ```
 
-Установщик автоматически скачает последний релиз, проверит контрольную сумму SHA-256, установит и настроит локальный PostgreSQL (или подключится к внешнему, если задан `XUI_DB_DSN`), применит тюнинг `/etc/postgresql/*/main/conf.d/99-xui-tuning.conf` и сгенерирует данные для входа.
+Что установщик делает сам:
+- **На чистом сервере:** скачивает последний релиз с проверкой SHA-256, устанавливает и тюнит локальный PostgreSQL (`/etc/postgresql/*/main/conf.d/99-xui-tuning.conf`, либо подключается к внешнему по `XUI_DB_DSN`) и настраивает панель.
+- **На существующем сервере с SQLite:** делает резервные копии `/etc/x-ui/x-ui.db` и `/etc/default/x-ui`, ставит и тюнит PostgreSQL, переносит базу через `x-ui migrate-db` (при ошибке откатывается обратно на SQLite), переключает панель на PostgreSQL, сохраняя все настройки/ключи, и запускает `x-ui migrate`.
+- **На существующем сервере с PostgreSQL:** обновляет бинарники, применяет `99-xui-tuning.conf` и запускает `x-ui migrate` (индексы + очистка старого JSON-блоба `settings.clients`).
+- **Если GitHub недоступен напрямую:** автоматически поочерёдно пробует исходящие `socks`/`http` прокси из `/usr/local/x-ui/bin/config.json`.
 
-### Обновление существующего сервера (всегда до последней версии)
-
-```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
-```
-
-Что делает `update.sh`:
-- Если сервер ещё на **SQLite** — создаёт резервные копии `/etc/x-ui/x-ui.db` и `/etc/default/x-ui`, устанавливает и тюнит локальный PostgreSQL, переносит базу через `x-ui migrate-db` (при любой ошибке откатывается назад на SQLite), переключает панель на PostgreSQL и запускает `x-ui migrate`.
-- Если сервер уже на **PostgreSQL** — применяет/обновляет `99-xui-tuning.conf`, обновляет бинарники и прогоняет `x-ui migrate` (индексы + очистка старого JSON-блоба `settings.clients`).
-- Если GitHub недоступен напрямую — автоматически перебирает исходящие `socks`/`http` прокси из `/usr/local/x-ui/bin/config.json`.
-
-### Установка конкретной версии (опционально)
+Установка конкретной версии (опционально):
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.5

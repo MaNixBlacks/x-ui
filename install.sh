@@ -1816,6 +1816,88 @@ prompt_and_setup_ssl() {
     esac
 }
 
+write_xui_postgres_env() {
+    local env_file="$1"
+    local dsn="$2"
+    install -d -m 755 "$(dirname "$env_file")"
+    local tmp_env
+    tmp_env=$(mktemp) || return 1
+    if [[ -f "$env_file" ]]; then
+        grep -Ev '^[[:space:]]*(export[[:space:]]+)?XUI_DB_(TYPE|DSN)=' "$env_file" > "$tmp_env" || true
+    fi
+    {
+        echo "XUI_DB_TYPE=postgres"
+        echo "XUI_DB_DSN=${dsn}"
+    } >> "$tmp_env"
+    chmod 600 "$tmp_env"
+    mv -f "$tmp_env" "$env_file"
+}
+
+# On an existing server, ensure PostgreSQL is installed, tuned, and any existing
+# SQLite database is backed up and migrated before config_after_install / x-ui migrate.
+ensure_postgres_for_existing_install() {
+    local env_file db_folder sqlite_db
+    env_file=$(xui_env_file_path)
+    db_folder="${XUI_DB_FOLDER:-/etc/x-ui}"
+    sqlite_db="${db_folder%/}/x-ui.db"
+
+    if [[ "${XUI_DB_TYPE:-}" == "postgres" && -n "${XUI_DB_DSN:-}" ]]; then
+        echo -e "${green}PostgreSQL backend already configured (${env_file}). Applying tuning...${plain}"
+        tune_postgres_local || true
+        return 0
+    fi
+
+    # Fresh install (no existing SQLite DB): let config_after_install handle full setup.
+    [[ -f "$sqlite_db" ]] || return 0
+
+    echo -e "${yellow}Existing SQLite installation detected (${sqlite_db}) — migrating to PostgreSQL...${plain}"
+    local env_backup=""
+    if [[ -f "$env_file" ]]; then
+        env_backup="${env_file}.pre-pg-backup.$(date +%Y%m%d-%H%M%S)"
+        cp -a "$env_file" "$env_backup"
+    fi
+
+    local pg_dsn="${XUI_DB_DSN:-}"
+    if [[ -z "$pg_dsn" ]]; then
+        pg_dsn=$(install_postgres_local) || {
+            echo -e "${red}ERROR: Automatic PostgreSQL installation failed; SQLite database was left untouched.${plain}" >&2
+            exit 1
+        }
+    fi
+
+    local db_backup="${sqlite_db}.pre-pg-backup.$(date +%Y%m%d-%H%M%S)"
+    echo -e "${green}Backing up SQLite database to ${db_backup}...${plain}"
+    cp -a "$sqlite_db" "$db_backup" || {
+        echo -e "${red}ERROR: Failed to back up ${sqlite_db}.${plain}" >&2
+        exit 1
+    }
+    [[ -f "${sqlite_db}-wal" ]] && cp -a "${sqlite_db}-wal" "${db_backup}-wal" 2> /dev/null || true
+    [[ -f "${sqlite_db}-shm" ]] && cp -a "${sqlite_db}-shm" "${db_backup}-shm" 2> /dev/null || true
+
+    echo -e "${green}Migrating SQLite (${sqlite_db}) -> PostgreSQL...${plain}"
+    if ! env -u XUI_DB_TYPE -u XUI_DB_DSN "${xui_folder}/x-ui" migrate-db --src "$sqlite_db" --dsn "$pg_dsn"; then
+        if [[ -n "$env_backup" && -f "$env_backup" ]]; then
+            cp -a "$env_backup" "$env_file"
+        fi
+        echo -e "${red}ERROR: SQLite -> PostgreSQL migration failed! Original SQLite DB and backup (${db_backup}) are untouched.${plain}" >&2
+        exit 1
+    fi
+    echo -e "${green}SQLite -> PostgreSQL migration succeeded (backup kept at ${db_backup}).${plain}"
+
+    if ! write_xui_postgres_env "$env_file" "$pg_dsn"; then
+        if [[ -n "$env_backup" && -f "$env_backup" ]]; then
+            cp -a "$env_backup" "$env_file"
+        fi
+        echo -e "${red}ERROR: Failed to write PostgreSQL config to ${env_file}.${plain}" >&2
+        exit 1
+    fi
+
+    export XUI_DB_TYPE=postgres
+    export XUI_DB_DSN="${pg_dsn}"
+    ensure_pg_client || true
+    echo -e "${green}Panel switched to PostgreSQL (${env_file}).${plain}"
+}
+
 config_after_install() {
     local settings existing_webBasePath
     if ! settings=$("${xui_folder}/x-ui" setting -show) ||
@@ -2815,6 +2897,7 @@ install_x-ui() {
     xui_script_temp=""
     chmod +x /usr/bin/x-ui
     mkdir -p /var/log/x-ui
+    ensure_postgres_for_existing_install
     config_after_install || [[ $? != 2 ]] || {
         echo -e "${red}ERROR: The panel could not be restricted to 127.0.0.1; stopping installation.${plain}" >&2
         exit 1
