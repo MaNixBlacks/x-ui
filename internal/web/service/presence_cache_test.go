@@ -215,6 +215,21 @@ func TestLoadAllClientInboundAggregatedInterning(t *testing.T) {
 	dbtest.InitDB(t, filepath.Join(t.TempDir(), "intern.db"))
 	db := database.GetDB()
 
+	for _, ib := range []*model.Inbound{
+		{Id: 3, Tag: "in-3", Protocol: model.VLESS, Port: 10003, Enable: true, Settings: `{"clients":[]}`},
+		{Id: 7, Tag: "in-7", Protocol: model.VLESS, Port: 10007, Enable: true, Settings: `{"clients":[]}`},
+	} {
+		if err := db.Create(ib).Error; err != nil {
+			t.Fatalf("insert inbound %d: %v", ib.Id, err)
+		}
+	}
+	for id := 1; id <= 4; id++ {
+		c := &model.ClientRecord{Id: id, Email: "u" + string(rune('0'+id)) + "@example.com", Enable: true}
+		if err := db.Create(c).Error; err != nil {
+			t.Fatalf("insert client %d: %v", id, err)
+		}
+	}
+
 	for id := 1; id <= 3; id++ {
 		if err := db.Create(&model.ClientInbound{ClientId: id, InboundId: 3}).Error; err != nil {
 			t.Fatalf("insert client_inbound %d: %v", id, err)
@@ -235,6 +250,9 @@ func TestLoadAllClientInboundAggregatedInterning(t *testing.T) {
 		if !slices.Equal(into[id], []int{3}) {
 			t.Fatalf("client %d inbounds = %v, want [3]", id, into[id])
 		}
+	}
+	if &into[1][0] != &into[2][0] || &into[1][0] != &into[3][0] {
+		t.Fatalf("expected identical CSV inbound lists to share interned backing slice")
 	}
 	if !slices.Equal(into[4], []int{3, 7}) {
 		t.Fatalf("client 4 inbounds = %v, want [3 7]", into[4])
