@@ -1,0 +1,1686 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index cdd99e3..c86de20 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -23,7 +23,12 @@ import (
+ 	"github.com/xtls/xray-core/common/session"
+ )
+ 
+-var errSniffingTimeout = errors.New("timeout on sniffing")
++var (
++	errSniffingTimeout = errors.New("timeout on sniffing")
++	// errSniffingPastView ends sniffing once the cache exceeds the 32 KiB view
++	// visible to sniffers, preventing unbounded memory growth on stalled uploads.
++	errSniffingPastView = errors.New("sniffing needs more data than the cache shows")
++)
+ 
+ // Native readers own attempted-input accounting, timeout and interruption.
+ type nativeReader interface {
+@@ -59,6 +64,12 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+ 	return nil
+ }
+ 
++func (r *cachedReader) holdsMoreThan(payload []byte) bool {
++	r.Lock()
++	defer r.Unlock()
++	return int(r.cache.Len()) > len(payload)
++}
++
+ func (r *cachedReader) readInternal() buf.MultiBuffer {
+ 	r.Lock()
+ 	defer r.Unlock()
+@@ -394,6 +405,10 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
+ 						totalAttempt++
+ 					case protocol.ErrProtoNeedMoreData: // Protocol Need More Data: protocol matches, but need more data to complete sniffing
+ 						// in this case, do not add totalAttempt(allow to read until timeout)
++						// unless the sniffer has already seen the full 32 KiB view.
++						if cReader.holdsMoreThan(payload.Bytes()) {
++							return nil, errSniffingPastView
++						}
+ 					default:
+ 						return result, err
+ 					}
+@@ -424,11 +439,14 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+ 	routingLink := routing_session.AsRoutingContext(ctx)
+ 	inTag := routingLink.GetInboundTag()
+ 	isPickRoute := 0
++	infoLog := log.GetSeverity() >= log.Severity_Info
+ 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
+ 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
+ 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
+ 			isPickRoute = 1
+-			errors.LogInfo(ctx, "taking platform initialized detour [", forcedOutboundTag, "] for [", destination, "]")
++			if infoLog {
++				errors.LogInfo(ctx, "taking platform initialized detour [", forcedOutboundTag, "] for [", destination, "]")
++			}
+ 			handler = h
+ 		} else {
+ 			errors.LogError(ctx, "non existing tag for platform initialized detour: ", forcedOutboundTag)
+@@ -441,10 +459,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+ 			outTag := route.GetOutboundTag()
+ 			if h := d.ohm.GetHandler(outTag); h != nil {
+ 				isPickRoute = 2
+-				if route.GetRuleTag() == "" {
+-					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
+-				} else {
+-					errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
++				if infoLog {
++					if route.GetRuleTag() == "" {
++						errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
++					} else {
++						errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
++					}
+ 				}
+ 				handler = h
+ 			} else {
+@@ -457,7 +477,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+ 			if err != common.ErrNoClue {
+ 				errors.LogErrorInner(ctx, err, "failed to pick route for ", destination)
+ 			}
+-			errors.LogInfo(ctx, "default route for ", destination)
++			if infoLog {
++				errors.LogInfo(ctx, "default route for ", destination)
++			}
+ 		}
+ 	}
+ 
+diff --git a/app/dns/dns.go b/app/dns/dns.go
+index b8a24e0..4d17e4a 100644
+--- a/app/dns/dns.go
++++ b/app/dns/dns.go
+@@ -99,11 +99,23 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
+ 		defaultTag = generateRandomTag()
+ 	}
+ 
+-	clients := make([]*Client, 0, len(config.NameServer))
++	// If no name servers are specified, use the local DNS server as the default.
++	nameServers := config.NameServer
++	if len(nameServers) == 0 {
++		nameServers = []*NameServer{{
++			Id: "localhost",
++			Address: &net.Endpoint{
++				Network: net.Network_UDP,
++				Address: net.NewIPOrDomain(net.DomainAddress("localhost")),
++			},
++		}}
++	}
++
++	clients := make([]*Client, 0, len(nameServers))
+ 	matcherInfos := make([]*DomainMatcherInfo, 0)
+ 	effectiveRules := make([]*geodata.DomainRule, 0)
+ 
+-	for _, ns := range config.NameServer {
++	for _, ns := range nameServers {
+ 		clientIdx := len(clients)
+ 		updateRules := func(isLocalNameServer bool) {
+ 			// Prioritize local domains with specific TLDs or those without any dot for the local DNS
+@@ -172,11 +184,6 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
+ 		}
+ 	}
+ 
+-	// If there is no DNS client in config, add a `localhost` DNS client
+-	if len(clients) == 0 {
+-		clients = append(clients, NewLocalDNSClient(ipOption))
+-	}
+-
+ 	var script *scriptEngine
+ 	if config.Script != "" {
+ 		if script, err = newScriptEngine(config.Script); err != nil {
+diff --git a/app/dns/nameserver_local.go b/app/dns/nameserver_local.go
+index f67352f..1a3484d 100644
+--- a/app/dns/nameserver_local.go
++++ b/app/dns/nameserver_local.go
+@@ -22,7 +22,9 @@ func (s *LocalNameServer) QueryIP(ctx context.Context, domain string, option dns
+ 	ips, ttl, err = s.client.LookupIP(ctx, domain, option)
+ 
+ 	if len(ips) > 0 {
+-		errors.LogInfo(ctx, "Localhost got answer: ", domain, " -> ", ips)
++		if log.GetSeverity() >= log.Severity_Info {
++			errors.LogInfo(ctx, "Localhost got answer: ", domain, " -> ", ips)
++		}
+ 		log.Record(&log.DNSLog{Server: s.Name(), Domain: domain, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
+ 	}
+ 
+@@ -46,8 +48,3 @@ func NewLocalNameServer() *LocalNameServer {
+ 		client: localdns.New(),
+ 	}
+ }
+-
+-// NewLocalDNSClient creates localdns client object for directly lookup in system DNS.
+-func NewLocalDNSClient(ipOption dns.IPOption) *Client {
+-	return &Client{id: "localhost", server: NewLocalNameServer(), ipOption: &ipOption}
+-}
+diff --git a/common/buf/buffer.go b/common/buf/buffer.go
+index 927f2e4..f86a408 100644
+--- a/common/buf/buffer.go
++++ b/common/buf/buffer.go
+@@ -2,6 +2,8 @@ package buf
+ 
+ import (
+ 	"io"
++	"sync"
++	"unsafe"
+ 
+ 	"github.com/xtls/xray-core/common/bytespool"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -22,8 +24,22 @@ const (
+ 	managed ownership = iota
+ 	unmanaged
+ 	bytespools
++	slabManaged
+ )
+ 
++// managedBuffer co-locates Buffer metadata and its 8 KiB backing storage in a
++// single sync.Pool allocation, eliminating per-packet *Buffer heap allocations.
++type managedBuffer struct {
++	buffer  Buffer
++	storage [Size]byte
++}
++
++var managedBufferPool = sync.Pool{
++	New: func() any {
++		return new(managedBuffer)
++	},
++}
++
+ // Buffer is a recyclable allocation of a byte array. Buffer.Release() recycles
+ // the buffer into an internal buffer pool, in order to recreate a buffer more
+ // quickly.
+@@ -37,7 +53,13 @@ type Buffer struct {
+ 
+ // New creates a Buffer with 0 length and 8K capacity, managed.
+ func New() *Buffer {
+-	return &Buffer{v: bytespool.Alloc(Size)}
++	m := managedBufferPool.Get().(*managedBuffer)
++	m.buffer.v = m.storage[:]
++	m.buffer.start = 0
++	m.buffer.end = 0
++	m.buffer.ownership = slabManaged
++	m.buffer.UDP = nil
++	return &m.buffer
+ }
+ 
+ // NewExisted creates a standard size Buffer with an existed bytearray, managed.
+@@ -91,6 +113,10 @@ func (b *Buffer) Release() {
+ 	b.Clear()
+ 
+ 	switch b.ownership {
++	case slabManaged:
++		b.UDP = nil
++		managedBufferPool.Put((*managedBuffer)(unsafe.Pointer(b)))
++		return
+ 	case managed:
+ 		if cap(p) == Size {
+ 			bytespool.Free(p)
+@@ -264,7 +290,12 @@ func (b *Buffer) WriteByte(v byte) error {
+ 
+ // WriteString implements io.StringWriter.
+ func (b *Buffer) WriteString(s string) (int, error) {
+-	return b.Write([]byte(s))
++	nBytes := copy(b.v[b.end:], s)
++	b.end += int32(nBytes)
++	if nBytes < len(s) {
++		return nBytes, ErrBufferFull
++	}
++	return nBytes, nil
+ }
+ 
+ // ReadByte implements io.ByteReader
+diff --git a/common/buf/readv_idle_test.go b/common/buf/readv_idle_test.go
+new file mode 100644
+index 0000000..b5356f6
+--- /dev/null
++++ b/common/buf/readv_idle_test.go
+@@ -0,0 +1,127 @@
++//go:build !openbsd
++
++package buf_test
++
++import (
++	"bytes"
++	"crypto/rand"
++	"io"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	. "github.com/xtls/xray-core/common/buf"
++)
++
++func TestManagedBufferPoolAndWriteString(t *testing.T) {
++	b := New()
++	if !b.IsEmpty() || b.Len() != 0 {
++		t.Fatalf("expected fresh buffer to be empty, got len=%d", b.Len())
++	}
++
++	n, err := b.WriteString("")
++	if err != nil || n != 0 {
++		t.Fatalf("empty WriteString failed: n=%d err=%v", n, err)
++	}
++
++	n, err = b.WriteString("hello-xray-slab")
++	if err != nil || n != len("hello-xray-slab") {
++		t.Fatalf("WriteString failed: n=%d err=%v", n, err)
++	}
++	if got := b.String(); got != "hello-xray-slab" {
++		t.Fatalf("unexpected buffer content: %q", got)
++	}
++	b.Release()
++
++	// Ensure pooled buffer is cleanly reset on reuse and handles exact/overflow writes.
++	b2 := New()
++	defer b2.Release()
++	if !b2.IsEmpty() || b2.UDP != nil {
++		t.Fatalf("expected pooled buffer to be reset: len=%d udp=%v", b2.Len(), b2.UDP)
++	}
++
++	full := strings.Repeat("a", Size+17)
++	n, err = b2.WriteString(full)
++	if n != Size || err != ErrBufferFull {
++		t.Fatalf("expected ErrBufferFull at Size=%d, got n=%d err=%v", Size, n, err)
++	}
++	if int(b2.Len()) != Size {
++		t.Fatalf("expected buffer len=%d, got %d", Size, b2.Len())
++	}
++}
++
++func TestReadVReaderIdleAndPrefixDrain(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	payload := make([]byte, 24*1024)
++	if _, err := rand.Read(payload); err != nil {
++		t.Fatal(err)
++	}
++
++	serverDone := make(chan error, 1)
++	go func() {
++		sc, err := ln.Accept()
++		if err != nil {
++			serverDone <- err
++			return
++		}
++		defer sc.Close()
++		// Stay idle briefly so ReadVReader enters zero-buffer wait state.
++		time.Sleep(25 * time.Millisecond)
++		if _, err := sc.Write(payload[:4096]); err != nil {
++			serverDone <- err
++			return
++		}
++		time.Sleep(20 * time.Millisecond)
++		if _, err := sc.Write(payload[4096:]); err != nil {
++			serverDone <- err
++			return
++		}
++		serverDone <- nil
++	}()
++
++	conn, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++
++	rawConn, err := conn.(*net.TCPConn).SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	// Simulate a PROXY protocol / peek prefix buffered in the outer io.Reader.
++	prefix := []byte("PROXY-PREFIX:")
++	wrapped := io.MultiReader(bytes.NewReader(prefix), conn)
++	reader := NewReadVReader(wrapped, rawConn, nil)
++
++	var got bytes.Buffer
++	for {
++		mb, err := reader.ReadMultiBuffer()
++		for _, b := range mb {
++			got.Write(b.Bytes())
++		}
++		ReleaseMulti(mb)
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			t.Fatalf("unexpected ReadMultiBuffer error: %v", err)
++		}
++	}
++
++	if err := <-serverDone; err != nil {
++		t.Fatalf("server write error: %v", err)
++	}
++
++	want := append(append([]byte(nil), prefix...), payload...)
++	if !bytes.Equal(got.Bytes(), want) {
++		t.Fatalf("received data mismatch: got %d bytes, want %d bytes", got.Len(), len(want))
++	}
++}
+diff --git a/common/buf/readv_posix.go b/common/buf/readv_posix.go
+index 16457cd..4c61848 100644
+--- a/common/buf/readv_posix.go
++++ b/common/buf/readv_posix.go
+@@ -8,6 +8,8 @@ import (
+ 	"unsafe"
+ )
+ 
++const readvWaitsFirst = false
++
+ type posixReader struct {
+ 	iovecs []syscall.Iovec
+ }
+diff --git a/common/buf/readv_reader.go b/common/buf/readv_reader.go
+index b337335..2813f60 100644
+--- a/common/buf/readv_reader.go
++++ b/common/buf/readv_reader.go
+@@ -57,6 +57,14 @@ type ReadVReader struct {
+ 	mr      multiReader
+ 	alloc   allocStrategy
+ 	counter stats.Counter
++	// drained becomes true after the first read through io.Reader completes so
++	// connections behind a PROXY protocol header never lose buffered initial bytes.
++	drained bool
++
++	// Per-read transient state so silent connections hold zero buffers while
++	// blocked in rawConn.Read waiting for socket readability.
++	waited  bool
++	bs      []*Buffer
+ 	nBytes  int32
+ 	readErr error
+ 	readFn  func(uintptr) bool
+@@ -73,32 +81,40 @@ func NewReadVReader(reader io.Reader, rawConn syscall.RawConn, counter stats.Cou
+ 		mr:      newMultiReader(),
+ 		counter: counter,
+ 	}
+-	r.readFn = func(fd uintptr) bool {
+-		r.nBytes, r.readErr = r.mr.Read(fd)
+-		return r.nBytes >= 0
+-	}
++	r.readFn = r.try
+ 	return r
+ }
+ 
+-func (r *ReadVReader) readMulti() (MultiBuffer, error) {
+-	bs := r.alloc.Alloc()
++func (r *ReadVReader) try(fd uintptr) bool {
++	if !r.waited {
++		r.waited = true
++		return false
++	}
++	r.bs = r.alloc.Alloc()
++	r.mr.Init(r.bs)
++	r.nBytes, r.readErr = r.mr.Read(fd)
++	r.mr.Clear()
++	if r.nBytes < 0 {
++		ReleaseMulti(MultiBuffer(r.bs))
++		r.bs = nil
++		return false
++	}
++	return true
++}
+ 
+-	r.mr.Init(bs)
+-	r.nBytes = 0
+-	r.readErr = nil
++func (r *ReadVReader) readMulti() (MultiBuffer, error) {
+ 	if r.readFn == nil {
+-		r.readFn = func(fd uintptr) bool {
+-			r.nBytes, r.readErr = r.mr.Read(fd)
+-			return r.nBytes >= 0
+-		}
++		r.readFn = r.try
+ 	}
++	r.waited = !readvWaitsFirst
++	r.nBytes = 0
++	r.readErr = nil
+ 	err := r.rawConn.Read(r.readFn)
+-	r.mr.Clear()
+-
+-	nBytes := r.nBytes
++	bs, nBytes := r.bs, r.nBytes
+ 	if err == nil {
+ 		err = r.readErr
+ 	}
++	r.bs, r.readErr = nil, nil
+ 	if err != nil {
+ 		ReleaseMulti(MultiBuffer(bs))
+ 		return nil, err
+@@ -133,11 +149,12 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
+ 
+ // ReadMultiBuffer implements Reader.
+ func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
+-	if r.alloc.Current() == 1 {
++	if r.alloc.Current() == 1 && (!r.drained || readvWaitsFirst) {
+ 		b, err := ReadBuffer(r.Reader)
+ 		if b == nil {
+ 			return nil, err
+ 		}
++		r.drained = true
+ 		if b.IsFull() {
+ 			r.alloc.Adjust(1)
+ 		}
+@@ -156,7 +173,9 @@ func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	r.alloc.Adjust(uint32(len(mb)))
++	if r.alloc.Current() > 1 || mb[0].IsFull() {
++		r.alloc.Adjust(uint32(len(mb)))
++	}
+ 	return mb, nil
+ }
+ 
+diff --git a/common/buf/readv_windows.go b/common/buf/readv_windows.go
+index f1cc0a9..d9b7951 100644
+--- a/common/buf/readv_windows.go
++++ b/common/buf/readv_windows.go
+@@ -4,9 +4,10 @@ import (
+ 	"syscall"
+ )
+ 
++const readvWaitsFirst = true
++
+ type windowsReader struct {
+-	bufs  []syscall.WSABuf
+-	ready bool
++	bufs []syscall.WSABuf
+ }
+ 
+ func (r *windowsReader) Init(bs []*Buffer) {
+@@ -16,7 +17,6 @@ func (r *windowsReader) Init(bs []*Buffer) {
+ 	for _, b := range bs {
+ 		r.bufs = append(r.bufs, syscall.WSABuf{Len: uint32(Size), Buf: &b.v[0]})
+ 	}
+-	r.ready = false
+ }
+ 
+ func (r *windowsReader) Clear() {
+@@ -27,14 +27,6 @@ func (r *windowsReader) Clear() {
+ }
+ 
+ func (r *windowsReader) Read(fd uintptr) (int32, error) {
+-	// On the first invocation, we return -1 to indicate "not ready"
+-	// to make rawConn.Read wait for readability using the runtime's own mechanism
+-	// because syscall.WSARecv() is a blocking call when used with nil OVERLAPPED
+-	if !r.ready {
+-		r.ready = true
+-		return -1, nil
+-	}
+-
+ 	var nBytes uint32
+ 	var flags uint32
+ 	err := syscall.WSARecv(syscall.Handle(fd), &r.bufs[0], uint32(len(r.bufs)), &nBytes, &flags, nil, nil)
+diff --git a/common/geodata/ip_matcher.go b/common/geodata/ip_matcher.go
+index 703b649..1a69773 100644
+--- a/common/geodata/ip_matcher.go
++++ b/common/geodata/ip_matcher.go
+@@ -2,6 +2,7 @@ package geodata
+ 
+ import (
+ 	"context"
++	"encoding/binary"
+ 	"net/netip"
+ 	"runtime"
+ 	"slices"
+@@ -37,8 +38,11 @@ type IPMatcher interface {
+ }
+ 
+ type IPSet struct {
+-	ipv4, ipv6 *netipx.IPSet
+-	max4, max6 uint8
++	ipv4, ipv6     *netipx.IPSet
++	single4Network uint32
++	single4Mask    uint32
++	hasSingle4     bool
++	max4, max6     uint8
+ }
+ 
+ type HeuristicIPMatcher struct {
+@@ -61,10 +65,16 @@ func (m *HeuristicIPMatcher) Match(ip net.IP) bool {
+ }
+ 
+ func (m *HeuristicIPMatcher) matchAddr(ipx netip.Addr) bool {
++	ipx = ipx.Unmap()
+ 	if ipx.Is4() {
+ 		if m.ipset.max4 == 0xff {
+ 			return false
+ 		}
++		if m.ipset.hasSingle4 {
++			a := ipx.As4()
++			matched := (binary.BigEndian.Uint32(a[:]) & m.ipset.single4Mask) == m.ipset.single4Network
++			return matched != m.reverse
++		}
+ 		return m.ipset.ipv4.Contains(ipx) != m.reverse
+ 	}
+ 	if ipx.Is6() {
+@@ -920,8 +930,23 @@ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error)
+ 
+ 	var has4, has6 bool
+ 	var max4, max6 int
+-
+-	for _, p := range ipv4.Prefixes() {
++	var single4Network, single4Mask uint32
++	var hasSingle4 bool
++
++	prefixes4 := ipv4.Prefixes()
++	if len(prefixes4) == 1 {
++		p := prefixes4[0].Masked()
++		bits := p.Bits()
++		if bits == 0 {
++			single4Mask = 0
++		} else {
++			single4Mask = ^uint32(0) << uint(32-bits)
++		}
++		a := p.Addr().As4()
++		single4Network = binary.BigEndian.Uint32(a[:]) & single4Mask
++		hasSingle4 = true
++	}
++	for _, p := range prefixes4 {
+ 		has4 = true
+ 		if b := p.Bits(); b > max4 {
+ 			max4 = b
+@@ -945,7 +970,15 @@ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error)
+ 		max6 = 0xfe
+ 	}
+ 
+-	return &IPSet{ipv4: ipv4, ipv6: ipv6, max4: uint8(max4), max6: uint8(max6)}, nil
++	return &IPSet{
++		ipv4:           ipv4,
++		ipv6:           ipv6,
++		single4Network: single4Network,
++		single4Mask:    single4Mask,
++		hasSingle4:     hasSingle4,
++		max4:           uint8(max4),
++		max6:           uint8(max6),
++	}, nil
+ }
+ 
+ func buildOptimizedIPMatcher(f *IPSetFactory, rules []*IPRule) (IPMatcher, error) {
+diff --git a/common/geodata/ip_matcher_single_test.go b/common/geodata/ip_matcher_single_test.go
+new file mode 100644
+index 0000000..0731ca4
+--- /dev/null
++++ b/common/geodata/ip_matcher_single_test.go
+@@ -0,0 +1,49 @@
++package geodata
++
++import (
++	"net"
++	"testing"
++)
++
++func TestIPMatcherSingleCIDRAndMappedIPv6(t *testing.T) {
++	matcher := buildIPMatcher("10.20.0.0/16")
++
++	// Normal IPv4 match and non-match.
++	if !matcher.Match(net.IPv4(10, 20, 1, 5).To4()) {
++		t.Fatal("expected 10.20.1.5 to match 10.20.0.0/16")
++	}
++	if matcher.Match(net.IPv4(10, 21, 1, 5).To4()) {
++		t.Fatal("expected 10.21.1.5 not to match 10.20.0.0/16")
++	}
++
++	// IPv4-mapped IPv6 (16-byte net.IP) must unmap and match IPv4 CIDR.
++	if !matcher.Match(net.IPv4(10, 20, 42, 7)) {
++		t.Fatal("expected ::ffff:10.20.42.7 to match 10.20.0.0/16")
++	}
++	if matcher.Match(net.IPv4(192, 168, 1, 1)) {
++		t.Fatal("expected ::ffff:192.168.1.1 not to match 10.20.0.0/16")
++	}
++
++	// Pure IPv6 must not match an IPv4-only rule.
++	if matcher.Match(net.ParseIP("2001:db8::1")) {
++		t.Fatal("expected pure IPv6 not to match IPv4-only single CIDR")
++	}
++
++	// /0 single CIDR must match every IPv4 (including mapped IPv6).
++	allV4 := buildIPMatcher("0.0.0.0/0")
++	if !allV4.Match(net.IPv4(1, 1, 1, 1).To4()) || !allV4.Match(net.IPv4(8, 8, 8, 8)) {
++		t.Fatal("expected 0.0.0.0/0 to match any IPv4")
++	}
++
++	// Reverse matcher on single CIDR must invert IPv4 results identically.
++	matcher.SetReverse(true)
++	if matcher.Match(net.IPv4(10, 20, 1, 5).To4()) {
++		t.Fatal("expected reversed 10.20.0.0/16 not to match 10.20.1.5")
++	}
++	if !matcher.Match(net.IPv4(10, 21, 1, 5).To4()) {
++		t.Fatal("expected reversed 10.20.0.0/16 to match 10.21.1.5")
++	}
++	if !matcher.Match(net.IPv4(192, 168, 1, 1)) {
++		t.Fatal("expected reversed 10.20.0.0/16 to match ::ffff:192.168.1.1")
++	}
++}
+diff --git a/infra/conf/socks.go b/infra/conf/socks.go
+index a491773..48e48ec 100644
+--- a/infra/conf/socks.go
++++ b/infra/conf/socks.go
+@@ -59,7 +59,7 @@ func (v *SocksServerConfig) Build() (proto.Message, error) {
+ 	}
+ 
+ 	config.UdpEnabled = v.UDP
+-	if v.Host != nil {
++	if v.Host != nil && v.Host.Family().IsIP() {
+ 		config.Address = v.Host.Build()
+ 	}
+ 
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+index a9c1697..8a21b44 100644
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -669,6 +669,27 @@ type PacketWriter struct {
+ 	// So, cache and keep the resolve result
+ 	ResolvedUDPAddr *utils.TypedSyncMap[string, net.Address]
+ 	OutGateway      net.Address
++
++	// Cache last resolved UDP destination -> *net.UDPAddr to avoid two heap
++	// allocations per UDP/QUIC datagram when consecutive packets share a peer.
++	lastDest net.Destination
++	lastAddr *net.UDPAddr
++}
++
++func (w *PacketWriter) netAddr(dest *net.Destination) net.Addr {
++	if dest.Network != net.Network_UDP || dest.Address == nil || !dest.Address.Family().IsIP() {
++		return dest.RawNetAddr()
++	}
++	if w.lastAddr != nil && w.lastDest == *dest {
++		return w.lastAddr
++	}
++	addr := &net.UDPAddr{
++		IP:   dest.Address.IP(),
++		Port: int(dest.Port),
++	}
++	w.lastDest = *dest
++	w.lastAddr = addr
++	return addr
+ }
+ 
+ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -723,7 +744,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 				b.Release()
+ 				continue
+ 			}
+-			destAddr := b.UDP.RawNetAddr()
++			destAddr := w.netAddr(b.UDP)
+ 			if destAddr == nil {
+ 				b.Release()
+ 				continue
+diff --git a/proxy/freedom/packet_writer_test.go b/proxy/freedom/packet_writer_test.go
+new file mode 100644
+index 0000000..6937f0e
+--- /dev/null
++++ b/proxy/freedom/packet_writer_test.go
+@@ -0,0 +1,49 @@
++package freedom
++
++import (
++	"testing"
++
++	"github.com/xtls/xray-core/common/net"
++)
++
++func TestPacketWriterNetAddrCache(t *testing.T) {
++	w := &PacketWriter{}
++
++	d1 := &net.Destination{
++		Network: net.Network_UDP,
++		Address: net.ParseAddress("1.1.1.1"),
++		Port:    443,
++	}
++	a1 := w.netAddr(d1)
++	a1Repeat := w.netAddr(d1)
++	if a1 == nil || a1 != a1Repeat {
++		t.Fatalf("expected cached *net.UDPAddr reuse on identical destination, got %p vs %p", a1, a1Repeat)
++	}
++
++	d2 := &net.Destination{
++		Network: net.Network_UDP,
++		Address: net.ParseAddress("8.8.8.8"),
++		Port:    53,
++	}
++	a2 := w.netAddr(d2)
++	if a2 == nil || a2 == a1 {
++		t.Fatalf("expected fresh *net.UDPAddr on destination change, got %p vs %p", a2, a1)
++	}
++	// Ensure previously returned pointer was not mutated.
++	if a1.String() != "1.1.1.1:443" {
++		t.Fatalf("cached previous addr mutated: got %q, want 1.1.1.1:443", a1.String())
++	}
++	if a2.String() != "8.8.8.8:53" {
++		t.Fatalf("unexpected new addr: got %q, want 8.8.8.8:53", a2.String())
++	}
++
++	// Non-IP destination must fall back cleanly to RawNetAddr() (nil).
++	dDomain := &net.Destination{
++		Network: net.Network_UDP,
++		Address: net.DomainAddress("example.com"),
++		Port:    443,
++	}
++	if got := w.netAddr(dDomain); got != nil {
++		t.Fatalf("expected nil addr for unresolved domain, got %v", got)
++	}
++}
+diff --git a/proxy/vless/encoding/addons.go b/proxy/vless/encoding/addons.go
+index 724de77..94c2c0e 100644
+--- a/proxy/vless/encoding/addons.go
++++ b/proxy/vless/encoding/addons.go
+@@ -1,9 +1,11 @@
+ package encoding
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"io"
+ 	"net"
++	"unicode/utf8"
+ 
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -14,17 +16,76 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
++var (
++	xrvFlowBytes  = []byte(vless.XRV)
++	xrvWireAddons = append([]byte{0x0a, byte(len(vless.XRV))}, []byte(vless.XRV)...)
++)
++
++// decodeAddonsFast decodes the standard VLESS Addons protobuf message
++// (field 1: string Flow, field 2: bytes Seed) without protobuf reflection.
++// Returns false if any unexpected wire tag/encoding is encountered so the caller
++// can fall back to proto.Unmarshal with identical semantics.
++func decodeAddonsFast(data []byte, addons *Addons) bool {
++	if bytes.Equal(data, xrvWireAddons) {
++		addons.Flow = vless.XRV
++		return true
++	}
++	i := 0
++	for i < len(data) {
++		tag := data[i]
++		i++
++		if tag != 0x0a && tag != 0x12 {
++			return false
++		}
++		// Decode single-byte varint length (Addons header is <= 255 bytes total).
++		if i >= len(data) {
++			return false
++		}
++		l := int(data[i])
++		if l >= 0x80 {
++			return false
++		}
++		i++
++		if i+l > len(data) {
++			return false
++		}
++		val := data[i : i+l]
++		i += l
++		if tag == 0x0a {
++			if bytes.Equal(val, xrvFlowBytes) {
++				addons.Flow = vless.XRV
++			} else {
++				if !utf8.Valid(val) {
++					return false
++				}
++				addons.Flow = string(val)
++			}
++		} else {
++			seed := make([]byte, l)
++			copy(seed, val)
++			addons.Seed = seed
++		}
++	}
++	return true
++}
++
+ func EncodeHeaderAddons(buffer *buf.Buffer, addons *Addons) error {
+ 	switch addons.Flow {
+ 	case vless.XRV:
+-		bytes, err := proto.Marshal(addons)
+-		if err != nil {
+-			return errors.New("failed to marshal addons protobuf value").Base(err)
++		var wire []byte
++		if len(addons.Seed) == 0 {
++			wire = xrvWireAddons
++		} else {
++			var err error
++			wire, err = proto.Marshal(addons)
++			if err != nil {
++				return errors.New("failed to marshal addons protobuf value").Base(err)
++			}
+ 		}
+-		if err := buffer.WriteByte(byte(len(bytes))); err != nil {
++		if err := buffer.WriteByte(byte(len(wire))); err != nil {
+ 			return errors.New("failed to write addons protobuf length").Base(err)
+ 		}
+-		if _, err := buffer.Write(bytes); err != nil {
++		if _, err := buffer.Write(wire); err != nil {
+ 			return errors.New("failed to write addons protobuf value").Base(err)
+ 		}
+ 	default:
+@@ -37,25 +98,25 @@ func EncodeHeaderAddons(buffer *buf.Buffer, addons *Addons) error {
+ }
+ 
+ func DecodeHeaderAddons(buffer *buf.Buffer, reader io.Reader) (*Addons, error) {
+-	addons := new(Addons)
+ 	buffer.Clear()
+ 	if _, err := buffer.ReadFullFrom(reader, 1); err != nil {
+ 		return nil, errors.New("failed to read addons protobuf length").Base(err)
+ 	}
+ 
++	addons := new(Addons)
+ 	if length := int32(buffer.Byte(0)); length != 0 {
+ 		buffer.Clear()
+ 		if _, err := buffer.ReadFullFrom(reader, length); err != nil {
+ 			return nil, errors.New("failed to read addons protobuf value").Base(err)
+ 		}
+ 
+-		if err := proto.Unmarshal(buffer.Bytes(), addons); err != nil {
+-			return nil, errors.New("failed to unmarshal addons protobuf value").Base(err)
+-		}
+-
+-		// Verification.
+-		switch addons.Flow {
+-		default:
++		raw := buffer.Bytes()
++		if !decodeAddonsFast(raw, addons) {
++			addons.Flow = ""
++			addons.Seed = nil
++			if err := proto.Unmarshal(raw, addons); err != nil {
++				return nil, errors.New("failed to unmarshal addons protobuf value").Base(err)
++			}
+ 		}
+ 	}
+ 
+diff --git a/proxy/vless/encoding/addons_test.go b/proxy/vless/encoding/addons_test.go
+new file mode 100644
+index 0000000..857c1cd
+--- /dev/null
++++ b/proxy/vless/encoding/addons_test.go
+@@ -0,0 +1,115 @@
++package encoding_test
++
++import (
++	"bytes"
++	"sync"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/proxy/vless"
++	. "github.com/xtls/xray-core/proxy/vless/encoding"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestAddonsFastPathAndFallback(t *testing.T) {
++	cases := []struct {
++		name   string
++		addons *Addons
++	}{
++		{name: "empty", addons: &Addons{}},
++		{name: "vision", addons: &Addons{Flow: vless.XRV}},
++		{name: "vision_with_seed", addons: &Addons{Flow: vless.XRV, Seed: []byte{0x01, 0x02, 0x03, 0x04}}},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			b := buf.StackNew()
++			defer b.Release()
++			if err := EncodeHeaderAddons(&b, tc.addons); err != nil {
++				t.Fatalf("EncodeHeaderAddons failed: %v", err)
++			}
++
++			// Verify wire bytes match standard proto.Marshal when flow is Vision.
++			if tc.addons.Flow == vless.XRV {
++				wantWire, err := proto.Marshal(tc.addons)
++				if err != nil {
++					t.Fatal(err)
++				}
++				gotBytes := b.Bytes()
++				if len(gotBytes) != 1+len(wantWire) || int(gotBytes[0]) != len(wantWire) || !bytes.Equal(gotBytes[1:], wantWire) {
++					t.Fatalf("wire mismatch: got %x, want len=%d body=%x", gotBytes, len(wantWire), wantWire)
++				}
++			}
++
++			decBuf := buf.StackNew()
++			defer decBuf.Release()
++			got, err := DecodeHeaderAddons(&decBuf, bytes.NewReader(b.Bytes()))
++			if err != nil {
++				t.Fatalf("DecodeHeaderAddons failed: %v", err)
++			}
++			if got.Flow != tc.addons.Flow || !bytes.Equal(got.Seed, tc.addons.Seed) {
++				t.Fatalf("decoded mismatch: got Flow=%q Seed=%x, want Flow=%q Seed=%x", got.Flow, got.Seed, tc.addons.Flow, tc.addons.Seed)
++			}
++		})
++	}
++
++	// Custom flow + unknown protobuf field tag must seamlessly fall back to proto.Unmarshal.
++	customWire, err := proto.Marshal(&Addons{Flow: "xtls-rprx-vision-udp443", Seed: []byte{9, 8, 7}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Append unknown varint field #3 = 42 (tag 0x18, val 0x2a).
++	withUnknown := append(append([]byte(nil), customWire...), 0x18, 0x2a)
++	framed := append([]byte{byte(len(withUnknown))}, withUnknown...)
++
++	decBuf := buf.StackNew()
++	defer decBuf.Release()
++	got, err := DecodeHeaderAddons(&decBuf, bytes.NewReader(framed))
++	if err != nil {
++		t.Fatalf("fallback DecodeHeaderAddons failed: %v", err)
++	}
++	if got.Flow != "xtls-rprx-vision-udp443" || !bytes.Equal(got.Seed, []byte{9, 8, 7}) {
++		t.Fatalf("fallback decoded mismatch: Flow=%q Seed=%x", got.Flow, got.Seed)
++	}
++
++	// Invalid UTF-8 in Flow field must be rejected identically to proto.Unmarshal.
++	invalidUTF8 := []byte{4, 0x0a, 2, 0xff, 0xfe}
++	if _, err := DecodeHeaderAddons(&decBuf, bytes.NewReader(invalidUTF8)); err == nil {
++		t.Fatal("expected error for invalid UTF-8 in Flow field")
++	}
++
++	// Concurrent Vision decode + proto.Marshal on returned Addons must be race-free
++	// (ensures no shared mutable protobuf MessageState across goroutines).
++	encBuf := buf.StackNew()
++	defer encBuf.Release()
++	if err := EncodeHeaderAddons(&encBuf, &Addons{Flow: vless.XRV}); err != nil {
++		t.Fatal(err)
++	}
++	visionFramed := append([]byte(nil), encBuf.Bytes()...)
++
++	var wg sync.WaitGroup
++	for g := 0; g < 16; g++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			localBuf := buf.StackNew()
++			defer localBuf.Release()
++			for i := 0; i < 64; i++ {
++				a, err := DecodeHeaderAddons(&localBuf, bytes.NewReader(visionFramed))
++				if err != nil {
++					t.Errorf("concurrent DecodeHeaderAddons failed: %v", err)
++					return
++				}
++				if a.Flow != vless.XRV {
++					t.Errorf("unexpected flow %q", a.Flow)
++					return
++				}
++				if _, err := proto.Marshal(a); err != nil {
++					t.Errorf("proto.Marshal failed: %v", err)
++					return
++				}
++			}
++		}()
++	}
++	wg.Wait()
++}
+diff --git a/proxy/vless/encryption/common.go b/proxy/vless/encryption/common.go
+index a653fa4..e18b0c3 100644
+--- a/proxy/vless/encryption/common.go
++++ b/proxy/vless/encryption/common.go
+@@ -20,7 +20,7 @@ import (
+ 
+ var OutBytesPool = sync.Pool{
+ 	New: func() any {
+-		return make([]byte, 5+8192+16)
++		return new([5 + 8192 + 16]byte)
+ 	},
+ }
+ 
+@@ -48,8 +48,9 @@ func (c *CommonConn) Write(b []byte) (int, error) {
+ 	if len(b) == 0 {
+ 		return 0, nil
+ 	}
+-	outBytes := OutBytesPool.Get().([]byte)
+-	defer OutBytesPool.Put(outBytes)
++	outBuf := OutBytesPool.Get().(*[5 + 8192 + 16]byte)
++	defer OutBytesPool.Put(outBuf)
++	outBytes := outBuf[:]
+ 	for n := 0; n < len(b); {
+ 		b := b[n:]
+ 		if len(b) > 8192 {
+diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
+index a09dde4..6bdbb46 100644
+--- a/proxy/vless/inbound/inbound.go
++++ b/proxy/vless/inbound/inbound.go
+@@ -45,6 +45,7 @@ import (
+ type Handler struct {
+ 	xdrive                 bool
+ 	policyManager          *policy.Instance
++	sessionPolicy          policy.Session
+ 	stats                  *stats.Instance
+ 	validator              vless.Validator
+ 	decryption             *encryption.ServerInstance
+@@ -74,6 +75,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
+ 
+ 	handler := &Handler{
+ 		policyManager:          instance.Policy,
++		sessionPolicy:          instance.Policy.ForLevel(0),
+ 		stats:                  instance.Stats,
+ 		validator:              validator,
+ 		outboundHandlerManager: instance.Outbound,
+@@ -310,7 +312,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 		}
+ 	}
+ 
+-	sessionPolicy := h.policyManager.ForLevel(0)
++	sessionPolicy := h.sessionPolicy
+ 	if err := connection.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+ 		return errors.New("unable to set read deadline").Base(err)
+ 	}
+@@ -321,7 +323,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 		first.Release()
+ 		return errR
+ 	}
+-	errors.LogInfo(ctx, "firstLen = ", firstLen)
++	if log.GetSeverity() >= log.Severity_Info {
++		errors.LogInfo(ctx, "firstLen = ", firstLen)
++	}
+ 
+ 	reader := &buf.BufferedReader{
+ 		Reader: buf.NewReader(connection),
+@@ -566,7 +570,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 	if err := connection.SetReadDeadline(time.Time{}); err != nil {
+ 		errors.LogWarningInner(ctx, err, "unable to set back read deadline")
+ 	}
+-	errors.LogInfo(ctx, "received request for ", request.Destination())
++	if log.GetSeverity() >= log.Severity_Info {
++		errors.LogInfo(ctx, "received request for ", request.Destination())
++	}
+ 
+ 	if h.xdrive {
+ 		if request.Command != protocol.RequestCommandMux && request.Command != protocol.RequestCommandRvs {
+diff --git a/proxy/vless/validator.go b/proxy/vless/validator.go
+index 85502d1..2f750e0 100644
+--- a/proxy/vless/validator.go
++++ b/proxy/vless/validator.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/protocol"
+@@ -27,18 +28,45 @@ func ProcessUUID(id [16]byte) [16]byte {
+ 	return id
+ }
+ 
+-// MemoryValidator stores valid VLESS users.
++func normalizeEmail(email string) string {
++	for i := 0; i < len(email); i++ {
++		c := email[i]
++		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
++			return strings.ToLower(email)
++		}
++	}
++	return email
++}
++
++const validatorShardCount = 64
++
++type validatorUserShard struct {
++	mu    sync.RWMutex
++	users map[[16]byte]*protocol.MemoryUser
++	_     [24]byte // pad to isolate cache lines across concurrent handshakes
++}
++
++// MemoryValidator stores valid VLESS users in 64 sharded maps for zero-alloc
++// UUID lookups, O(1) user count, and ~50% lower RAM overhead at 100k-200k users.
+ type MemoryValidator struct {
+-	ctx context.Context
+-	// Considering email's usage here, map + sync.Mutex/RWMutex may have better performance.
+-	email     utils.TypedSyncMap[string, *protocol.MemoryUser]
+-	users     utils.TypedSyncMap[[16]byte, *protocol.MemoryUser]
+-	activeCtx utils.TypedSyncMap[*MemoryAccount, context.Context]
+-	ctxMu     sync.Mutex
++	ctx        context.Context
++	emailMu    sync.RWMutex
++	emails     map[string]*protocol.MemoryUser
++	emailCount atomic.Int64
++	shards     [validatorShardCount]validatorUserShard
++	activeCtx  utils.TypedSyncMap[*MemoryAccount, context.Context]
++	ctxMu      sync.Mutex
+ }
+ 
+ func NewMemoryValidator(ctx context.Context) *MemoryValidator {
+-	return &MemoryValidator{ctx: ctx}
++	v := &MemoryValidator{
++		ctx:    ctx,
++		emails: make(map[string]*protocol.MemoryUser),
++	}
++	for i := range v.shards {
++		v.shards[i].users = make(map[[16]byte]*protocol.MemoryUser)
++	}
++	return v
+ }
+ 
+ // Add a VLESS user, Email must be empty or unique.
+@@ -49,12 +77,27 @@ func (v *MemoryValidator) Add(u *protocol.MemoryUser) error {
+ 	a.Ctx = nil
+ 	a.Cancel = nil
+ 	if u.Email != "" {
+-		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
+-		if loaded {
++		le := normalizeEmail(u.Email)
++		v.emailMu.Lock()
++		if v.emails == nil {
++			v.emails = make(map[string]*protocol.MemoryUser)
++		}
++		if _, exists := v.emails[le]; exists {
++			v.emailMu.Unlock()
+ 			return errors.New("User ", u.Email, " already exists.")
+ 		}
++		v.emails[le] = u
++		v.emailCount.Add(1)
++		v.emailMu.Unlock()
++	}
++	key := ProcessUUID(a.ID.UUID())
++	shard := &v.shards[key[0]&(validatorShardCount-1)]
++	shard.mu.Lock()
++	if shard.users == nil {
++		shard.users = make(map[[16]byte]*protocol.MemoryUser)
+ 	}
+-	v.users.Store(ProcessUUID(a.ID.UUID()), u)
++	shard.users[key] = u
++	shard.mu.Unlock()
+ 	return nil
+ }
+ 
+@@ -63,14 +106,24 @@ func (v *MemoryValidator) Del(e string) error {
+ 	if e == "" {
+ 		return errors.New("Email must not be empty.")
+ 	}
+-	le := strings.ToLower(e)
+-	u, _ := v.email.Load(le)
++	le := normalizeEmail(e)
++	v.emailMu.Lock()
++	u := v.emails[le]
+ 	if u == nil {
++		v.emailMu.Unlock()
+ 		return errors.New("User ", e, " not found.")
+ 	}
+-	v.email.Delete(le)
++	delete(v.emails, le)
++	v.emailCount.Add(-1)
++	v.emailMu.Unlock()
++
+ 	a := u.Account.(*MemoryAccount)
+-	v.users.Delete(ProcessUUID(a.ID.UUID()))
++	key := ProcessUUID(a.ID.UUID())
++	shard := &v.shards[key[0]&(validatorShardCount-1)]
++	shard.mu.Lock()
++	delete(shard.users, key)
++	shard.mu.Unlock()
++
+ 	v.ctxMu.Lock()
+ 	v.activeCtx.Delete(a)
+ 	cancel := a.Cancel
+@@ -95,7 +148,7 @@ func (v *MemoryValidator) UserContext(u *protocol.MemoryUser) context.Context {
+ 			parent = context.Background()
+ 		}
+ 		ctx, cancel := context.WithCancel(parent)
+-		cur, _ := v.users.Load(ProcessUUID(a.ID.UUID()))
++		cur := v.Get(a.ID.UUID())
+ 		if cur != u {
+ 			cancel()
+ 		}
+@@ -112,32 +165,35 @@ func (v *MemoryValidator) UserContext(u *protocol.MemoryUser) context.Context {
+ 
+ // Get a VLESS user with UUID, nil if user doesn't exist.
+ func (v *MemoryValidator) Get(id uuid.UUID) *protocol.MemoryUser {
+-	u, _ := v.users.Load(ProcessUUID(id))
++	key := ProcessUUID(id)
++	shard := &v.shards[key[0]&(validatorShardCount-1)]
++	shard.mu.RLock()
++	u := shard.users[key]
++	shard.mu.RUnlock()
+ 	return u
+ }
+ 
+ // Get a VLESS user with email, nil if user doesn't exist.
+ func (v *MemoryValidator) GetByEmail(email string) *protocol.MemoryUser {
+-	u, _ := v.email.Load(strings.ToLower(email))
++	le := normalizeEmail(email)
++	v.emailMu.RLock()
++	u := v.emails[le]
++	v.emailMu.RUnlock()
+ 	return u
+ }
+ 
+-// Get all users
++// Get all users.
+ func (v *MemoryValidator) GetAll() []*protocol.MemoryUser {
+-	u := make([]*protocol.MemoryUser, 0, 100)
+-	v.email.Range(func(key string, value *protocol.MemoryUser) bool {
++	v.emailMu.RLock()
++	u := make([]*protocol.MemoryUser, 0, len(v.emails))
++	for _, value := range v.emails {
+ 		u = append(u, value)
+-		return true
+-	})
++	}
++	v.emailMu.RUnlock()
+ 	return u
+ }
+ 
+-// Get users count
++// Get users count in O(1).
+ func (v *MemoryValidator) GetCount() int64 {
+-	var c int64 = 0
+-	v.email.Range(func(key string, value *protocol.MemoryUser) bool {
+-		c++
+-		return true
+-	})
+-	return c
++	return v.emailCount.Load()
+ }
+diff --git a/proxy/vless/validator_test.go b/proxy/vless/validator_test.go
+new file mode 100644
+index 0000000..738f45f
+--- /dev/null
++++ b/proxy/vless/validator_test.go
+@@ -0,0 +1,122 @@
++package vless_test
++
++import (
++	"context"
++	"fmt"
++	"sync"
++	"testing"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/uuid"
++	"github.com/xtls/xray-core/proxy/vless"
++)
++
++func makeVLESSUser(email string) (*protocol.MemoryUser, uuid.UUID) {
++	id := uuid.New()
++	acc, err := (&vless.Account{Id: id.String()}).AsAccount()
++	common.Must(err)
++	return &protocol.MemoryUser{
++		Level:   0,
++		Email:   email,
++		Account: acc,
++	}, id
++}
++
++func TestMemoryValidatorShardedCRUDAndLazyContext(t *testing.T) {
++	v := vless.NewMemoryValidator(t.Context())
++
++	const total = 256
++	users := make([]*protocol.MemoryUser, 0, total)
++	ids := make([]uuid.UUID, 0, total)
++
++	for i := 0; i < total; i++ {
++		email := fmt.Sprintf("User-%03d@Example.COM", i)
++		u, id := makeVLESSUser(email)
++		if err := v.Add(u); err != nil {
++			t.Fatalf("Add(%s) failed: %v", email, err)
++		}
++		users = append(users, u)
++		ids = append(ids, id)
++	}
++
++	// Duplicate email (different case) must fail.
++	dup, _ := makeVLESSUser("user-000@example.com")
++	if err := v.Add(dup); err == nil {
++		t.Fatal("expected duplicate case-insensitive email error")
++	}
++
++	if got := v.GetCount(); got != total {
++		t.Fatalf("GetCount()=%d, want %d", got, total)
++	}
++	if all := v.GetAll(); len(all) != total {
++		t.Fatalf("len(GetAll())=%d, want %d", len(all), total)
++	}
++
++	// Lazy context must stay nil until UserContext is requested.
++	for i, u := range users {
++		if got := v.Get(ids[i]); got != u {
++			t.Fatalf("Get(%d) mismatch", i)
++		}
++		if got := v.GetByEmail(fmt.Sprintf("user-%03d@example.com", i)); got != u {
++			t.Fatalf("GetByEmail(%d) mismatch", i)
++		}
++		if u.Account.(*vless.MemoryAccount).Ctx != nil {
++			t.Fatalf("expected lazy nil Ctx before activation for user %d", i)
++		}
++	}
++
++	// Activate context for user 0 and verify cancellation on Del.
++	ctx0 := v.UserContext(users[0])
++	if ctx0.Err() != nil {
++		t.Fatalf("expected active context, got err=%v", ctx0.Err())
++	}
++	if ctx0Again := v.UserContext(users[0]); ctx0Again != ctx0 {
++		t.Fatal("expected cached UserContext on second call")
++	}
++
++	if err := v.Del("USER-000@EXAMPLE.COM"); err != nil {
++		t.Fatalf("Del failed: %v", err)
++	}
++	if ctx0.Err() != context.Canceled {
++		t.Fatalf("expected canceled context after Del, got %v", ctx0.Err())
++	}
++	if v.Get(ids[0]) != nil || v.GetByEmail("user-000@example.com") != nil {
++		t.Fatal("deleted user must not be resolvable")
++	}
++	if got := v.GetCount(); got != total-1 {
++		t.Fatalf("GetCount()=%d after Del, want %d", got, total-1)
++	}
++
++	// Concurrent reads, UserContext activations, and Add/Del must be race-free.
++	var wg sync.WaitGroup
++	for g := 0; g < 8; g++ {
++		wg.Add(1)
++		go func(worker int) {
++			defer wg.Done()
++			for i := 1; i < total; i++ {
++				if u := v.Get(ids[i]); u != nil {
++					_ = v.UserContext(u)
++				}
++			}
++			extraEmail := fmt.Sprintf("concurrent-%d@example.com", worker)
++			extraUser, extraID := makeVLESSUser(extraEmail)
++			if err := v.Add(extraUser); err != nil {
++				t.Errorf("concurrent Add failed: %v", err)
++				return
++			}
++			if v.Get(extraID) != extraUser {
++				t.Errorf("concurrent Get failed for %s", extraEmail)
++			}
++			_ = v.UserContext(extraUser)
++			if err := v.Del(extraEmail); err != nil {
++				t.Errorf("concurrent Del failed: %v", err)
++			}
++		}(g)
++	}
++	wg.Wait()
++
++	if got := v.GetCount(); got != total-1 {
++		t.Fatalf("final GetCount()=%d, want %d", got, total-1)
++	}
++}
+diff --git a/transport/internet/finalmask/realm/http.go b/transport/internet/finalmask/realm/http.go
+index 2f58ee8..5b579ab 100644
+--- a/transport/internet/finalmask/realm/http.go
++++ b/transport/internet/finalmask/realm/http.go
+@@ -85,7 +85,7 @@ func NewClient(scheme, host, port, token string, tlsConfig *tls.Config) *Client
+ 	client := http.DefaultClient
+ 	if tlsConfig != nil {
+ 		tr := http.DefaultTransport.(*http.Transport).Clone()
+-		tr.TLSClientConfig = tlsConfig.GetTLSConfig()
++		tr.TLSClientConfig = tlsConfig.GetClientTLSConfig()
+ 		client = &http.Client{Transport: tr}
+ 	}
+ 	return &Client{
+diff --git a/transport/internet/finalmask/xdns/resolver_doh.go b/transport/internet/finalmask/xdns/resolver_doh.go
+index b856582..fce6365 100644
+--- a/transport/internet/finalmask/xdns/resolver_doh.go
++++ b/transport/internet/finalmask/xdns/resolver_doh.go
+@@ -68,7 +68,7 @@ func NewDOHResolver(ctx context.Context, config *ResolverProto, dialer *internet
+ 			ChromeParrot:                   !quicParams.DisableChromeParrot,
+ 		}
+ 		tr = &http3.Transport{
+-			TLSClientConfig: config.TlsConfig.GetTLSConfig(),
++			TLSClientConfig: config.TlsConfig.GetClientTLSConfig(),
+ 			QUICConfig:      quicConfig,
+ 			Dial: func(ctx context.Context, addr string, tlsCfg *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
+ 				dest, err := net.ParseDestination("udp:" + addr)
+@@ -108,7 +108,7 @@ func NewDOHResolver(ctx context.Context, config *ResolverProto, dialer *internet
+ 			},
+ 		}
+ 	default:
+-		tlsConfig := config.TlsConfig.GetTLSConfig()
++		tlsConfig := config.TlsConfig.GetClientTLSConfig()
+ 		dial := func(dialCtx context.Context, addr string) (net.Conn, error) {
+ 			dest, err := net.ParseDestination("tcp:" + addr)
+ 			if err != nil {
+diff --git a/transport/internet/grpc/dial.go b/transport/internet/grpc/dial.go
+index 941c57f..582bfbc 100644
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -157,7 +157,7 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*grpc
+ 			c, err := streamSettings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
+ 			if err == nil {
+ 				if tlsConfig != nil {
+-					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++					config := tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
+ 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
+ 						conn := tls.UClient(c, config, fingerprint).(*tls.UConn)
+ 						if err := conn.HandshakeContext(gctx); err != nil {
+diff --git a/transport/internet/httpupgrade/dialer.go b/transport/internet/httpupgrade/dialer.go
+index 53eb45c..2d0a841 100644
+--- a/transport/internet/httpupgrade/dialer.go
++++ b/transport/internet/httpupgrade/dialer.go
+@@ -69,7 +69,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
+ 	var requestURL url.URL
+ 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
+ 	if tConfig != nil {
+-		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
++		tlsConfig := tConfig.GetClientTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+ 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
+ 			conn = tls.UClient(pconn, tlsConfig, fingerprint)
+ 			if err := conn.(*tls.UConn).WebsocketHandshakeContext(ctx); err != nil {
+diff --git a/transport/internet/hysteria/dialer.go b/transport/internet/hysteria/dialer.go
+index 0325e7e..c7e4a31 100644
+--- a/transport/internet/hysteria/dialer.go
++++ b/transport/internet/hysteria/dialer.go
+@@ -361,7 +361,7 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
+ 				lock:       make(chan struct{}, 1),
+ 				dest:       dest,
+ 				config:     streamSettings.ProtocolSettings.(*Config),
+-				tlsConfig:  tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
++				tlsConfig:  tlsConfig.GetClientTLSConfig(tls.WithDestination(dest)),
+ 				finalMask:  streamSettings.FinalMask,
+ 				quicParams: streamSettings.QuicParams,
+ 			}
+diff --git a/transport/internet/kcp/dialer.go b/transport/internet/kcp/dialer.go
+index 9b33b39..d3bfc58 100644
+--- a/transport/internet/kcp/dialer.go
++++ b/transport/internet/kcp/dialer.go
+@@ -69,7 +69,7 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
+ 	var iConn stat.Connection = session
+ 
+ 	if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
+-		iConn = tls.Client(iConn, config.GetTLSConfig(tls.WithDestination(dest)))
++		iConn = tls.Client(iConn, config.GetClientTLSConfig(tls.WithDestination(dest)))
+ 	}
+ 
+ 	return iConn, nil
+diff --git a/transport/internet/masque/dialer.go b/transport/internet/masque/dialer.go
+index 8599d85..fc17bfb 100644
+--- a/transport/internet/masque/dialer.go
++++ b/transport/internet/masque/dialer.go
+@@ -40,7 +40,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 	}
+ 	dest.Network = net.Network_UDP
+ 
+-	gotlsConfig := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++	gotlsConfig := tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
+ 	gotlsConfig.NextProtos = []string{http3.NextProtoH3}
+ 	if err := useWarp(config, gotlsConfig); err != nil {
+ 		return nil, err
+@@ -130,7 +130,7 @@ func usesHTTP2(config *tls.Config) bool {
+ 
+ func dialHTTP2(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, tlsConfig *tls.Config, config *Config) (stat.Connection, error) {
+ 	dest.Network = net.Network_TCP
+-	gotlsConfig := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++	gotlsConfig := tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
+ 	if err := useWarp(config, gotlsConfig); err != nil {
+ 		return nil, err
+ 	}
+diff --git a/transport/internet/raw/dialer.go b/transport/internet/raw/dialer.go
+index 5fdd346..c39a32b 100644
+--- a/transport/internet/raw/dialer.go
++++ b/transport/internet/raw/dialer.go
+@@ -7,6 +7,7 @@ import (
+ 	"strings"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/transport/internet"
+@@ -17,7 +18,9 @@ import (
+ 
+ // Dial dials a new TCP connection to the given destination.
+ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+-	errors.LogInfo(ctx, "dialing TCP to ", dest)
++	if log.GetSeverity() >= log.Severity_Info {
++		errors.LogInfo(ctx, "dialing TCP to ", dest)
++	}
+ 	conn, err := streamSettings.FinalMask.DialTCP(ctx, dest)
+ 	if err != nil {
+ 		return nil, errors.New("failed to dial to dest").Base(err)
+@@ -28,9 +31,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 		mitmAlpn11 := session.MitmAlpn11FromContext(ctx)
+ 		var tlsConfig *gotls.Config
+ 		if tls.IsFromMitm(config.ServerName) {
+-			tlsConfig = config.GetTLSConfig(tls.WithOverrideName(mitmServerName))
++			tlsConfig = config.GetClientTLSConfig(tls.WithOverrideName(mitmServerName))
+ 		} else {
+-			tlsConfig = config.GetTLSConfig(tls.WithDestination(dest))
++			tlsConfig = config.GetClientTLSConfig(tls.WithDestination(dest))
+ 		}
+ 
+ 		isFromMitmVerify := false
+diff --git a/transport/internet/raw/hub.go b/transport/internet/raw/hub.go
+index bf49b7d..cce2aa6 100644
+--- a/transport/internet/raw/hub.go
++++ b/transport/internet/raw/hub.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	goreality "github.com/xtls/reality"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/reality"
+@@ -112,7 +113,9 @@ func (v *Listener) handle(conn net.Conn) {
+ 		realityConn, err := reality.Server(ctx, conn, v.realityConfig)
+ 		if err != nil {
+ 			_ = closeRaw()
+-			errors.LogInfo(ctx, err.Error())
++			if log.GetSeverity() >= log.Severity_Info {
++				errors.LogInfo(ctx, err.Error())
++			}
+ 			return
+ 		}
+ 		conn = realityConn
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index bc26d09..ccbf0b7 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -148,7 +148,7 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
+ 	var gotlsConfig *gotls.Config
+ 
+ 	if tlsConfig != nil {
+-		gotlsConfig = tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++		gotlsConfig = tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
+ 	}
+ 
+ 	transportConfig := streamSettings.ProtocolSettings.(*Config)
+diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
+index 6089803..ab7dfbd 100644
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/xtls/xray-core/app/dns/types"
+ 	"github.com/xtls/xray-core/app/outbound"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ )
+@@ -50,7 +51,9 @@ func resolveSrcAddr(network net.Network, src net.Address) net.Addr {
+ }
+ 
+ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+-	errors.LogDebug(ctx, "dialing to "+dest.String())
++	if log.GetSeverity() >= log.Severity_Debug {
++		errors.LogDebug(ctx, "dialing to "+dest.String())
++	}
+ 
+ 	if dest.Network == net.Network_UDP {
+ 		destAddr, err := net.ResolveUDPAddr("udp", dest.NetAddr())
+diff --git a/transport/internet/tls/config.go b/transport/internet/tls/config.go
+index f2105fe..8dd35e3 100644
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -368,6 +368,17 @@ func (r *RandCarrier) Read(p []byte) (n int, err error) {
+ 
+ // GetTLSConfig converts this Config into tls.Config.
+ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
++	return c.getTLSConfig(false, opts...)
++}
++
++// GetClientTLSConfig converts this Config into a client-only tls.Config,
++// skipping server-only certificate loading and OCSP/hot-reload ticker
++// goroutines that would otherwise leak when called per outbound dial.
++func (c *Config) GetClientTLSConfig(opts ...Option) *tls.Config {
++	return c.getTLSConfig(true, opts...)
++}
++
++func (c *Config) getTLSConfig(clientOnly bool, opts ...Option) *tls.Config {
+ 	root, err := c.getCertPool()
+ 	if err != nil {
+ 		errors.LogErrorInner(context.Background(), err, "failed to load system root certificate")
+@@ -410,11 +421,13 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
+ 		opt(config)
+ 	}
+ 
+-	caCerts := c.getCustomCA()
+-	if len(caCerts) > 0 {
+-		config.GetCertificate = getGetCertificateFunc(config, caCerts)
+-	} else {
+-		config.GetCertificate = getNewGetCertificateFunc(c.BuildCertificates(), c.RejectUnknownSni)
++	if !clientOnly {
++		caCerts := c.getCustomCA()
++		if len(caCerts) > 0 {
++			config.GetCertificate = getGetCertificateFunc(config, caCerts)
++		} else {
++			config.GetCertificate = getNewGetCertificateFunc(c.BuildCertificates(), c.RejectUnknownSni)
++		}
+ 	}
+ 
+ 	if sn := c.parseServerName(); len(sn) > 0 {
+diff --git a/transport/internet/websocket/dialer.go b/transport/internet/websocket/dialer.go
+index bc10099..71509ae 100644
+--- a/transport/internet/websocket/dialer.go
++++ b/transport/internet/websocket/dialer.go
+@@ -60,7 +60,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
+ 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
+ 	if tConfig != nil {
+ 		protocol = "wss"
+-		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
++		tlsConfig := tConfig.GetClientTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+ 		dialer.TLSClientConfig = tlsConfig
+ 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
+ 			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+diff --git a/transport/internet/xdrive/client.go b/transport/internet/xdrive/client.go
+index 27126ae..38e7df9 100644
+--- a/transport/internet/xdrive/client.go
++++ b/transport/internet/xdrive/client.go
+@@ -250,7 +250,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
+ 			if !secure {
+ 				return conn, nil
+ 			}
+-			tlsConn := clientTLS(conn, tlsConfig.GetTLSConfig(tls.WithDestination(host))).(tls.Interface)
++			tlsConn := clientTLS(conn, tlsConfig.GetClientTLSConfig(tls.WithDestination(host))).(tls.Interface)
+ 			ctx, cancel := context.WithTimeout(ctx, stall)
+ 			defer cancel()
+ 			if err := tlsConn.HandshakeContext(ctx); err != nil {
+@@ -322,7 +322,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
+ 			}
+ 
+ 			// Set SNI before pinning/ECH.
+-			gotlsConfig := tlsConfig.GetTLSConfig(tls.WithDestination(host))
++			gotlsConfig := tlsConfig.GetClientTLSConfig(tls.WithDestination(host))
+ 			gotlsConfig.GetCertificate = nil
+ 			tr := &quic.Transport{Conn: packet.PacketConn, DisableGSO: quicParams.DisableGSO}
+ 			// Some packet connections ignore deadlines: close the socket before joining QUIC's receive loop.

@@ -4,6 +4,22 @@
 
 ---
 
+## `2026-12-28 00:45 (UTC+3)` — `v3.13.0.10` — Zero-buffer idle ReadV, 64-шардовый VLESS validator, zero-reflection Addons и бэкпорты оптимизаций (`13` + `#7871`)
+
+- **`xray-patches/13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch`:**
+  - `common/buf/buffer.go`, `readv_reader.go`, `readv_posix.go`, `readv_windows.go` (+ `readv_idle_test.go`): co-located `managedBuffer` slab pool для `buf.New()`/`Release()` + zero-alloc `Buffer.WriteString`; zero-buffer idle `ReadVReader` (`Jolymmiles/Xray-core` PR `#123`) — буферы выделяются только при готовности сокета внутри `rawConn.Read` и освобождаются при `EAGAIN`.
+  - `proxy/vless/validator.go` (+ `validator_test.go`): 64-шардовый cache-line-padded `MemoryValidator`, `O(1)` `GetCount()` (`atomic.Int64`), zero-alloc ASCII `normalizeEmail`, сохранён ленивый `UserContext`.
+  - `proxy/vless/encoding/addons.go` (+ `addons_test.go`): быстрый wire-кодер/декодер `Addons` для `xtls-rprx-vision` без protobuf-рефлексии (с проверкой UTF-8 и откатом на `proto.Unmarshal` для нестандартных тегов; отдельный экземпляр `*Addons` на вызов).
+  - `app/dispatcher/default.go`, `proxy/vless/inbound/inbound.go`, `transport/internet/raw/{hub,dialer}.go`, `transport/internet/system_dialer.go`: предел 32 КБ на буферизацию sniffing (`Jolymmiles` PR `#88`), кэширование неизменяемого `sessionPolicy`, `log.GetSeverity()`-гарды на горячих `LogInfo`/`LogDebug`.
+  - `proxy/freedom/freedom.go` (+ `packet_writer_test.go`), `proxy/vless/encryption/common.go`: zero-alloc кэш `(lastDest, lastAddr)` в `PacketWriter` (`Jolymmiles` PR `#111`), пул указателей `*[5+8192+16]byte` в `OutBytesPool` (`XTLS/Xray-core` PR `#7497`).
+  - `common/geodata/ip_matcher.go` (+ `ip_matcher_single_test.go`): одноцикловый битовый fast-path для одиночных IPv4 CIDR + `ipx.Unmap()` для IPv4-mapped IPv6 (`Jolymmiles` PR `#112`).
+  - `transport/internet/tls/config.go` + исходящие dialers (`raw`, `splithttp`, `websocket`, `grpc`, `httpupgrade`, `hysteria`, `kcp`, `masque`, `xdrive`, `finalmask/{realm,xdns}`): `GetClientTLSConfig` без серверных `GetCertificate` и утечки OCSP-горутин (`Jolymmiles` PR `#62`).
+  - `app/dns/dns.go`, `app/dns/nameserver_local.go`, `infra/conf/socks.go`: бэкпорт апстрим-фиксов `XTLS/Xray-core` `#7752` (default `localhost` DNS init) и `#7775` (SOCKS UDP ASSOCIATE без паники при пустом `ip`).
+- **X-UI (`MHSanaei/3x-ui` PR `#7871`):**
+  - `internal/logger/coalescer.go` (+ `coalescer_test.go`), `internal/xray/library_log.go` (+ `library_log_test.go`), `main.go`: интеграция встроенных логов `xray-core` в `internal/logger` и схлопывание повторяющихся warning-сообщений (1 раз в 10 мин, lazy LRU без фоновых горутин).
+
+---
+
 ## `2026-12-27 23:55 (UTC+3)` — `v3.13.0.9` — Глубокие hot-path оптимизации Xray-core (`12`) и экономия CPU/RAM на нодах X-UI
 
 - **`xray-patches/12-xray-core-hotpath-copy-router-pipe-dns.patch`:**

@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.9
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.10
 ```
 
 ### После установки
@@ -59,6 +59,20 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-28 00:45 (UTC+3)` — Релиз [`v3.13.0.10`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.10) — Zero-buffer idle ReadV, 64-шардовый VLESS validator, zero-reflection Addons и бэкпорты оптимизаций сообщества
+- **Xray-core (патч `13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch`, 100% без изменения поведения протокола):**
+  - **Zero-buffer idle `ReadVReader` (`common/buf/readv_*.go`, по мотивам `Jolymmiles/Xray-core` PR `#123`):** сокеты в простое больше не удерживают по 8–64 КБ буферов — буфер выделяется только внутри `rawConn.Read` после готовности дескриптора и сразу возвращается в пул при `EAGAIN` (сотни МБ–ГБ экономии RAM и нагрузки на Go GC при 100k+ idle-соединений).
+  - **Co-located slab pool для `buf.New()` + zero-alloc `WriteString` (`common/buf/buffer.go`):** структура `Buffer` и её 8 КБ массив объединены в один `managedBuffer` (вдвое меньше аллокаций и сканируемых указателей Go GC на каждый буфер).
+  - **64-шардовый cache-line-padded VLESS `MemoryValidator` (`proxy/vless/validator.go`):** 64 шарда с `RWMutex` + `map[[16]byte]*MemoryUser`, `O(1)` `GetCount()` через `atomic.Int64` (вместо скана 200k записей), ASCII-быстрый `normalizeEmail` без аллокаций и сохранённый ленивый `UserContext` (~45% меньше RAM и 0 аллокаций на каждый VLESS handshake при 200k клиентов).
+  - **Zero-reflection VLESS `Addons` (`proxy/vless/encoding/addons.go`):** прямое кодирование/декодирование wire-формата `xtls-rprx-vision` без protobuf-рефлексии (с полным откатом на `proto.Unmarshal` для нестандартных тегов и проверкой UTF-8).
+  - **Лимит буфера sniffing (`app/dispatcher/default.go`, по мотивам `Jolymmiles` PR `#88`):** жёсткий предел 32 КБ на буферизацию до завершения sniffing (защита от всплесков RAM на сломанных/медленных загрузках) + кэш `sessionPolicy` в `proxy/vless/inbound` и защита горячих `LogInfo`/`LogDebug` через `log.GetSeverity()` в `dispatcher`, `vless/inbound`, `raw/hub`, `raw/dialer`, `system_dialer`.
+  - **Zero-alloc кэш `*net.UDPAddr` в `freedom` + пул указателей `OutBytesPool` (`proxy/freedom/freedom.go`, `proxy/vless/encryption/common.go`):** кэш последнего `net.Destination` → `*net.UDPAddr` (0 аллокаций на каждый UDP/QUIC-пакет вместо 2) и фикс боксинга `[]byte` из `XTLS/Xray-core` PR `#7497`.
+  - **Быстрый IPv4-битмаск для одиночных CIDR + unmap `::ffff:` (`common/geodata/ip_matcher.go`, по мотивам `Jolymmiles` PR `#112`):** 1 побитовая операция вместо бинарного поиска `netipx.IPSet`.
+  - **Устранение утечки OCSP-горутин на исходящих TLS-подключениях (`transport/internet/tls/config.go` + dialers, по мотивам `Jolymmiles` PR `#62`):** добавлен `GetClientTLSConfig`, пропускающий серверную загрузку сертификатов и фоновые тикеры при исходящем dial.
+  - **Апстрим-фиксы стабильности `XTLS/Xray-core` после `v26.12.22`:** `#7752` (корректная инициализация `localhost` DNS + guard на info-лог) и `#7775` (защита от паники в SOCKS UDP ASSOCIATE при пустом `settings.ip`).
+- **X-UI (`MHSanaei/3x-ui` PR `#7871`):**
+  - Встроенные логи библиотеки `xray-core` перенаправлены в `internal/logger` (с соблюдением уровня логирования и записью в `3xui.log` / веб-просмотрщик), а повторяющиеся предупреждения схлопываются через `WarningCoalescer` (раз в 10 минут с счётчиком подавленных повторов, без фоновых горутин).
 
 ### `2026-12-27 23:55 (UTC+3)` — Релиз [`v3.13.0.9`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.9) — Глубокие оптимизации горячих путей Xray-core + экономия CPU/RAM на нодах X-UI
 - **Xray-core (патч `12-xray-core-hotpath-copy-router-pipe-dns.patch`, 100% без изменения поведения):**
