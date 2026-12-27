@@ -367,8 +367,12 @@ func TestRun_SkipsWhenClientIpTrackingDisabled(t *testing.T) {
 	}}}
 	j.Run()
 
-	if got := readClientIps(t, email); len(got) != 0 {
-		t.Fatalf("expected no IPs recorded when clientIpTrackingEnable=false (default), got %v", got)
+	var count int64
+	if err := database.GetDB().Model(&model.InboundClientIps{}).Where("client_email = ?", email).Count(&count).Error; err != nil {
+		t.Fatalf("count InboundClientIps: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 InboundClientIps rows when clientIpTrackingEnable=false (default), got %d", count)
 	}
 }
 
