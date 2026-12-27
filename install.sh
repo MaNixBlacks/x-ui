@@ -804,11 +804,50 @@ select_panel_port() {
     done
 }
 
+wait_apt_locks() {
+    local waited=0
+    while (( waited < 180 )); do
+        local busy=0
+        if command -v fuser > /dev/null 2>&1; then
+            fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend /var/cache/apt/archives/lock > /dev/null 2>&1 && busy=1
+        elif pgrep -x 'apt-get|apt|dpkg|unattended-upgr' > /dev/null 2>&1; then
+            busy=1
+        fi
+        (( busy == 0 )) && return 0
+        (( waited == 0 )) && echo -e "${yellow}Waiting for another apt/dpkg process to finish...${plain}" >&2
+        sleep 3
+        waited=$((waited + 3))
+    done
+    return 0
+}
+
+apt_retry() {
+    local attempt out rc
+    for ((attempt = 1; attempt <= 24; attempt++)); do
+        wait_apt_locks
+        rc=0
+        out=$(DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 "$@" 2>&1) || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+            return 0
+        fi
+        if grep -qiE 'Could not get lock|Unable to lock|dpkg frontend lock|is held by process' <<< "$out"; then
+            echo -e "${yellow}apt lock busy (attempt ${attempt}/24); retrying in 5s...${plain}" >&2
+            sleep 5
+            continue
+        fi
+        printf '%s\n' "$out" >&2
+        return "$rc"
+    done
+    echo -e "${red}Timed out waiting for apt/dpkg lock.${plain}" >&2
+    return 1
+}
+
 install_base() {
     case "${release}" in
         ubuntu | debian | armbian)
-            apt-get update && apt-get install -y -q curl tar tzdata socat ca-certificates openssl &&
-                apt-get install -y -q --no-install-recommends cron
+            apt_retry update && apt_retry install -y -q curl tar tzdata socat ca-certificates openssl &&
+                apt_retry install -y -q --no-install-recommends cron
             ;;
         fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
             dnf makecache -y && dnf install -y -q cronie curl tar tzdata socat ca-certificates openssl
@@ -830,7 +869,7 @@ install_base() {
             apk update && apk add dcron curl tar tzdata socat ca-certificates openssl flock
             ;;
         *)
-            apt-get update && apt-get install -y -q cron curl tar tzdata socat ca-certificates openssl
+            apt_retry update && apt_retry install -y -q cron curl tar tzdata socat ca-certificates openssl
             ;;
     esac
 }
@@ -935,15 +974,16 @@ pg_apt_install_pgdg_server() {
     for list in /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.sources; do
         [[ -e "${list}" ]] || added_lists+=("${list}")
     done
-    if apt-get install -y -q postgresql-common ca-certificates gnupg >&2 \
-        && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >&2 \
-        && apt-get install -y -q "postgresql-${PG_TARGET_MAJOR}" >&2; then
+    if apt_retry install -y -q postgresql-common ca-certificates gnupg \
+        && wait_apt_locks \
+        && DEBIAN_FRONTEND=noninteractive /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >&2 \
+        && apt_retry install -y -q "postgresql-${PG_TARGET_MAJOR}"; then
         return 0
     fi
     for list in "${added_lists[@]}"; do
         rm -f "${list}"
     done
-    apt-get update >&2 || true
+    apt_retry update || true
     echo -e "${yellow}PostgreSQL ${PG_TARGET_MAJOR} is not available for this system; installing the distribution's PostgreSQL instead.${plain}" >&2
     return 1
 }
@@ -984,9 +1024,11 @@ install_postgres_local() {
     local pg_service="postgresql"
     case "${release}" in
         ubuntu | debian | armbian)
-            apt-get update >&2 || return 1
-            if pg_has_debian_cluster || ! pg_apt_install_pgdg_server; then
-                apt-get install -y -q postgresql >&2 || return 1
+            if ! (command -v psql > /dev/null 2>&1 && id -u postgres > /dev/null 2>&1 && pg_has_debian_cluster); then
+                apt_retry update || return 1
+                if pg_has_debian_cluster || ! pg_apt_install_pgdg_server; then
+                    apt_retry install -y -q postgresql || return 1
+                fi
             fi
             ;;
         fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol | centos)
@@ -1174,7 +1216,7 @@ ensure_pg_client() {
     echo -e "${yellow}Installing PostgreSQL client tools (pg_dump/pg_restore) for in-panel backup...${plain}" >&2
     case "${release}" in
         ubuntu | debian | armbian)
-            apt-get update >&2 && apt-get install -y -q postgresql-client >&2 || return 1
+            apt_retry update && apt_retry install -y -q postgresql-client || return 1
             ;;
         fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
             dnf install -y -q postgresql >&2 || return 1
@@ -1857,7 +1899,7 @@ ensure_postgres_for_existing_install() {
         cp -a "$env_file" "$env_backup"
     fi
 
-    local pg_dsn="${XUI_DB_DSN:-}"
+    local pg_dsn="${PREBUILT_PG_DSN:-${XUI_DB_DSN:-}}"
     if [[ -z "$pg_dsn" ]]; then
         pg_dsn=$(install_postgres_local) || {
             echo -e "${red}ERROR: Automatic PostgreSQL installation failed; SQLite database was left untouched.${plain}" >&2
@@ -2739,6 +2781,18 @@ install_x-ui() {
         ! is_nonempty_regular_file "${install_stage}/x-ui/x-ui"; then
         echo -e "${red}Extracted release must contain a real x-ui directory and a nonempty regular x-ui binary -- the previous installation was left untouched${plain}"
         exit 1
+    fi
+
+    # If upgrading an existing SQLite install, install & tune PostgreSQL BEFORE
+    # stopping x-ui so VPN users have zero downtime during apt-get / PG setup
+    # and any apt failure leaves x-ui running untouched.
+    PREBUILT_PG_DSN=""
+    if [[ "${XUI_DB_TYPE:-}" != "postgres" && -z "${XUI_DB_DSN:-}" && -f "${XUI_DB_FOLDER:-/etc/x-ui}/x-ui.db" ]]; then
+        echo -e "${yellow}Preparing local PostgreSQL while x-ui is still running...${plain}"
+        PREBUILT_PG_DSN=$(install_postgres_local) || {
+            echo -e "${red}ERROR: Automatic PostgreSQL installation failed; x-ui and SQLite were left running untouched.${plain}" >&2
+            exit 1
+        }
     fi
 
     # Stop x-ui service and remove old resources

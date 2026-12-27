@@ -276,14 +276,54 @@ pg_ensure_hba_password_auth() {
     return 0
 }
 
+wait_apt_locks() {
+    local waited=0
+    while (( waited < 180 )); do
+        local busy=0
+        if command -v fuser > /dev/null 2>&1; then
+            fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend /var/cache/apt/archives/lock > /dev/null 2>&1 && busy=1
+        elif pgrep -x 'apt-get|apt|dpkg|unattended-upgr' > /dev/null 2>&1; then
+            busy=1
+        fi
+        (( busy == 0 )) && return 0
+        (( waited == 0 )) && echo -e "${yellow}Waiting for another apt/dpkg process to finish...${plain}" >&2
+        sleep 3
+        waited=$((waited + 3))
+    done
+    return 0
+}
+
+apt_retry() {
+    local attempt out rc
+    for ((attempt = 1; attempt <= 24; attempt++)); do
+        wait_apt_locks
+        rc=0
+        out=$(DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 "$@" 2>&1) || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+            return 0
+        fi
+        if grep -qiE 'Could not get lock|Unable to lock|dpkg frontend lock|is held by process' <<< "$out"; then
+            echo -e "${yellow}apt lock busy (attempt ${attempt}/24); retrying in 5s...${plain}" >&2
+            sleep 5
+            continue
+        fi
+        printf '%s\n' "$out" >&2
+        return "$rc"
+    done
+    echo -e "${red}Timed out waiting for apt/dpkg lock.${plain}" >&2
+    return 1
+}
+
 install_postgres_apt_pgdg() {
-    if apt-get install -y -q postgresql-common ca-certificates gnupg >&2 \
-        && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >&2 \
-        && apt-get install -y -q "postgresql-${PG_TARGET_MAJOR}" >&2; then
+    if apt_retry install -y -q postgresql-common ca-certificates gnupg \
+        && wait_apt_locks \
+        && DEBIAN_FRONTEND=noninteractive /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >&2 \
+        && apt_retry install -y -q "postgresql-${PG_TARGET_MAJOR}"; then
         return 0
     fi
     rm -f /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.sources
-    apt-get update >&2 || true
+    apt_retry update || true
     echo -e "${yellow}PostgreSQL ${PG_TARGET_MAJOR} is not available for this system; installing distro PostgreSQL.${plain}" >&2
     return 1
 }
@@ -374,8 +414,8 @@ install_postgres_local_for_update() {
         echo -e "${yellow}Installing PostgreSQL locally...${plain}" >&2
         case "${release}" in
             ubuntu | debian | armbian)
-                apt-get update >&2 && apt-get install -y -q sudo >&2 || return 1
-                install_postgres_apt_pgdg || apt-get install -y -q postgresql >&2 || return 1
+                apt_retry update && apt_retry install -y -q sudo || return 1
+                install_postgres_apt_pgdg || apt_retry install -y -q postgresql || return 1
                 ;;
             fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
                 dnf install -y -q sudo postgresql-server postgresql-contrib >&2 || return 1
@@ -506,8 +546,8 @@ install_base() {
     echo -e "${green}Updating and install dependency packages...${plain}"
     case "${release}" in
         ubuntu | debian | armbian)
-            apt-get update > /dev/null 2>&1 && apt-get install -y -q curl tar tzdata socat openssl > /dev/null 2>&1 &&
-                apt-get install -y -q --no-install-recommends cron > /dev/null 2>&1
+            apt_retry update > /dev/null 2>&1 && apt_retry install -y -q curl tar tzdata socat openssl > /dev/null 2>&1 &&
+                apt_retry install -y -q --no-install-recommends cron > /dev/null 2>&1
             ;;
         fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
             dnf makecache -y > /dev/null 2>&1 && dnf install -y -q cronie curl tar tzdata socat openssl > /dev/null 2>&1
@@ -529,7 +569,7 @@ install_base() {
             apk update > /dev/null 2>&1 && apk add dcron curl tar tzdata socat openssl > /dev/null 2>&1
             ;;
         *)
-            apt-get update > /dev/null 2>&1 && apt install -y -q cron curl tar tzdata socat openssl > /dev/null 2>&1
+            apt_retry update > /dev/null 2>&1 && apt_retry install -y -q cron curl tar tzdata socat openssl > /dev/null 2>&1
             ;;
     esac
 }
