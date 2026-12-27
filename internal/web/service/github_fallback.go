@@ -112,7 +112,7 @@ func parseProxyOutboundsFromConfigJSON(raw []byte) []GitHubProxyCandidate {
 	return parseProxyOutboundsJSON(doc.Outbounds)
 }
 
-func parseProxyOutboundsJSON(raw json.RawMessage) []GitHubProxyCandidate {
+func parseProxyOutboundsJSON(raw []byte) []GitHubProxyCandidate {
 	var items []struct {
 		Tag      string          `json:"tag"`
 		Protocol string          `json:"protocol"`
