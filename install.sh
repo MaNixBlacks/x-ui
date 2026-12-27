@@ -1441,15 +1441,32 @@ install_postgres_local() {
         systemctl enable --now "${pg_service}" >&2 || return 1
     fi
 
-    # Wait briefly for the server to accept connections.
+    # On Debian/Ubuntu postgresql.service is a Type=oneshot wrapper; ensure any
+    # installed cluster is actually started if it remained down.
+    if command -v pg_lsclusters > /dev/null 2>&1 && command -v pg_ctlcluster > /dev/null 2>&1; then
+        local c_ver c_name c_port c_status
+        while read -r c_ver c_name c_port c_status _; do
+            if [[ -n "$c_ver" && -n "$c_name" && "$c_status" == "down" ]]; then
+                pg_ctlcluster "$c_ver" "$c_name" start >&2 || true
+            fi
+        done < <(pg_lsclusters -h 2> /dev/null)
+    fi
+
+    # Wait for the server to accept local SQL connections before querying port/roles.
     local i
-    for i in 1 2 3 4 5; do
+    for ((i = 0; i < 30; i++)); do
         sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
         sleep 1
     done
+    if ! sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1; then
+        echo -e "${red}PostgreSQL did not become ready after startup.${plain}" >&2
+        return 1
+    fi
+
+    pg_port=$(pg_detect_port)
 
     local existing_owner=""
-    existing_owner=$(sudo -u postgres psql -tAc \
+    existing_owner=$(sudo -u postgres psql -p "${pg_port}" -tAc \
         "SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
         | tr -d '[:space:]')
     if [[ -n "${existing_owner}" && "${existing_owner}" != "postgres" ]]; then
@@ -1460,20 +1477,26 @@ install_postgres_local() {
 
     # Idempotent role/db creation. Identifiers are double-quoted because a
     # random username may start with a digit, which Postgres rejects unquoted.
-    sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
+    sudo -u postgres psql -p "${pg_port}" -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
         | grep -q 1 \
-        || sudo -u postgres psql -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+        || sudo -u postgres psql -p "${pg_port}" -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
-    sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
+    sudo -u postgres psql -p "${pg_port}" -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
         | grep -q 1 \
-        || sudo -u postgres psql -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
+        || sudo -u postgres psql -p "${pg_port}" -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
 
-    sudo -u postgres psql -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+    sudo -u postgres psql -p "${pg_port}" -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
     pg_ensure_hba_password_auth "${pg_db}" \
         || echo -e "${yellow}Warning: could not update pg_hba.conf; PostgreSQL may reject the panel's TCP login (ident auth).${plain}" >&2
 
     tune_postgres_local || true
+
+    if ! pg_wait_ready "${pg_port}" 30 ""; then
+        echo -e "${red}PostgreSQL is not accepting TCP connections on ${pg_host}:${pg_port}.${plain}" >&2
+        command -v pg_lsclusters > /dev/null 2>&1 && pg_lsclusters >&2 || true
+        return 1
+    fi
 
     local pg_pass_enc
     pg_pass_enc=$(printf '%s' "${pg_pass}" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/@/%40/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/#/%23/g')
@@ -1500,10 +1523,111 @@ EOF
     return 0
 }
 
+pg_tcp_ready() {
+    local host="${1:-127.0.0.1}" port="${2:-5432}"
+    if command -v pg_isready > /dev/null 2>&1; then
+        pg_isready -h "$host" -p "$port" -q > /dev/null 2>&1
+        return $?
+    fi
+    (exec 3<>"/dev/tcp/${host}/${port}") > /dev/null 2>&1
+}
+
+pg_detect_port() {
+    local port=""
+    port=$(sudo -u postgres psql -tAc 'SHOW port' 2> /dev/null | tr -d '[:space:]')
+    if [[ "$port" =~ ^[0-9]+$ && "$port" -gt 0 && "$port" -le 65535 ]]; then
+        printf '%s\n' "$port"
+    else
+        printf '5432\n'
+    fi
+}
+
+pg_wait_ready() {
+    local port="${1:-5432}" timeout="${2:-45}" old_start="${3:-}"
+    local i cur_start
+    for ((i = 0; i < timeout; i++)); do
+        if pg_tcp_ready 127.0.0.1 "$port" && sudo -u postgres psql -p "$port" -tAc 'SELECT 1' > /dev/null 2>&1; then
+            if [[ -z "$old_start" ]]; then
+                return 0
+            fi
+            cur_start=$(sudo -u postgres psql -p "$port" -tAc 'SELECT pg_postmaster_start_time()' 2> /dev/null | tr -d '[:space:]')
+            if [[ -n "$cur_start" && "$cur_start" != "$old_start" ]]; then
+                return 0
+            fi
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+pg_restart_cluster() {
+    local pg_conf="${1:-}"
+    # On Debian/Ubuntu, postgresql.service is a Type=oneshot umbrella unit that
+    # restarts postgresql@<ver>-<cluster>.service asynchronously; restarting the
+    # real cluster unit (or pg_ctlcluster) blocks until the new postmaster is up.
+    if [[ "$pg_conf" =~ ^/etc/postgresql/([^/]+)/([^/]+)/postgresql\.conf$ ]]; then
+        local pg_ver="${BASH_REMATCH[1]}" pg_cluster="${BASH_REMATCH[2]}"
+        local unit="postgresql@${pg_ver}-${pg_cluster}.service"
+        if command -v systemctl > /dev/null 2>&1 && systemctl cat "$unit" > /dev/null 2>&1; then
+            systemctl restart "$unit" >&2 && return 0
+        fi
+        if command -v pg_ctlcluster > /dev/null 2>&1; then
+            pg_ctlcluster "$pg_ver" "$pg_cluster" restart >&2 && return 0
+        fi
+    fi
+    if command -v systemctl > /dev/null 2>&1; then
+        local cand
+        for cand in postgresql-18 postgresql-17 postgresql-16 postgresql-15 postgresql-14 postgresql; do
+            if systemctl is-active --quiet "$cand" 2> /dev/null || systemctl cat "${cand}.service" > /dev/null 2>&1; then
+                systemctl restart "$cand" >&2 && return 0
+            fi
+        done
+    elif command -v rc-service > /dev/null 2>&1; then
+        rc-service postgresql restart >&2 && return 0
+    fi
+    return 1
+}
+
+pg_ensure_dsn_ready() {
+    local dsn="${1:-}"
+    local host="" port="5432"
+    if [[ "$dsn" =~ @(\[[^\]]+\]|[^/:?]+)(:([0-9]+))?/ ]]; then
+        host="${BASH_REMATCH[1]}"
+        [[ -n "${BASH_REMATCH[3]}" ]] && port="${BASH_REMATCH[3]}"
+    fi
+    case "$host" in
+        127.0.0.1 | localhost | "[::1]") ;;
+        *) return 0 ;;
+    esac
+    if pg_tcp_ready 127.0.0.1 "$port"; then
+        return 0
+    fi
+    echo -e "${yellow}PostgreSQL on 127.0.0.1:${port} is not ready yet; ensuring service is running...${plain}" >&2
+    if command -v pg_lsclusters > /dev/null 2>&1 && command -v pg_ctlcluster > /dev/null 2>&1; then
+        local c_ver c_name c_port c_status
+        while read -r c_ver c_name c_port c_status _; do
+            if [[ -n "$c_ver" && -n "$c_name" && "$c_status" == "down" ]]; then
+                pg_ctlcluster "$c_ver" "$c_name" start >&2 || true
+            fi
+        done < <(pg_lsclusters -h 2> /dev/null)
+    elif command -v systemctl > /dev/null 2>&1; then
+        systemctl start postgresql >&2 2> /dev/null || true
+    elif command -v rc-service > /dev/null 2>&1; then
+        rc-service postgresql start >&2 2> /dev/null || true
+    fi
+    if pg_wait_ready "$port" 30 ""; then
+        return 0
+    fi
+    echo -e "${red}PostgreSQL did not accept TCP connections on 127.0.0.1:${port} within 30s.${plain}" >&2
+    command -v pg_lsclusters > /dev/null 2>&1 && pg_lsclusters >&2 || true
+    return 1
+}
+
 tune_postgres_local() {
     command -v psql > /dev/null 2>&1 || return 0
-    local pg_conf
-    pg_conf=$(sudo -u postgres psql -tAc 'SHOW config_file' 2> /dev/null | tr -d '[:space:]')
+    local pg_port pg_conf
+    pg_port=$(pg_detect_port)
+    pg_conf=$(sudo -u postgres psql -p "$pg_port" -tAc 'SHOW config_file' 2> /dev/null | tr -d '[:space:]')
     [[ -n "$pg_conf" && -f "$pg_conf" ]] || return 0
     local pg_dir conf_d dropin
     pg_dir="$(dirname "$pg_conf")"
@@ -1511,13 +1635,22 @@ tune_postgres_local() {
     mkdir -p "$conf_d"
     dropin="${conf_d}/99-xui-tuning.conf"
 
-    local mem_mb
+    local mem_mb avail_mb
     mem_mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2> /dev/null || echo 2048)
     [[ "$mem_mb" =~ ^[0-9]+$ && "$mem_mb" -gt 0 ]] || mem_mb=2048
+    avail_mb=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2> /dev/null || echo 0)
+    [[ "$avail_mb" =~ ^[0-9]+$ ]] || avail_mb=0
 
     local shared_mb=$((mem_mb / 4))
     (( shared_mb < 256 )) && shared_mb=256
     (( shared_mb > 4096 )) && shared_mb=4096
+    # Never request more shared_buffers than half of currently available RAM
+    # (e.g. when tuning runs while Xray is still active on a busy VPS).
+    if (( avail_mb > 0 )); then
+        local safe_shared=$((avail_mb / 2))
+        (( safe_shared < 128 )) && safe_shared=128
+        (( shared_mb > safe_shared )) && shared_mb=$safe_shared
+    fi
 
     local eff_mb=$((mem_mb * 60 / 100))
     (( eff_mb < 512 )) && eff_mb=512
@@ -1528,7 +1661,13 @@ tune_postgres_local() {
     local maint_mb=256
     (( mem_mb >= 8192 )) && maint_mb=512
 
-    cat > "$dropin" << EOF
+    local cur_listen cur_sync
+    cur_listen=$(sudo -u postgres psql -p "$pg_port" -tAc 'SHOW listen_addresses' 2> /dev/null | tr -d '[:space:]')
+    cur_sync=$(sudo -u postgres psql -p "$pg_port" -tAc 'SHOW synchronous_commit' 2> /dev/null | tr -d '[:space:]')
+
+    local tmp_dropin
+    tmp_dropin=$(mktemp) || return 1
+    cat > "$tmp_dropin" << EOF
 # Managed by MaNixBlacks/x-ui — tuned for 100k-200k VPN clients
 max_connections = 100
 shared_buffers = ${shared_mb}MB
@@ -1545,33 +1684,63 @@ autovacuum_max_workers = 4
 autovacuum_naptime = 15s
 autovacuum_vacuum_cost_limit = 1000
 EOF
+    if [[ -z "$cur_listen" ]]; then
+        echo "listen_addresses = 'localhost'" >> "$tmp_dropin"
+    fi
+
+    local need_include=0
+    if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\.d'" "$pg_conf"; then
+        need_include=1
+    fi
+
+    # Skip restarting PostgreSQL if the tuning file is unchanged, already loaded,
+    # and TCP 127.0.0.1 is already accepting connections.
+    if (( need_include == 0 )) && [[ -f "$dropin" ]] && cmp -s "$tmp_dropin" "$dropin" \
+        && [[ "$cur_sync" == "off" ]] && pg_tcp_ready 127.0.0.1 "$pg_port"; then
+        rm -f "$tmp_dropin"
+        echo -e "${green}PostgreSQL tuning already active (${dropin}, shared_buffers=${shared_mb}MB, synchronous_commit=off).${plain}" >&2
+        return 0
+    fi
+
+    local backup_dropin=""
+    if [[ -f "$dropin" ]]; then
+        backup_dropin=$(mktemp) || backup_dropin=""
+        [[ -n "$backup_dropin" ]] && cp -a "$dropin" "$backup_dropin" 2> /dev/null || backup_dropin=""
+    fi
+
+    local old_start
+    old_start=$(sudo -u postgres psql -p "$pg_port" -tAc 'SELECT pg_postmaster_start_time()' 2> /dev/null | tr -d '[:space:]')
+
+    mv -f "$tmp_dropin" "$dropin"
     chmod 644 "$dropin"
     chown postgres:postgres "$dropin" 2> /dev/null || true
 
-    if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\.d'" "$pg_conf"; then
+    if (( need_include == 1 )); then
         printf "\ninclude_dir = 'conf.d'\n" >> "$pg_conf"
     fi
 
-    if command -v systemctl > /dev/null 2>&1; then
-        local pg_svc=""
-        for cand in postgresql postgresql-18 postgresql-17 postgresql-16 postgresql-15 postgresql-14; do
-            if systemctl is-active --quiet "$cand" 2> /dev/null; then
-                pg_svc="$cand"
-                break
-            fi
-        done
-        if [[ -n "$pg_svc" ]]; then
-            systemctl restart "$pg_svc" >&2 || systemctl reload "$pg_svc" >&2 || true
-        fi
-    elif command -v rc-service > /dev/null 2>&1; then
-        rc-service postgresql restart >&2 || true
+    if pg_restart_cluster "$pg_conf" && pg_wait_ready "$pg_port" 45 "$old_start"; then
+        [[ -n "$backup_dropin" ]] && rm -f "$backup_dropin"
+        echo -e "${green}PostgreSQL tuned for high client counts (${dropin}, shared_buffers=${shared_mb}MB, synchronous_commit=off).${plain}" >&2
+        return 0
     fi
-    local i
-    for ((i = 0; i < 30; i++)); do
-        sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
-        sleep 1
-    done
-    echo -e "${green}PostgreSQL tuned for high client counts (${dropin}, shared_buffers=${shared_mb}MB, synchronous_commit=off).${plain}" >&2
+
+    # Roll back tuning drop-in if PostgreSQL failed to start cleanly (e.g. tight container RAM/shm).
+    echo -e "${yellow}Warning: PostgreSQL failed to restart with tuned settings (${dropin}, shared_buffers=${shared_mb}MB); rolling back tuning...${plain}" >&2
+    if [[ -n "$backup_dropin" && -f "$backup_dropin" ]]; then
+        mv -f "$backup_dropin" "$dropin"
+        chmod 644 "$dropin"
+        chown postgres:postgres "$dropin" 2> /dev/null || true
+    else
+        rm -f "$dropin"
+    fi
+    pg_restart_cluster "$pg_conf" || true
+    if pg_wait_ready "$pg_port" 30 ""; then
+        echo -e "${yellow}PostgreSQL restored to previous settings and accepting connections on 127.0.0.1:${pg_port}.${plain}" >&2
+        return 0
+    fi
+    echo -e "${red}PostgreSQL failed to recover after rollback on 127.0.0.1:${pg_port}.${plain}" >&2
+    return 1
 }
 
 ensure_pg_client() {
@@ -2282,6 +2451,13 @@ ensure_postgres_for_existing_install() {
     [[ -f "${sqlite_db}-shm" ]] && cp -a "${sqlite_db}-shm" "${db_backup}-shm" 2> /dev/null || true
 
     echo -e "${green}Migrating SQLite (${sqlite_db}) -> PostgreSQL...${plain}"
+    if ! pg_ensure_dsn_ready "$pg_dsn"; then
+        if [[ -n "$env_backup" && -f "$env_backup" ]]; then
+            cp -a "$env_backup" "$env_file"
+        fi
+        echo -e "${red}ERROR: PostgreSQL is unreachable before migration; original SQLite DB and backup (${db_backup}) are untouched.${plain}" >&2
+        exit 1
+    fi
     if ! env -u XUI_DB_TYPE -u XUI_DB_DSN "${xui_folder}/x-ui" migrate-db --src "$sqlite_db" --dsn "$pg_dsn"; then
         if [[ -n "$env_backup" && -f "$env_backup" ]]; then
             cp -a "$env_backup" "$env_file"
