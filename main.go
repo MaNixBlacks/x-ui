@@ -154,8 +154,14 @@ func runWebServer() {
 	if err != nil {
 		log.Fatalf("Error starting web server: %v", err)
 	}
-	// Subscription server intentionally disabled; single client links (vless://) remain via sub.NewLinkProvider().
-	global.SetSubServer(nil)
+
+	sub.SetDistFS(web.EmbeddedDist())
+	subServer := sub.NewServer()
+	global.SetSubServer(subServer)
+	err = subServer.Start()
+	if err != nil {
+		log.Fatalf("Error starting sub server: %v", err)
+	}
 
 	sigCh := make(chan os.Signal, 8)
 	// Trap shutdown signals
@@ -203,12 +209,19 @@ func runWebServer() {
 			logger.Info("Received SIGHUP signal. Restarting servers...")
 
 			var nextWeb *web.Server
+			var nextSub *sub.Server
 			pending, err := runPanelRestart(sigCh, panelRestartTimeout,
 				panelRestartPhase{"panel shutdown", server.StopPanelOnly},
+				panelRestartPhase{"subscription shutdown", subServer.StopWithContext},
 				panelRestartPhase{"panel startup", func(context.Context) error {
 					nextWeb = web.NewServer(sub.NewLinkProvider())
 					global.SetWebServer(nextWeb)
 					return nextWeb.StartPanelOnly()
+				}},
+				panelRestartPhase{"subscription startup", func(context.Context) error {
+					nextSub = sub.NewServer()
+					global.SetSubServer(nextSub)
+					return nextSub.Start()
 				}},
 			)
 			if err != nil {
@@ -217,8 +230,9 @@ func runWebServer() {
 				}
 				log.Fatalf("Panel restart failed, exiting for supervisor recovery: %v", err)
 			}
-			server = nextWeb
+			server, subServer = nextWeb, nextSub
 			log.Println("Web server restarted successfully.")
+			log.Println("Sub server restarted successfully.")
 			shutdown = pending.shutdown
 			if pending.restartXray && !shutdown {
 				if err := server.RestartXray(service.XrayOriginSignal); err != nil {
@@ -252,6 +266,7 @@ func runWebServer() {
 	if err := server.Stop(); err != nil {
 		logger.Error("Server shutdown failed:", err)
 	}
+	_ = subServer.Stop()
 	log.Println("Shutting down servers.")
 }
 

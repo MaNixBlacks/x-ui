@@ -2337,19 +2337,102 @@ _install_xui_service_unit() {
     return 0
 }
 
+collect_xray_proxy_outbounds() {
+    local cfg="${xui_folder}/bin/config.json"
+    [[ -f "$cfg" ]] || return 0
+    if command -v python3 > /dev/null 2>&1; then
+        python3 - "$cfg" <<'PYEOF' 2> /dev/null
+import json, sys, urllib.parse
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        doc = json.load(f)
+except Exception:
+    sys.exit(0)
+seen = set()
+for ob in doc.get("outbounds") or []:
+    proto = str(ob.get("protocol") or "").lower().strip()
+    if proto == "socks":
+        scheme = "socks5h"
+    elif proto == "http":
+        scheme = "http"
+    else:
+        continue
+    st = ob.get("settings") or {}
+    servers = st.get("servers")
+    entries = []
+    if isinstance(servers, list) and servers:
+        for s in servers:
+            if not isinstance(s, dict):
+                continue
+            users = s.get("users") or []
+            u = users[0].get("user", "") if users and isinstance(users[0], dict) else ""
+            p = users[0].get("pass", "") if users and isinstance(users[0], dict) else ""
+            entries.append((s.get("address", ""), s.get("port", 0), u, p))
+    else:
+        entries.append((st.get("address", ""), st.get("port", 0), st.get("user", ""), st.get("pass", "")))
+    for addr, port, u, p in entries:
+        addr = str(addr or "").strip()
+        try:
+            port = int(port)
+        except Exception:
+            continue
+        if not addr or port <= 0 or port > 65535:
+            continue
+        host = f"[{addr}]" if ":" in addr and not addr.startswith("[") else addr
+        auth = ""
+        if u:
+            auth = urllib.parse.quote(str(u), safe="")
+            if p:
+                auth += ":" + urllib.parse.quote(str(p), safe="")
+            auth += "@"
+        url = f"{scheme}://{auth}{host}:{port}"
+        if url not in seen:
+            seen.add(url)
+            print(url)
+PYEOF
+    fi
+}
+
+gh_curl_cmd=(curl)
+resolve_github_curl_proxy() {
+    gh_curl_cmd=(curl)
+    local probe_url="https://github.com/MaNixBlacks/x-ui/releases/latest"
+    if [[ -n "${XUI_UPDATE_PROXY:-}" ]]; then
+        if curl -fsSIL --connect-timeout 6 --max-time 12 --proxy "${XUI_UPDATE_PROXY}" -o /dev/null "$probe_url" 2> /dev/null; then
+            gh_curl_cmd=(curl --proxy "${XUI_UPDATE_PROXY}")
+            return 0
+        fi
+    fi
+    if curl -fsSIL --connect-timeout 6 --max-time 10 -o /dev/null "$probe_url" 2> /dev/null; then
+        return 0
+    fi
+    local proxy_url
+    while IFS= read -r proxy_url; do
+        [[ -n "$proxy_url" ]] || continue
+        if curl -fsSIL --connect-timeout 6 --max-time 12 --proxy "$proxy_url" -o /dev/null "$probe_url" 2> /dev/null; then
+            XUI_UPDATE_PROXY="$proxy_url"
+            export XUI_UPDATE_PROXY
+            gh_curl_cmd=(curl --proxy "$proxy_url")
+            echo -e "${yellow}GitHub unreachable directly; using Xray outbound proxy: ${proxy_url}${plain}" >&2
+            return 0
+        fi
+    done < <(collect_xray_proxy_outbounds)
+    return 0
+}
+
 # resolve_latest_tag prints the latest stable release tag. It prefers the web
 # releases/latest redirect, which is not subject to the unauthenticated API's
 # 60 req/h-per-IP limit that trips shared CI/CGNAT addresses (the install then
 # fails with "Failed to fetch x-ui version"), and falls back to the API.
 resolve_latest_tag() {
     local url tag
-    url=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/MaNixBlacks/x-ui/releases/latest" 2>/dev/null)
+    url=$("${gh_curl_cmd[@]}" -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/MaNixBlacks/x-ui/releases/latest" 2>/dev/null)
     tag=${url##*/tag/}
     if [[ "$tag" != "$url" && -n "$tag" && "$tag" != "latest" ]]; then
         echo "$tag"
         return 0
     fi
-    curl -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/MaNixBlacks/x-ui/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+    "${gh_curl_cmd[@]}" -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/MaNixBlacks/x-ui/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
 }
 
 # Legacy pinned releases may genuinely lack a checksum. Bound the numeric
@@ -2362,7 +2445,7 @@ is_legacy_checksum_tag() {
 verify_release_checksum() {
     local url="$1" file="$2" tag="${3:-}" sums="$2.sha256" code expected actual curl_rc=0
     rm -f "${sums}"
-    code=$(curl -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 60 -o "${sums}" -w '%{http_code}' "${url}.sha256") || curl_rc=$?
+    code=$("${gh_curl_cmd[@]}" -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 60 -o "${sums}" -w '%{http_code}' "${url}.sha256") || curl_rc=$?
     if [[ "${code}" == "200" ]] && { [[ "$curl_rc" -eq 0 ]] || [[ -s "${sums}" ]]; }; then
         expected=$(awk 'NR == 1 {print $1}' "${sums}")
         actual=$(sha256sum "${file}" | awk '{print $1}')
@@ -2399,7 +2482,7 @@ require_repo_files() {
     shift
     [[ "${ref}" == "main" ]] && return 0
     for name in "$@"; do
-        status=$(curl -sIL --retry 3 --connect-timeout 15 -o /dev/null -w '%{http_code}' "https://raw.githubusercontent.com/MaNixBlacks/x-ui/${ref}/${name}")
+        status=$("${gh_curl_cmd[@]}" -sIL --retry 3 --connect-timeout 15 -o /dev/null -w '%{http_code}' "https://raw.githubusercontent.com/MaNixBlacks/x-ui/${ref}/${name}")
         if [[ "${status}" != "200" ]]; then
             echo -e "${red}${name} is not available for ${ref} (HTTP ${status})${plain}"
             echo -e "${red}Install a release that ships it, or 'dev' for the rolling build. Your existing installation has not been touched.${plain}"
@@ -2458,6 +2541,7 @@ install_x-ui() {
         echo -e "${red}Invalid XUI_MAIN_FOLDER${plain}"
         exit 1
     }
+    resolve_github_curl_proxy
     local install_parent
     install_parent="$(dirname "${xui_folder}")"
     cd "${install_parent}" || {
@@ -2492,7 +2576,7 @@ install_x-ui() {
             exit 1
         fi
         echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."
-        curl -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
+        "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
         if [[ $? -ne 0 ]]; then
             echo -e "${red}Downloading x-ui failed, please be sure that your server can access GitHub ${plain}"
             exit 1
@@ -2523,7 +2607,7 @@ install_x-ui() {
 
         url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
         echo -e "Beginning to install x-ui ${tag_version}"
-        curl -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "${url}"
+        "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "${url}"
         if [[ $? -ne 0 ]]; then
             echo -e "${red}Download x-ui ${tag_version} failed, please check if the version exists ${plain}"
             exit 1
@@ -2548,7 +2632,7 @@ install_x-ui() {
     require_repo_files "${script_ref}" "${required_files[@]}"
     xui_script_temp="/usr/bin/x-ui-temp.$$"
     rm -f "${xui_script_temp}"
-    curl -fLRo "${xui_script_temp}" "https://raw.githubusercontent.com/MaNixBlacks/x-ui/${script_ref}/x-ui.sh"
+    "${gh_curl_cmd[@]}" -fLRo "${xui_script_temp}" "https://raw.githubusercontent.com/MaNixBlacks/x-ui/${script_ref}/x-ui.sh"
     if [[ $? -ne 0 ]]; then
         rm -f "${xui_script_temp}" "${archive}"
         echo -e "${red}Failed to download x-ui.sh${plain}"
@@ -2758,7 +2842,7 @@ install_x-ui() {
     if [[ $release == "alpine" ]]; then
         xui_rc_temp="/etc/init.d/x-ui.tmp.$$"
         rm -f "${xui_rc_temp}"
-        curl -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/MaNixBlacks/x-ui/${script_ref}/x-ui.rc"
+        "${gh_curl_cmd[@]}" -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/MaNixBlacks/x-ui/${script_ref}/x-ui.rc"
         if [[ $? -ne 0 ]]; then
             rm -f "${xui_rc_temp}"
             echo -e "${red}Failed to download x-ui.rc${plain}"

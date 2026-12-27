@@ -24,6 +24,9 @@ func (s *InboundService) GetInboundSummaries(ctx context.Context, userID int) ([
 	if err != nil {
 		return nil, err
 	}
+	if settings.guid == "" {
+		settings.guid = s.panelGuid()
+	}
 	inbounds, err := loadSlimInboundRows(ctx, db, userID, inboundListOrderSQL(settings.order, ""))
 	if err != nil {
 		return nil, err
@@ -142,10 +145,10 @@ func inboundSummaryPresence(guid string) (map[string][]string, map[string][]stri
 	}
 	online, active := process.GetMergedNodeTrees(), process.GetMergedActiveInboundTrees()
 	localEmails, localTags := process.LocalOnlineSnapshot(time.Now().UnixMilli(), onlineGracePeriodMs)
-	if guid != "" && localEmails != nil {
+	if localEmails != nil {
 		online[guid] = mergeEmails(online[guid], localEmails)
 	}
-	if guid != "" && localTags != nil {
+	if localTags != nil {
 		active[guid] = mergeEmails(active[guid], localTags)
 	}
 	return online, active

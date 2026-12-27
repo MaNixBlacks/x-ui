@@ -772,8 +772,83 @@ before_show_menu() {
     show_menu
 }
 
+collect_xray_proxy_outbounds() {
+    local cfg="${xui_folder}/bin/config.json"
+    [[ -f "$cfg" ]] || return 0
+    if command -v python3 > /dev/null 2>&1; then
+        python3 - "$cfg" <<'PYEOF' 2> /dev/null
+import json, sys, urllib.parse
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        doc = json.load(f)
+except Exception:
+    sys.exit(0)
+seen = set()
+for ob in doc.get("outbounds") or []:
+    proto = str(ob.get("protocol") or "").lower().strip()
+    if proto == "socks":
+        scheme = "socks5h"
+    elif proto == "http":
+        scheme = "http"
+    else:
+        continue
+    st = ob.get("settings") or {}
+    servers = st.get("servers")
+    entries = []
+    if isinstance(servers, list) and servers:
+        for s in servers:
+            if not isinstance(s, dict):
+                continue
+            users = s.get("users") or []
+            u = users[0].get("user", "") if users and isinstance(users[0], dict) else ""
+            p = users[0].get("pass", "") if users and isinstance(users[0], dict) else ""
+            entries.append((s.get("address", ""), s.get("port", 0), u, p))
+    else:
+        entries.append((st.get("address", ""), st.get("port", 0), st.get("user", ""), st.get("pass", "")))
+    for addr, port, u, p in entries:
+        addr = str(addr or "").strip()
+        try:
+            port = int(port)
+        except Exception:
+            continue
+        if not addr or port <= 0 or port > 65535:
+            continue
+        host = f"[{addr}]" if ":" in addr and not addr.startswith("[") else addr
+        auth = ""
+        if u:
+            auth = urllib.parse.quote(str(u), safe="")
+            if p:
+                auth += ":" + urllib.parse.quote(str(p), safe="")
+            auth += "@"
+        url = f"{scheme}://{auth}{host}:{port}"
+        if url not in seen:
+            seen.add(url)
+            print(url)
+PYEOF
+    fi
+}
+
+gh_curl() {
+    local probe_url="https://github.com/MaNixBlacks/x-ui/releases/latest"
+    if [[ -n "${XUI_UPDATE_PROXY:-}" ]]; then
+        curl --proxy "${XUI_UPDATE_PROXY}" "$@" && return 0
+    fi
+    curl "$@" && return 0
+    local proxy_url
+    while IFS= read -r proxy_url; do
+        [[ -n "$proxy_url" ]] || continue
+        if curl -fsSIL --connect-timeout 6 --max-time 12 --proxy "$proxy_url" -o /dev/null "$probe_url" 2> /dev/null; then
+            XUI_UPDATE_PROXY="$proxy_url"
+            export XUI_UPDATE_PROXY
+            echo -e "${yellow}GitHub unreachable directly; using Xray outbound proxy: ${proxy_url}${plain}" >&2
+            curl --proxy "$proxy_url" "$@" && return 0
+        fi
+    done < <(collect_xray_proxy_outbounds)
+    return 1
+}
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh)
+    bash <(gh_curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh)
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -792,7 +867,7 @@ update() {
         fi
         return 0
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
+    bash <(gh_curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
     if [[ $? == 0 ]]; then
         LOGI "Update is complete, Panel has automatically restarted "
         before_show_menu
@@ -810,7 +885,7 @@ update_dev() {
     fi
     # XUI_UPDATE_TAG tells update.sh to install the dev-latest pre-release
     # instead of the latest stable tag.
-    XUI_UPDATE_TAG="dev-latest" bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
+    XUI_UPDATE_TAG="dev-latest" bash <(gh_curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
     if [[ $? == 0 ]]; then
         LOGI "Dev update is complete, Panel has automatically restarted "
         before_show_menu
@@ -824,9 +899,9 @@ replace_xui_script() {
 
     rm -f "$temp_file"
     if [[ "$use_if_modified_since" == "true" ]]; then
-        curl -fLRo "$temp_file" -z /usr/bin/x-ui "$url"
+        gh_curl -fLRo "$temp_file" -z /usr/bin/x-ui "$url"
     else
-        curl -fLRo "$temp_file" "$url"
+        gh_curl -fLRo "$temp_file" "$url"
     fi
     if [[ $? != 0 ]]; then
         rm -f "$temp_file"
@@ -857,7 +932,7 @@ replace_xui_script() {
 installed_script_url() {
     local ver
     ver=$("${xui_folder}/x-ui" -v 2> /dev/null | tr -d '[:space:]')
-    if [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && curl -fsIL -o /dev/null "https://raw.githubusercontent.com/MaNixBlacks/x-ui/v${ver}/x-ui.sh"; then
+    if [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] && gh_curl -fsIL -o /dev/null "https://raw.githubusercontent.com/MaNixBlacks/x-ui/v${ver}/x-ui.sh"; then
         echo "https://raw.githubusercontent.com/MaNixBlacks/x-ui/v${ver}/x-ui.sh"
     else
         echo -e "${yellow}No x-ui.sh published for the installed version (${ver:-unknown}), using main${plain}" >&2
@@ -2086,7 +2161,7 @@ update_geofiles() {
         rm -f "$temp_file"
         # -z (against the live file, not the temp file) skips the download
         # (server answers 304) when the local copy is already current.
-        http_code=$(curl -sSfLRo "$temp_file" -z "$dest" -w '%{http_code}' \
+        http_code=$(gh_curl -sSfLRo "$temp_file" -z "$dest" -w '%{http_code}' \
             https://github.com/${dat_source}/releases/latest/download/${dat}.dat)
         if [[ $? -ne 0 ]]; then
             echo -e "${red}${dat}.dat: download failed${plain}"

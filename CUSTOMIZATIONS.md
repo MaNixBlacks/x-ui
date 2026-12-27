@@ -4,7 +4,22 @@
 
 ---
 
-## `2026-12-27 16:38 (UTC+3)` — `v3.13.3` — Фикс `x-ui migrate` (nil `publishedDB` + быстрая миграция на 200k клиентах)
+## `2026-12-27 16:55 (UTC+3)` — `v3.13.0.4` — Онлайн на входящих, возврат `suburl`, фолбэк GitHub и 4-значные версии
+
+- **Счётчики клиентов и «В сети» на странице входящих:**
+  - `frontend/src/pages/inbounds/InboundsPage.tsx`: включён `summaryMode = true` по умолчанию (`/panel/api/inbounds/summary` + постраничный `/panel/api/inbounds/:id/clients`).
+  - `internal/web/service/inbound_summary.go` и `inbound_badge_clients.go`: гарантирован непустой `panelGuid` при сборе локального онлайна.
+- **Возврат `suburl` (подписки):**
+  - Восстановлены `sub.NewServer()` (`main.go`), `RemoteRoutingJob` (`internal/web/web.go`), реальные флаги `GetSubEnable`/`GetHappLinkEnable`/`GetSubJsonEnable`/`GetSubClashEnable` (`setting.go`), `frontend/subpage.html`, `frontend/src/pages/sub/*`, вкладки настроек подписок в `SettingsPage.tsx`, `CommandPalette.tsx` и `vite.config.js`. Спонсоры и Dependabot остаются удалены.
+- **Поочерёдный фолбэк GitHub через исходящие прокси Xray:**
+  - `internal/web/service/github_fallback.go` (+ `github_fallback_test.go`): `DoGitHubRequest` и `WithGitHubFallbackClient` пробуют прямое соединение (или `panelOutbound`), а при ошибке сети / таймауте / HTTP 403/429/5xx автоматически поочерёдно пробуют все `socks`/`http` outbounds из конфига Xray (`socks5h://` с удалённым DNS). Подключено для `panel.go` (проверка обновлений + скачивание `update.sh` с передачей `XUI_UPDATE_PROXY`), `server.go` (список и архивы Xray + GeoIP/GeoSite).
+  - `update.sh`, `install.sh`, `x-ui.sh`: добавлен автоперебор `socks`/`http` outbounds из `/usr/local/x-ui/bin/config.json` при недоступности GitHub напрямую.
+- **4-значные версии (`3.13.0.x`):**
+  - `internal/util/version/version.go` (+ `version_test.go`), `x-ui.sh`, `.github/workflows/release.yml`: добавлена поддержка 4-компонентных версий (`v3.13.0.0`..`v3.13.0.4`), старые релизы переименованы.
+
+---
+
+## `2026-12-27 16:38 (UTC+3)` — `v3.13.0.3` (ранее `v3.13.3`) — Фикс `x-ui migrate` (nil `publishedDB` + быстрая миграция на 200k клиентах)
 
 - **`internal/web/service/inbound.go`:** в `GetClients` добавлена защита `if db := database.GetDB(); db != nil` для предотвращения паники при вызове до публикации глобального пула.
 - **`internal/web/service/inbound_migration.go`:**
@@ -14,7 +29,7 @@
 
 ---
 
-## `2026-12-27 16:23 (UTC+3)` — `v3.13.2` — Реальный каталог версий Xray в окне «Обновления Xray»
+## `2026-12-27 16:23 (UTC+3)` — `v3.13.0.2` (ранее `v3.13.2`) — Реальный каталог версий Xray в окне «Обновления Xray»
 
 - **`internal/web/service/server.go`:**
   - `fetchXrayReleaseCatalog()` извлекает реальную версию Xray (`vX.Y.Z`) из релизов `MaNixBlacks/x-ui` (поддерживаются: теги `xray-vX.Y.Z`, маркер `Xray-core vX.Y.Z` в описании/заголовке релиза и прямые semver-теги `v24+`), отфильтровывает черновики и релизы без `Xray-*.zip`, дедуплицирует версии (берётся самый свежий релиз с этой версией Xray) и никогда не возвращает теги панели `v3.x.y`.
@@ -25,7 +40,7 @@
 
 ---
 
-## `2026-12-27 15:59 (UTC+3)` — `v3.13.1` — O(1) Blobless PostgreSQL Edition (100k–200k+ клиентов)
+## `2026-12-27 15:59 (UTC+3)` — `v3.13.0.1` (ранее `v3.13.1`) — O(1) Blobless PostgreSQL Edition (100k–200k+ клиентов)
 
 ### 1. Истинное O(1) хранение клиентов без JSON-блоба `inbounds.settings`
 - **Проблема (#7207 / #7217):** на одном инбаунде со 100k–200k клиентами колонка `inbounds.settings` разрасталась до 40–80 МБ, и каждое добавление/изменение/удаление клиента, тик трафика или сохранение инбаунда переписывало этот JSON-блоб в PostgreSQL TOAST (и делало до 250–500 `SELECT` в `addOrphanPositions`).
@@ -76,7 +91,7 @@
 
 ---
 
-## `2026-12-27 15:18 (UTC+3)` — `v3.13.0` — Базовый кастомный релиз поверх `MHSanaei/3x-ui v3.13.0`
+## `2026-12-27 15:18 (UTC+3)` — `v3.13.0.0` (ранее `v3.13.0`) — Базовый кастомный релиз поверх `MHSanaei/3x-ui v3.13.0`
 
 - **Вшитый кастомный Xray-core `v26.12.22` (`Xray-core v26.12.22 Karing Compatible`):**
   - Собирается из официального `XTLS/Xray-core v26.12.22` + `XTLS/REALITY` (`4bb46b2afd8b`) с 4 патчами в `xray-patches/`:

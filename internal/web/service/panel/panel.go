@@ -235,7 +235,7 @@ func (s *PanelService) startUpdate(useDev bool) (int64, error) {
 		return 0, fmt.Errorf("bash is required to run the panel updater: %w", err)
 	}
 
-	scriptPath, err := downloadPanelUpdater()
+	scriptPath, usedProxy, err := downloadPanelUpdater()
 	if err != nil {
 		return 0, err
 	}
@@ -250,9 +250,13 @@ func (s *PanelService) startUpdate(useDev bool) (int64, error) {
 	updateScript := fmt.Sprintf("set -e; trap 'rm -f %s' EXIT; %s %s", shellQuote(scriptPath), shellQuote(bash), shellQuote(scriptPath))
 	runIDEnv := "XUI_UPDATE_RUN_ID=" + strconv.FormatInt(runID, 10)
 	statusFileEnv := "XUI_UPDATE_STATUS_FILE=" + statusFile
-	// update.sh sends its curl downloads through the panel egress bridge. With socks5h the
-	// proxy resolves GitHub's hostnames, since this server's own DNS may be filtered.
-	egressEnv := "XUI_UPDATE_PROXY=" + strings.Replace((&service.SettingService{}).PanelEgressProxyURL(), "socks5://", "socks5h://", 1)
+	// update.sh sends its curl downloads through the working outbound proxy (or panel egress bridge).
+	// With socks5h the proxy resolves GitHub's hostnames, since this server's own DNS may be filtered.
+	proxyForScript := usedProxy
+	if proxyForScript == "" {
+		proxyForScript = strings.Replace((&service.SettingService{}).PanelEgressProxyURL(), "socks5://", "socks5h://", 1)
+	}
+	egressEnv := "XUI_UPDATE_PROXY=" + proxyForScript
 	proxyEnv := updateProxyEnvVars()
 
 	if systemdRun, err := exec.LookPath("systemd-run"); err == nil {
@@ -378,24 +382,19 @@ func releaseUpdateSlot() {
 	updateMu.Unlock()
 }
 
-func downloadPanelUpdater() (string, error) {
-	client := (&service.SettingService{}).NewProxiedHTTPClient(15 * time.Second)
-	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, panelUpdaterURL, nil)
-	if reqErr != nil {
-		return "", fmt.Errorf("download panel updater: %w", reqErr)
-	}
-	resp, err := client.Do(req)
+func downloadPanelUpdater() (string, string, error) {
+	resp, usedProxy, err := (&service.SettingService{}).DoGitHubRequest(context.Background(), http.MethodGet, panelUpdaterURL, 15*time.Second)
 	if err != nil {
-		return "", fmt.Errorf("download panel updater: %w", err)
+		return "", "", fmt.Errorf("download panel updater: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download panel updater: unexpected HTTP %d", resp.StatusCode)
+		return "", "", fmt.Errorf("download panel updater: unexpected HTTP %d", resp.StatusCode)
 	}
 
 	file, err := os.CreateTemp("", "3x-ui-update-*.sh")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	path := file.Name()
 	ok := false
@@ -408,19 +407,19 @@ func downloadPanelUpdater() (string, error) {
 
 	n, err := io.Copy(file, io.LimitReader(resp.Body, maxPanelUpdaterBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("write panel updater: %w", err)
+		return "", "", fmt.Errorf("write panel updater: %w", err)
 	}
 	if n == 0 {
-		return "", fmt.Errorf("panel updater download is empty")
+		return "", "", fmt.Errorf("panel updater download is empty")
 	}
 	if n > maxPanelUpdaterBytes {
-		return "", fmt.Errorf("panel updater exceeds %d bytes", maxPanelUpdaterBytes)
+		return "", "", fmt.Errorf("panel updater exceeds %d bytes", maxPanelUpdaterBytes)
 	}
 	if err := file.Chmod(0o700); err != nil {
-		return "", err
+		return "", "", err
 	}
 	ok = true
-	return path, nil
+	return path, usedProxy, nil
 }
 
 func fetchLatestPanelVersion() (string, error) {
@@ -441,12 +440,7 @@ func fetchPanelRelease(tag string) (*service.Release, error) {
 	if tag != "" {
 		url = "https://api.github.com/repos/MaNixBlacks/x-ui/releases/tags/" + tag
 	}
-	client := (&service.SettingService{}).NewProxiedHTTPClient(10 * time.Second)
-	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
-	if reqErr != nil {
-		return nil, reqErr
-	}
-	resp, err := client.Do(req)
+	resp, _, err := (&service.SettingService{}).DoGitHubRequest(context.Background(), http.MethodGet, url, 10*time.Second)
 	if err != nil {
 		return nil, err
 	}

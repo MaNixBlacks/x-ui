@@ -41,6 +41,9 @@ func (s *InboundService) GetInboundBadgeClients(ctx context.Context, userID, inb
 			if err != nil {
 				return err
 			}
+			if settings.guid == "" {
+				settings.guid = s.panelGuid()
+			}
 		}
 		if available && q.Category == inbounddetails.Online {
 			guid := ib.OriginNodeGuid

@@ -82,8 +82,9 @@ type GeneralAction = 'import' | 'export' | 'subs' | 'resetInbounds';
 
 const subscriptionExportBatchSize = 4;
 
-// Keep the live route on the slim list until summary freshness and badge details are ready.
-export default function InboundsPage({ summaryMode = false }: { summaryMode?: boolean }) {
+// Default to server-side summaryMode so blobless 100k–200k+ inbounds render
+// accurate client & online counts without shipping all clientStats rows to the browser.
+export default function InboundsPage({ summaryMode = true }: { summaryMode?: boolean }) {
   const { t } = useTranslation();
   const { isDark, isUltra, antdThemeConfig } = useTheme();
   const { isMobile } = useMediaQuery();

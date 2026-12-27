@@ -400,6 +400,20 @@ func TestBloblessPostgresScaleBenchmark(t *testing.T) {
 
 	t.Logf("POSTGRES 50K SCALE RESULTS: create=%dms update=%dms delete=%dms save_inbound=%dms traffic_1500_active_48500_idle=%dms migrate_50k=%dms",
 		createDur.Milliseconds(), updateDur.Milliseconds(), deleteDur.Milliseconds(), saveInboundDur.Milliseconds(), trafficDur.Milliseconds(), migrateDur.Milliseconds())
+
+	// 7. Verify GetInboundSummaries at 50k blobless clients returns accurate totals/active
+	// (prevents regression where Inbounds page showed 0 clients / 0 online).
+	t6 := time.Now()
+	summaries, err := inboundSvc.GetInboundSummaries(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetInboundSummaries at 50k failed: %v", err)
+	}
+	summaryDur := time.Since(t6)
+	if len(summaries) != 1 || summaries[0].Counts.Total != totalClients || summaries[0].Counts.Active != totalClients {
+		t.Fatalf("unexpected 50k inbound summary: %+v", summaries)
+	}
+	t.Logf("POSTGRES 50K SUMMARY: total=%d active=%d summary_50k=%dms",
+		summaries[0].Counts.Total, summaries[0].Counts.Active, summaryDur.Milliseconds())
 }
 
 // TestBloblessMigrateOnNilPublishedDB reproduces `x-ui migrate` (openPanelDatabase)

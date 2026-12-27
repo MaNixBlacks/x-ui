@@ -1057,11 +1057,7 @@ func extractXrayVersionFromRelease(r Release) (string, bool) {
 func (s *ServerService) fetchXrayReleaseCatalog() ([]string, map[string]string, error) {
 	const bufferSize = 8192
 
-	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, xrayReleasesURL, nil)
-	if reqErr != nil {
-		return nil, nil, reqErr
-	}
-	resp, err := s.settingService.NewProxiedHTTPClient(10 * time.Second).Do(req)
+	resp, _, err := s.settingService.DoGitHubRequest(context.Background(), http.MethodGet, xrayReleasesURL, 10*time.Second)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1191,68 +1187,75 @@ func (s *ServerService) downloadXRay(version string) (string, error) {
 
 	fileName := fmt.Sprintf("Xray-%s-%s.zip", osName, arch)
 	url := fmt.Sprintf("%s/%s/%s", xrayDownloadURL, version, fileName)
-	client := s.settingService.NewProxiedHTTPClient(60 * time.Second)
-	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
-	if reqErr != nil {
-		return "", reqErr
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download xray: unexpected HTTP %d", resp.StatusCode)
-	}
-	if resp.ContentLength > maxXrayArchiveBytes {
-		return "", fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes)
-	}
-
-	file, err := os.CreateTemp("", "xray-*.zip")
-	if err != nil {
-		return "", err
-	}
-	path := file.Name()
-	ok := false
-	defer func() {
-		_ = file.Close()
-		if !ok {
-			_ = os.Remove(path)
+	var downloadedPath string
+	err := s.settingService.WithGitHubFallbackClient(60*time.Second, func(client *http.Client, _ string) error {
+		req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+		if reqErr != nil {
+			return NonRetryableGitHubError(reqErr)
 		}
-	}()
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			statusErr := fmt.Errorf("download xray: unexpected HTTP %d", resp.StatusCode)
+			if isRetryableGitHubStatus(resp.StatusCode) {
+				return statusErr
+			}
+			return NonRetryableGitHubError(statusErr)
+		}
+		if resp.ContentLength > maxXrayArchiveBytes {
+			return NonRetryableGitHubError(fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes))
+		}
 
-	n, err := io.Copy(file, io.LimitReader(resp.Body, maxXrayArchiveBytes+1))
+		file, err := os.CreateTemp("", "xray-*.zip")
+		if err != nil {
+			return NonRetryableGitHubError(err)
+		}
+		path := file.Name()
+		ok := false
+		defer func() {
+			_ = file.Close()
+			if !ok {
+				_ = os.Remove(path)
+			}
+		}()
+
+		n, err := io.Copy(file, io.LimitReader(resp.Body, maxXrayArchiveBytes+1))
+		if err != nil {
+			return err
+		}
+		if n > maxXrayArchiveBytes {
+			return NonRetryableGitHubError(fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes))
+		}
+
+		// Verify the archive against the SHA2-256 published in the release's .dgst
+		// sidecar before installing it. TLS protects the transport, not the artifact;
+		// a corrupted or tampered asset must not be installed and run as xray.
+		want, err := s.fetchXrayDigestSHA256(client, url+".dgst")
+		if err != nil {
+			return err
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return NonRetryableGitHubError(err)
+		}
+		hasher := sha256.New()
+		if _, err := io.Copy(hasher, file); err != nil {
+			return NonRetryableGitHubError(err)
+		}
+		if got := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(got, want) {
+			return NonRetryableGitHubError(fmt.Errorf("Xray update aborted: the downloaded archive does not match the official SHA-256 checksum, so the image is corrupted or differs from the official release. Please exit and re-download the official image, then try again (expected %s, got %s)", want, got))
+		}
+
+		ok = true
+		downloadedPath = path
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	if n > maxXrayArchiveBytes {
-		return "", fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes)
-	}
-
-	// Verify the archive against the SHA2-256 published in the release's .dgst
-	// sidecar before installing it. TLS protects the transport, not the artifact;
-	// a corrupted or tampered asset must not be installed and run as xray.
-	want, err := s.fetchXrayDigestSHA256(client, url+".dgst")
-	if err != nil {
-		return "", err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return "", err
-	}
-	if got := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(got, want) {
-		// User-facing warning: the archive's SHA-256 does not match the official
-		// release checksum, so the download is corrupted or has been tampered
-		// with. Abort the install so a bad binary is never run, and tell the user
-		// to retry/re-download rather than proceed with a mismatched image.
-		return "", fmt.Errorf("Xray update aborted: the downloaded archive does not match the official SHA-256 checksum, so the image is corrupted or differs from the official release. Please exit and re-download the official image, then try again (expected %s, got %s)", want, got)
-	}
-
-	ok = true
-	return path, nil
+	return downloadedPath, nil
 }
 
 // fetchXrayDigestSHA256 downloads the .dgst sidecar XTLS publishes next to each
@@ -2917,23 +2920,18 @@ func (s *ServerService) installGeofiles(wanted map[string]geofileEntry) (int, []
 	defer os.RemoveAll(stageDir)
 
 	ctx := context.Background()
-	client := s.settingService.NewProxiedHTTPClient(0)
-	if client.Transport == nil {
-		if transport, ok := http.DefaultTransport.(*http.Transport); ok {
-			client.Transport = transport.Clone()
-		}
-	}
-	if client.Transport != nil {
-		defer client.CloseIdleConnections()
-	}
-
 	var errorMessages []string
 	installed := 0
 	for _, repo := range repos {
 		entries := byRepo[repo]
 		slices.SortFunc(entries, func(a, b geofileEntry) int { return strings.Compare(a.FileName, b.FileName) })
 
-		staged, err := s.stageGeofileRelease(ctx, client, entries, binFolder, stageDir)
+		var staged []stagedGeofile
+		err := s.settingService.WithGitHubFallbackClient(0, func(client *http.Client, _ string) error {
+			var stageErr error
+			staged, stageErr = s.stageGeofileRelease(ctx, client, entries, binFolder, stageDir)
+			return stageErr
+		})
 		if err != nil {
 			errorMessages = append(errorMessages, err.Error())
 			continue

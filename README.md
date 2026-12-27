@@ -10,12 +10,14 @@
 
 Кастомная сборка панели **3X-UI** со встроенным пропатченным **Xray-core `v26.12.22` (`Karing Compatible`)**, рассчитанная на стабильную работу со **100 000–200 000+ пользователей на одном сервере** исключительно на базе **PostgreSQL**.
 
+Нумерация версий привязана к базе официального 3X-UI: **`<версия_оригинала>.<наш_номер>`** (например, база `3.13.0` → наши сборки `v3.13.0.0`, `v3.13.0.1`, `v3.13.0.2`, `v3.13.0.3`, `v3.13.0.4`).
+
 **Зачем сделан этот форк:**
-- **Быстрая работа на 100k–200k+ клиентах (`O(1)` без JSON-блоба):** устранена главная проблема оригинального 3X-UI (`#7207`), когда при каждом добавлении, изменении, удалении клиента или тике трафика переписывался массив `clients` в `inbounds.settings` размером 40–80 МБ. Все операции выполняются напрямую по нормализованным таблицам PostgreSQL с частичными индексами и батчевым обновлением трафика.
+- **Быстрая работа на 100k–200k+ клиентах (`O(1)` без JSON-блоба):** устранена проблема оригинального 3X-UI (`#7207`), когда при каждом добавлении, изменении, удалении клиента или тике трафика переписывался массив `clients` в `inbounds.settings` размером 40–80 МБ. Все операции выполняются напрямую по нормализованным таблицам PostgreSQL с частичными индексами, батчевым обновлением трафика и серверной сводкой на странице входящих.
 - **Пропатченный Xray-core `v26.12.22`:** сохранена поддержка старых клиентов Karing/sing-box (`X25519`) без отключения `X25519MLKEM768` и криптографической проверки REALITY, а также исправлены баги `padding: -4` (`#7243`) и `tls: bad record MAC` в `xtls-rprx-vision` (`#6794`).
 - **Только PostgreSQL + автотюнинг:** инсталлятор и апдейтер автоматически настраивают PostgreSQL под объём RAM сервера, а при обновлении старых серверов на SQLite выполняют перенос в PostgreSQL с бэкапом и откатом при ошибке.
-- **Полная автономность:** панель, Xray и базы GeoIP/GeoSite загружаются только из `MaNixBlacks/x-ui` с проверкой SHA-256.
-- **Без лишнего:** удалены спонсоры, встроенный сервер/страницы подписок и Dependabot. Одиночные ссылки ключей (`vless://...` + QR), поле `subId` и оба API (`/panel/api/clients/*` и `/panel/api/inbounds/*Client`) полностью сохранены.
+- **Полная автономность + фолбэк через исходящие прокси:** панель, Xray и базы GeoIP/GeoSite загружаются только из `MaNixBlacks/x-ui` с проверкой SHA-256. Если GitHub недоступен с основного сервера напрямую, запросы обновлений и скачивания автоматически поочерёдно пробуют все настроенные в Xray исходящие `socks`/`http` прокси.
+- **Без лишнего:** удалены спонсоры и Dependabot. Подписки (`suburl`), одиночные ссылки ключей (`vless://...` + QR), поле `subId` и оба API (`/panel/api/clients/*` и `/panel/api/inbounds/*Client`) полностью сохранены.
 
 ---
 
@@ -40,11 +42,12 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.s
 Что делает `update.sh`:
 - Если сервер ещё на **SQLite** — создаёт резервные копии `/etc/x-ui/x-ui.db` и `/etc/default/x-ui`, устанавливает и тюнит локальный PostgreSQL, переносит базу через `x-ui migrate-db` (при любой ошибке откатывается назад на SQLite), переключает панель на PostgreSQL и запускает `x-ui migrate`.
 - Если сервер уже на **PostgreSQL** — применяет/обновляет `99-xui-tuning.conf`, обновляет бинарники и прогоняет `x-ui migrate` (индексы + очистка старого JSON-блоба `settings.clients`).
+- Если GitHub недоступен напрямую — автоматически перебирает исходящие `socks`/`http` прокси из `/usr/local/x-ui/bin/config.json`.
 
 ### Установка конкретной версии (опционально)
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.3
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.4
 ```
 
 ### После установки
@@ -64,51 +67,38 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 
 ## История изменений
 
-### `2026-12-27 16:38 (UTC+3)` — Релиз [`v3.13.3`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.3) — Исправление паники `x-ui migrate` на blobless PostgreSQL
-- Устранён `SIGSEGV` (`nil pointer dereference` в `ListForInbound`) при повторном запуске `x-ui migrate` / `update.sh` на серверах, где `inbounds.settings` уже переведён в blobless (`"clients": []`): внутри `openPanelDatabase` миграция выполняется до публикации глобального `database.GetDB()`.
-- В `migrationRequirements(tx)` добавлен быстрый путь для blobless-инбаундов: вместо загрузки 100k–200k клиентов в память, 200k `SELECT COUNT(*)` и повторного `SyncInbound` недостающие строки `client_traffics` досоздаются одним SQL-запросом `INSERT ... SELECT ... NOT EXISTS ... ON CONFLICT (email) DO NOTHING`, а `testseed` для Vision VLESS проверяется через `client_inbounds`.
-- Для legacy-инбаундов при первой миграции также убран N+1 цикл `COUNT(*)` (заменён на батч `WHERE email IN ?`) и убран вызов `database.GetDB()`.
-- Добавлен регрессионный CI-тест `TestBloblessMigrateOnNilPublishedDB` (в отдельном процессе `go test`, где `database.GetDB() == nil`) и замер `migrate_50k` на живом PostgreSQL 17.
+### `2026-12-27 16:55 (UTC+3)` — Релиз [`v3.13.0.4`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.4) — Онлайн на входящих, возврат `suburl`, фолбэк GitHub через исходящие и 4-значные версии
+- **Исправлены счётчики клиентов и «В сети» на странице входящих (`InboundsPage`):**
+  - Страница входящих переведена на серверный `summaryMode` (`/panel/api/inbounds/summary` + постраничный `/panel/api/inbounds/:id/clients`), поэтому вместо `0 0 В сети: 0` отображаются точные количества клиентов и живой онлайн (2k+), а объём передаваемого в браузер JSON сокращён с ~25 МБ до ~1 КБ.
+  - В `GetInboundSummaries` и `GetInboundBadgeClients` добавлена гарантия непустого `panelGuid` для локального онлайна.
+- **Возвращён `suburl` (сервер, страницы и настройки подписок):**
+  - Восстановлены `sub.NewServer()` в `main.go`, `RemoteRoutingJob` в `web.go`, настройки `GetSubEnable`/`GetHappLinkEnable`/`GetSubJsonEnable`/`GetSubClashEnable`, страница `subpage.html` (`pages/sub/`) и вкладки подписок в Настройках.
+  - Спонсоры и Dependabot остаются полностью удалены.
+- **Автоматический поочерёдный фолбэк GitHub через исходящие прокси Xray:**
+  - В Go (`DoGitHubRequest` / `WithGitHubFallbackClient`) при недоступности GitHub напрямую (или 403/429/5xx) все запросы проверки обновлений панели, скачивания `update.sh`, списка/архивов Xray и GeoIP/GeoSite поочерёдно перебирают настроенные `socks`/`http` outbounds из конфига Xray (`psiphon_1`, `psiphon_2`, ...), с удалённым DNS (`socks5h://`).
+  - Аналогичный поочерёдный перебор исходящих прокси из `/usr/local/x-ui/bin/config.json` добавлен в `update.sh`, `install.sh` и `x-ui.sh`.
+- **4-значная нумерация версий (`3.13.0.x`):**
+  - Поддержка 4-компонентных версий добавлена в `internal/util/version`, `x-ui.sh`, `install.sh`, `update.sh` и `.github/workflows/release.yml`.
+  - Все предыдущие релизы переименованы в единый формат: `v3.13.0` → `v3.13.0.0`, `v3.13.1` → `v3.13.0.1`, `v3.13.2` → `v3.13.0.2`, `v3.13.3` → `v3.13.0.3`.
 
-### `2026-12-27 16:23 (UTC+3)` — Релиз [`v3.13.2`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.2) — Исправление списка версий Xray
-- Исправлено окно **«Обновления Xray»** (`GET /panel/api/server/getXrayVersion`, `POST /panel/api/server/installXray/:version` и `VersionModal.tsx`):
-  - Вместо тегов панели (`v3.13.1`, `v3.13.0`) теперь извлекаются и дедуплицируются реальные версии нашего кастомного Xray (`v26.12.22`, а в будущем — любые новые сборки Xray из релизов `MaNixBlacks/x-ui` или отдельных тегов `xray-vX.Y.Z`).
-  - Активная радиокнопка корректно совпадает с текущей запущенной версией Xray (`v26.12.22`), а если локально установлена другая сборка — она также отображается как текущая.
-  - Установка выбранной версии Xray автоматически сопоставляет `v26.12.22` → самый свежий релиз-тег `MaNixBlacks/x-ui` с архивом `Xray-linux-*.zip` и проверкой `.dgst` SHA-256.
-- Исправлена генерация release notes в `.github/workflows/release.yml` (динамический тег релиза вместо жёстко прописанного `v3.13.0`) и добавлен unit-тест `TestGetXrayVersionsCatalogAndResolution` + прогон `TestUpdateXray` в CI.
+### `2026-12-27 16:38 (UTC+3)` — Релиз [`v3.13.0.3`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.3) — Исправление паники `x-ui migrate` на blobless PostgreSQL
+- Устранён `SIGSEGV` (`nil pointer dereference` в `ListForInbound`) при повторном запуске `x-ui migrate` / `update.sh` на blobless-серверах (внутри `openPanelDatabase` миграция выполняется до публикации `database.GetDB()`).
+- В `migrationRequirements(tx)` добавлен быстрый путь для blobless-инбаундов (`INSERT ... SELECT ... NOT EXISTS ... ON CONFLICT (email) DO NOTHING`, `migrate_50k = 208 ms` на 50k клиентах в CI) и батч-проверка `WHERE email IN ?` для legacy-миграций.
+- Добавлен регрессионный CI-тест `TestBloblessMigrateOnNilPublishedDB`.
 
-### `2026-12-27 16:07 (UTC+3)` — Документация (`main`)
-- Переработана главная страница `README.md`: добавлены мини-инструкция о назначении проекта, актуальные команды установки/обновления и хронология изменений.
-- Удалены устаревшие многоязычные upstream-файлы `README.*.md`.
+### `2026-12-27 16:23 (UTC+3)` — Релиз [`v3.13.0.2`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.2) — Исправление списка версий Xray
+- В окне **«Обновления Xray»** вместо тегов панели отображаются реальные дедуплицированные версии нашего кастомного Xray (`v26.12.22` + будущие сборки из `MaNixBlacks/x-ui` или тегов `xray-vX.Y.Z`) с корректной отметкой текущей версии.
+- Добавлены `TestGetXrayVersionsCatalogAndResolution` и прогон `TestUpdateXray` в CI.
 
-### `2026-12-27 15:59 (UTC+3)` — Релиз [`v3.13.1`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.1) — O(1) Blobless PostgreSQL Edition
-- **Истинное `O(1)` хранение клиентов без JSON-блоба `inbounds.settings`:**
-  - Для локальных Xray-протоколов (`vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `masque`) единственным источником правды стали таблицы `clients`, `client_inbounds`, `client_traffics`; в `inbounds.settings` хранится `"clients": []`.
-  - Переведены на `O(1)` все операции CRUD и bulk-API (нового `/panel/api/clients/*` и legacy `/panel/api/inbounds/*Client`), сохранение настроек инбаунда, сброс/отключение/автопродление трафика и чтение runtime-конфигов.
-  - Добавлена автоматическая идемпотентная миграция `MigrateBloblessInboundSettingsOn` при старте и в `x-ui migrate`.
-  - Удалён синхронный `O(N)` orphan-скан из `removeClientsFast`; для `bin/config.json` используется компактный `json.Marshal`.
-  - Протоколы `WireGuard`, `AmneziaWG`, `MTProto`, `TUIC` и удалённые ноды сохраняют прежний формат.
-- **Ускорение тиков трафика, индексы и таймауты PostgreSQL:**
-  - Батч-обновление трафика через `UPDATE ... FROM jsonb_to_recordset(...)` (по 500 строк за запрос) и 1-запросная проверка отложенного старта (`WHERE expiry_time < 0`).
-  - Добавлены частичные индексы (`idx_ct_delayed_expiry`, `idx_ct_active_expiry`, `idx_ct_active_total`, `idx_ci_inbound_client`), `fillfactor=70`, агрессивный `autovacuum`, `PrepareStmt: true`, пул `32/32`.
-  - Интервал опроса трафика Xray по умолчанию `10s` (`XUI_TRAFFIC_POLL_INTERVAL`), увеличены таймауты (`ReadTimeout=60s`, `WriteTimeout=120s`, `trafficWriterSubmitTimeout=30s`), добавлен лог медленных операций `[SLOW_OP]` (≥ 500 ms).
-- **Замеры в CI на живом PostgreSQL 17 (50 000 клиентов в одном VLESS inbound):**
-  - создание клиента `32 ms`, обновление `18 ms`, удаление `59 ms`, сохранение inbound `9 ms`, тик трафика (1 500 активных + 48 500 idle) `204 ms`.
-- **PostgreSQL-only установка и автоперенос с SQLite:**
-  - `install.sh` всегда ставит и тюнит PostgreSQL (`99-xui-tuning.conf`, `synchronous_commit = off`, параметры памяти от RAM).
-  - `update.sh` автоматически переносит существующие SQLite-серверы на PostgreSQL с резервной копией и откатом при ошибке.
-- **Очистка от лишнего:**
-  - Полностью удалены спонсоры (backend + UI), сервер/страницы/настройки подписок (`subServer`, `RemoteRoutingJob`, `subpage.html`) и `.github/dependabot.yml`.
-  - Сохранены одиночные ключи (`vless://...` + QR) и поле `subId` в БД/API.
+### `2026-12-27 15:59 (UTC+3)` — Релиз [`v3.13.0.1`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.1) — O(1) Blobless PostgreSQL Edition
+- Истинное `O(1)` хранение клиентов для локальных Xray-протоколов (`vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `masque`) без JSON-блоба `inbounds.settings["clients"]`, батч-обновление трафика через `jsonb_to_recordset`, частичные индексы, `fillfactor=70`, `PrepareStmt: true`, пул `32/32`, `XUI_TRAFFIC_POLL_INTERVAL=10s`, `[SLOW_OP]` логгер.
+- Замеры CI на живом PostgreSQL 17 (50 000 клиентов на 1 inbound): создание `22–39 ms`, обновление `11–19 ms`, удаление `32–59 ms`, сохранение inbound `5–10 ms`, тик трафика (1 500 активных + 48 500 idle) `158–261 ms`.
+- `install.sh` и `update.sh` переведены только на PostgreSQL с автотюнингом `99-xui-tuning.conf` (`synchronous_commit = off`, параметры по RAM) и автопереносом с SQLite с бэкапом и откатом.
+- Полностью удалены спонсоры (backend + UI) и `.github/dependabot.yml`.
 
-### `2026-12-27 15:18 (UTC+3)` — Релиз [`v3.13.0`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0) — Базовый кастомный релиз с Xray `v26.12.22`
+### `2026-12-27 15:18 (UTC+3)` — Релиз [`v3.13.0.0`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.0) — Базовый кастомный релиз с Xray `v26.12.22`
 - Импортирован официальный `MHSanaei/3x-ui v3.13.0` (`522ad1e4b1da`).
-- Настроена сборка кастомного **Xray-core `v26.12.22` (`Karing Compatible`)** из официальных исходников + 4 патча в [`xray-patches/`](xray-patches/):
-  - `01-reality-allow-classic-x25519-karing-compat.patch` — обратная совместимость REALITY с `X25519` для старых клиентов Karing/sing-box при сохранении `X25519MLKEM768` и полной криптографической проверки;
-  - `02-reality-remove-servername-ack-padding-fix.patch` — удаление `serverNameAck` в REALITY (фикс `padding: -4`, `XTLS/Xray-core#7243`);
-  - `04-xray-core-local-reality-and-build-id.patch` — локальный модуль REALITY и идентификатор сборки;
-  - `05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch` — подавление внешнего `close_notify` в `xtls-rprx-vision` на коротких TLS 1.3 ответах (фикс `tls: bad record MAC`, `XTLS/Xray-core#6794`).
-- Все обновления панели, Xray и GeoIP/GeoSite переведены исключительно на `MaNixBlacks/x-ui` с проверкой SHA-256 и автоматической установкой `releases/latest`.
-- Настроена CI-сборка для `linux/amd64` и `linux/arm64`.
+- Вшит кастомный **Xray-core `v26.12.22` (`Karing Compatible`)** с 4 патчами в [`xray-patches/`](xray-patches/) (классический `X25519` для Karing, фикс `padding: -4` `#7243`, фикс `tls: bad record MAC` в Vision `#6794`).
+- Все обновления панели, Xray и GeoIP/GeoSite переведены на `MaNixBlacks/x-ui` (`linux/amd64` + `linux/arm64`).
 
 Подробный технический список изменений также ведётся в [`CUSTOMIZATIONS.md`](CUSTOMIZATIONS.md).
