@@ -1081,6 +1081,32 @@ ensure_postgres_and_migrate_sqlite() {
     echo -e "${green}Panel switched to PostgreSQL (${env_file}).${plain}"
 }
 
+run_xui_migrate() {
+    local attempt out rc=0 pg_port=""
+    for ((attempt = 1; attempt <= 12; attempt++)); do
+        if out=$("${xui_folder}/x-ui" migrate 2>&1); then
+            [[ -n "$out" ]] && printf '%s\n' "$out"
+            return 0
+        fi
+        rc=$?
+        if grep -qiE 'SQLSTATE 55P03|database is busy|could not obtain lock' <<< "$out"; then
+            echo -e "${yellow}Database lock busy (PostgreSQL autovacuum/analyze after bulk copy); retrying x-ui migrate (${attempt}/12)...${plain}" >&2
+            if (( attempt >= 2 )) && [[ "${XUI_DB_TYPE:-}" == "postgres" ]] && command -v psql > /dev/null 2>&1; then
+                pg_port=$(pg_detect_port)
+                sudo -u postgres psql -p "${pg_port}" -tAc \
+                    "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = 'xui' AND backend_type = 'autovacuum worker';" \
+                    > /dev/null 2>&1 || true
+            fi
+            sleep 3
+            continue
+        fi
+        [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+        return "$rc"
+    done
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    return "$rc"
+}
+
 install_base() {
     echo -e "${green}Updating and install dependency packages...${plain}"
     case "${release}" in
@@ -1675,7 +1701,7 @@ update_x-ui() {
 
     # Finish the schema/data migrations (including partial indexes & blobless strip) before start.
     echo -e "${green}Migrating database...${plain}"
-    if ! "${xui_folder}/x-ui" migrate; then
+    if ! run_xui_migrate; then
         if [[ $release == "alpine" ]]; then
             rm -f "${xui_rc_temp}"
         fi

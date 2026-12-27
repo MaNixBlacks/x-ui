@@ -2508,6 +2508,32 @@ ensure_postgres_for_existing_install() {
     echo -e "${green}Panel switched to PostgreSQL (${env_file}).${plain}"
 }
 
+run_xui_migrate() {
+    local attempt out rc=0 pg_port=""
+    for ((attempt = 1; attempt <= 12; attempt++)); do
+        if out=$("${xui_folder}/x-ui" migrate 2>&1); then
+            [[ -n "$out" ]] && printf '%s\n' "$out"
+            return 0
+        fi
+        rc=$?
+        if grep -qiE 'SQLSTATE 55P03|database is busy|could not obtain lock' <<< "$out"; then
+            echo -e "${yellow}Database lock busy (PostgreSQL autovacuum/analyze after bulk copy); retrying x-ui migrate (${attempt}/12)...${plain}" >&2
+            if (( attempt >= 2 )) && [[ "${XUI_DB_TYPE:-}" == "postgres" ]] && command -v psql > /dev/null 2>&1; then
+                pg_port=$(pg_detect_port)
+                sudo -u postgres psql -p "${pg_port}" -tAc \
+                    "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = 'xui' AND backend_type = 'autovacuum worker';" \
+                    > /dev/null 2>&1 || true
+            fi
+            sleep 3
+            continue
+        fi
+        [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+        return "$rc"
+    done
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    return "$rc"
+}
+
 config_after_install() {
     local settings existing_webBasePath
     if ! settings=$("${xui_folder}/x-ui" setting -show) ||
@@ -3551,7 +3577,14 @@ install_x-ui() {
         echo -e "${red}ERROR: The panel could not be restricted to 127.0.0.1; stopping installation.${plain}" >&2
         exit 1
     }
-    if ! "${xui_folder}/x-ui" migrate; then
+    if ! run_xui_migrate; then
+        if [[ "${xui_was_running:-false}" == "true" ]]; then
+            if [[ "$release" == "alpine" ]]; then
+                rc-service x-ui start > /dev/null 2>&1 || true
+            else
+                systemctl start x-ui > /dev/null 2>&1 || true
+            fi
+        fi
         echo -e "${red}ERROR: Database migration failed; stopping installation.${plain}" >&2
         exit 1
     fi
