@@ -1,241 +1,101 @@
-[English](/README.md) | [فارسی](/README.fa_IR.md) | [العربية](/README.ar_EG.md) | [中文](/README.zh_CN.md) | [Español](/README.es_ES.md) | [Русский](/README.ru_RU.md) | [Türkçe](/README.tr_TR.md)
+# X-UI (`MaNixBlacks/x-ui`)
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./media/3x-ui-dark.png">
-    <img alt="3x-ui" src="./media/3x-ui-light.png">
-  </picture>
+<p>
+  <a href="https://github.com/MaNixBlacks/x-ui/releases/latest"><img src="https://img.shields.io/github/v/release/MaNixBlacks/x-ui" alt="Release"></a>
+  <a href="https://github.com/MaNixBlacks/x-ui/actions"><img src="https://img.shields.io/github/actions/workflow/status/MaNixBlacks/x-ui/release.yml" alt="Build"></a>
+  <a href="https://www.gnu.org/licenses/gpl-3.0.en.html"><img src="https://img.shields.io/badge/license-GPL%20V3-blue.svg" alt="License"></a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/MaNixBlacks/x-ui/releases"><img src="https://img.shields.io/github/v/release/MaNixBlacks/x-ui" alt="Release"></a>
-  <a href="https://github.com/MaNixBlacks/x-ui/actions"><img src="https://img.shields.io/github/actions/workflow/status/MaNixBlacks/x-ui/release.yml.svg" alt="Build"></a>
-  <a href="#"><img src="https://img.shields.io/github/go-mod/go-version/MaNixBlacks/x-ui.svg" alt="GO Version"></a>
-  <a href="https://github.com/MaNixBlacks/x-ui/releases/latest"><img src="https://img.shields.io/github/downloads/MaNixBlacks/x-ui/total.svg" alt="Downloads"></a>
-  <a href="https://www.gnu.org/licenses/gpl-3.0.en.html"><img src="https://img.shields.io/badge/license-GPL%20V3-blue.svg?longCache=true" alt="License"></a>
-</p>
+## О проекте и зачем он нужен
 
-**X-UI (Custom 3X-UI v3.13.0 + Xray-core v26.12.22 Karing Compatible)** — custom build of [3X-UI](https://github.com/MHSanaei/3x-ui) `v3.13.0` with a patched [Xray-core v26.12.22](xray-patches/) bundled and all updates (panel, Xray binary, GeoIP/GeoSite databases) served exclusively from **`MaNixBlacks/x-ui`**.
+Кастомная сборка панели **3X-UI** со встроенным пропатченным **Xray-core `v26.12.22` (`Karing Compatible`)**, рассчитанная на стабильную работу со **100 000–200 000+ пользователей на одном сервере** исключительно на базе **PostgreSQL**.
 
-### Customizations over upstream 3X-UI v3.13.0
+**Зачем сделан этот форк:**
+- **Быстрая работа на 100k–200k+ клиентах (`O(1)` без JSON-блоба):** устранена главная проблема оригинального 3X-UI (`#7207`), когда при каждом добавлении, изменении, удалении клиента или тике трафика переписывался массив `clients` в `inbounds.settings` размером 40–80 МБ. Все операции выполняются напрямую по нормализованным таблицам PostgreSQL с частичными индексами и батчевым обновлением трафика.
+- **Пропатченный Xray-core `v26.12.22`:** сохранена поддержка старых клиентов Karing/sing-box (`X25519`) без отключения `X25519MLKEM768` и криптографической проверки REALITY, а также исправлены баги `padding: -4` (`#7243`) и `tls: bad record MAC` в `xtls-rprx-vision` (`#6794`).
+- **Только PostgreSQL + автотюнинг:** инсталлятор и апдейтер автоматически настраивают PostgreSQL под объём RAM сервера, а при обновлении старых серверов на SQLite выполняют перенос в PostgreSQL с бэкапом и откатом при ошибке.
+- **Полная автономность:** панель, Xray и базы GeoIP/GeoSite загружаются только из `MaNixBlacks/x-ui` с проверкой SHA-256.
+- **Без лишнего:** удалены спонсоры, встроенный сервер/страницы подписок и Dependabot. Одиночные ссылки ключей (`vless://...` + QR), поле `subId` и оба API (`/panel/api/clients/*` и `/panel/api/inbounds/*Client`) полностью сохранены.
 
-- **Bundled Xray-core v26.12.22 Karing Compatible (`cb0b20e-karing-compat`)** built from official sources + [`xray-patches/`](xray-patches/) in GitHub Actions:
-  - REALITY classic `X25519` backward compatibility for Karing / sing-box (while preserving `X25519MLKEM768` and full REALITY cryptographic verification)
-  - REALITY `serverNameAck` fix for `padding: -4` (`XTLS/Xray-core#7243`)
-  - XTLS Vision short-response outer `close_notify` suppression fix (`XTLS/Xray-core#6794`)
-- **Self-contained repository:** panel installer/updater, Xray updates, and GeoIP/GeoSite (`geoip.dat`, `geosite.dat`, `*_RU.dat`, `*_IR.dat`) all download exclusively from `MaNixBlacks/x-ui` with SHA-256 verification.
-- **No external sponsor fetches:** remote sponsor banner requests are disabled.
-- **Supported release architectures:** `linux/amd64`, `linux/arm64`.
+---
 
-> [!IMPORTANT]
-> This project is intended for personal use only. Please do not use it for illegal purposes or in a production environment.
+## Установка и обновление
 
-## Features
+Поддерживаемые архитектуры: **`linux/amd64`**, **`linux/arm64`**.
 
-- **Multi-protocol inbounds** — VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG, TUIC v5, Hysteria2, MTProto, HTTP, SOCKS (Mixed), Dokodemo-door / Tunnel, and TUN.
-- **Modern transports & security** — TCP (Raw), mKCP, WebSocket, gRPC, HTTPUpgrade, and XHTTP, secured with TLS, XTLS, and REALITY.
-- **AmneziaWG built in** — DPI-resistant WireGuard runs inside the panel on a userspace network stack, with no kernel module, DKMS, or extra packages to install.
-- **Native TUIC v5 server** — In-process Go QUIC server with Xray routing and per-client traffic accounting; BBR and New Reno are available server-side. CUBIC is preserved in the client profile but currently falls back to New Reno on the server.
-- **MTProto proxies** — per-client FakeTLS secrets, ad-tags, and quotas, applied live without dropping existing connections.
-- **Fallbacks** — serve multiple protocols on a single port (e.g. VLESS and Trojan on 443) using Xray's fallback support.
-- **Per-client management** — traffic quotas, expiry dates, IP limits with trusted-address exemptions, HWID device limits, scheduled renewal cycles, live online status, and one-click share links, QR codes, and subscriptions.
-- **Traffic statistics** — per inbound, per client, and per outbound, with reset controls.
-- **Multi-node support** — manage and scale across multiple servers from a single panel, including cloning inbounds onto other nodes.
-- **Outbound & routing** — WARP, NordVPN, PIA, custom routing rules, load balancers with balancer-to-balancer fallback, and outbound proxy chaining. Bundled geosite and geoip categories are browsable straight from the rule editor.
-- **Built-in subscription server** — raw, JSON, and Clash output, auto-selected from the client's User-Agent, plus [custom page templates](docs/custom-subscription-templates.md).
-- **Telegram and Discord bots** for remote monitoring and management.
-- **RESTful API** with scoped, optionally expiring tokens and an in-panel API reference.
-- **Installable panel (PWA)** — pin 3X-UI to a desktop or phone home screen.
-- **Flexible storage** — SQLite (default) or PostgreSQL.
-- **14 UI languages** with dark and light themes.
-- **Fail2ban integration** for enforcing per-client IP limits.
-
-## Screenshots
-
-<details>
-<summary>Click to expand</summary>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./media/01-overview-dark.png">
-  <img alt="Overview" src="./media/01-overview-light.png">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./media/02-add-inbound-dark.png">
-  <img alt="Inbounds" src="./media/02-add-inbound-light.png">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./media/03-add-client-dark.png">
-  <img alt="Add client" src="./media/03-add-client-light.png">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./media/05-add-nodes-dark.png">
-  <img alt="Configs" src="./media/05-add-nodes-light.png">
-</picture>
-
-</details>
-
-## Quick Start
-
-Install latest release:
+### Чистая установка (всегда последняя версия + PostgreSQL)
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh)
 ```
 
-To install a specific version from `MaNixBlacks/x-ui`, append its tag (e.g. `v3.13.0`):
+Установщик автоматически скачает последний релиз, проверит контрольную сумму SHA-256, установит и настроит локальный PostgreSQL (или подключится к внешнему, если задан `XUI_DB_DSN`), применит тюнинг `/etc/postgresql/*/main/conf.d/99-xui-tuning.conf` и сгенерирует данные для входа.
 
-```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0
-```
-
-Update existing installation to latest release:
+### Обновление существующего сервера (всегда до последней версии)
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
 ```
 
-During installation a random username, password, and access path are generated. After installation, run `x-ui` to open the management menu, where you can start/stop the service, view or reset your login credentials, manage SSL certificates, and more.
+Что делает `update.sh`:
+- Если сервер ещё на **SQLite** — создаёт резервные копии `/etc/x-ui/x-ui.db` и `/etc/default/x-ui`, устанавливает и тюнит локальный PostgreSQL, переносит базу через `x-ui migrate-db` (при любой ошибке откатывается назад на SQLite), переключает панель на PostgreSQL и запускает `x-ui migrate`.
+- Если сервер уже на **PostgreSQL** — применяет/обновляет `99-xui-tuning.conf`, обновляет бинарники и прогоняет `x-ui migrate` (индексы + очистка старого JSON-блоба `settings.clients`).
 
-Every release asset is published with a `.sha256` sum next to it. Both `install.sh` and the updater verify the archive against that sum and abort on a mismatch.
-
-For full documentation — installation, configuration, operations, and the complete API reference — visit **[docs.sanaei.dev](https://docs.sanaei.dev)**.
-
-### Unattended install
-
-The installer also runs **non-interactively** for cloud-init.
-Set `XUI_NONINTERACTIVE=1` (or pipe with no TTY) and it installs end-to-end with
-zero prompts, generating random credentials and writing them to
-`/etc/x-ui/install-result.env`. See [`deploy/`](deploy/) for:
-
-- [Cloud-init user-data](deploy/cloud-init/) — unattended install on any cloud (Hetzner/AWS/DO/Vultr/GCP/Azure/Oracle)
-- [Hetzner Cloud notes](deploy/marketplace/hetzner/) — cloud-init deployment on Hetzner
-
-## Supported Platforms
-
-**Operating systems:** Ubuntu, Debian, Armbian, Fedora, CentOS, RHEL, AlmaLinux, Rocky Linux, Oracle Linux, Amazon Linux, Virtuozzo, Arch, Manjaro, Parch, openSUSE (Tumbleweed / Leap), Alpine, and Windows.
-
-**Architectures:** `amd64` · `arm64` (aarch64).
-
-## Database Options
-
-3X-UI supports two backends, chosen during the install:
-
-- **SQLite** (default) — a single file at `/etc/x-ui/x-ui.db`. Zero setup, ideal for small and medium deployments.
-- **PostgreSQL** — recommended for high client counts or multi-node setups. The installer can install PostgreSQL locally for you, or accept a DSN to an existing server.
-
-At runtime the backend is selected via environment variables (the installer writes these to `/etc/default/x-ui` for you):
-
-```
-XUI_DB_TYPE=postgres
-XUI_DB_DSN=postgres://xui:password@127.0.0.1:5432/xui?sslmode=disable
-```
-
-### Migrating an existing SQLite install to PostgreSQL
+### Установка конкретной версии (опционально)
 
 ```bash
-x-ui migrate-db --dsn "postgres://xui:password@127.0.0.1:5432/xui?sslmode=disable"
-# then set XUI_DB_TYPE and XUI_DB_DSN in /etc/default/x-ui and restart:
-systemctl restart x-ui
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.1
 ```
 
-The source SQLite file is left untouched; remove it manually once you have verified the new backend.
+### После установки
 
-### Docker
+- Меню управления в консоли: `x-ui`
+- Проверка встроенного Xray: `/usr/local/x-ui/bin/xray-linux-amd64 version` → `Xray 26.12.22 (Xray-core v26.12.22 Karing Compatible)`
+- Основные параметры в `/etc/default/x-ui`:
 
-The default `docker compose up -d` keeps using SQLite. To run with the bundled PostgreSQL service, uncomment the two `XUI_DB_*` env lines in `docker-compose.yml` and start with the profile:
-
-```bash
-docker compose --profile postgres up -d
-```
-
-The image bundles Fail2ban (enabled by default) to enforce per-client **IP limits**. Fail2ban bans offenders with `iptables`, which requires the `NET_ADMIN` capability. `docker-compose.yml` already grants it via `cap_add`; if you start the container with `docker run` instead, add the capabilities yourself, otherwise bans are logged but never applied:
-
-```bash
-docker run -d --cap-add=NET_ADMIN --cap-add=NET_RAW ... ghcr.io/mhsanaei/3x-ui
-```
-
-## Environment Variables
-
-| Variable | Description | Default |
+| Переменная | По умолчанию | Назначение |
 | --- | --- | --- |
-| `XUI_DB_TYPE` | Database backend: `sqlite` or `postgres` | `sqlite` |
-| `XUI_DB_DSN` | PostgreSQL connection string (when `XUI_DB_TYPE=postgres`) | — |
-| `XUI_DB_FOLDER` | Directory for the SQLite database file | `/etc/x-ui` |
-| `XUI_DB_MAX_OPEN_CONNS` | Maximum open connections (PostgreSQL pool) | — |
-| `XUI_DB_MAX_IDLE_CONNS` | Maximum idle connections (PostgreSQL pool) | — |
-| `XUI_INIT_WEB_BASE_PATH` | The initial URI path for the web panel | `/` |
-| `XUI_ENABLE_FAIL2BAN` | Enable Fail2ban-based IP-limit enforcement | `true` |
-| `XUI_LOG_LEVEL` | Log verbosity (`debug`, `info`, `warning`, `error`) | `info` |
-| `XUI_DEBUG` | Enable debug mode | `false` |
-| `XUI_TUNNEL_HEALTH_MONITOR` | Enable the tunnel health monitor (probes a URL and restarts xray after repeated failures; a restart drops all clients) | `false` |
-| `XUI_TUNNEL_HEALTH_PROXY` | Proxy the probe is sent through; point it at a local xray inbound so the probe tests the tunnel (e.g. `socks5://127.0.0.1:1080`). Empty means the probe only checks host connectivity | — |
-| `XUI_TUNNEL_HEALTH_URL` | URL probed for tunnel health | `https://www.cloudflare.com/cdn-cgi/trace` |
-| `XUI_TUNNEL_HEALTH_INTERVAL` | Interval between probes | `30s` |
-| `XUI_TUNNEL_HEALTH_TIMEOUT` | Per-probe timeout | `10s` |
-| `XUI_TUNNEL_HEALTH_FAILURES` | Consecutive failures before a restart is triggered | `3` |
-| `XUI_TUNNEL_HEALTH_COOLDOWN` | Minimum delay between consecutive restarts | `5m` |
-| `NODE_TOKEN_ENCRYPTION` | Encryption at rest for node API tokens: `off`, `migration`, or `required` (note: no `XUI_` prefix) | `off` |
-| `XUI_NODE_TOKEN_KEY_FILE` | JSON keyring (mode `0600`) holding the active key id and its base64 32-byte keys | `/etc/x-ui/node_token_key.json` |
-| `XUI_NODE_TOKEN_KEY` | A single base64 32-byte key, used only when the key file cannot be loaded | — |
+| `XUI_DB_TYPE` | `postgres` | Драйвер БД (используется только PostgreSQL) |
+| `XUI_DB_DSN` | *(авто)* | Строка подключения к локальному или внешнему PostgreSQL |
+| `XUI_DB_MAX_OPEN_CONNS` / `XUI_DB_MAX_IDLE_CONNS` | `32` / `32` | Размер пула соединений PostgreSQL |
+| `XUI_TRAFFIC_POLL_INTERVAL` | `10s` | Интервал опроса трафика Xray gRPC (`5s`..`10m`) |
 
-The complete list is on the [environment variables reference](https://docs.sanaei.dev/docs/reference/env-vars).
+---
 
-## Supported Languages
+## История изменений
 
-The panel UI is available in 14 languages:
+### `2026-12-27 16:07 (UTC+3)` — Документация (`main`)
+- Переработана главная страница `README.md`: добавлены мини-инструкция о назначении проекта, актуальные команды установки/обновления и хронология изменений.
+- Удалены устаревшие многоязычные upstream-файлы `README.*.md`.
 
-English · فارسی · العربية · 中文（简体） · 中文（繁體） · Español · Русский · Українська · Türkçe · Tiếng Việt · 日本語 · Bahasa Indonesia · Português (Brasil) · Slovenčina
+### `2026-12-27 15:59 (UTC+3)` — Релиз [`v3.13.1`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.1) — O(1) Blobless PostgreSQL Edition
+- **Истинное `O(1)` хранение клиентов без JSON-блоба `inbounds.settings`:**
+  - Для локальных Xray-протоколов (`vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `masque`) единственным источником правды стали таблицы `clients`, `client_inbounds`, `client_traffics`; в `inbounds.settings` хранится `"clients": []`.
+  - Переведены на `O(1)` все операции CRUD и bulk-API (нового `/panel/api/clients/*` и legacy `/panel/api/inbounds/*Client`), сохранение настроек инбаунда, сброс/отключение/автопродление трафика и чтение runtime-конфигов.
+  - Добавлена автоматическая идемпотентная миграция `MigrateBloblessInboundSettingsOn` при старте и в `x-ui migrate`.
+  - Удалён синхронный `O(N)` orphan-скан из `removeClientsFast`; для `bin/config.json` используется компактный `json.Marshal`.
+  - Протоколы `WireGuard`, `AmneziaWG`, `MTProto`, `TUIC` и удалённые ноды сохраняют прежний формат.
+- **Ускорение тиков трафика, индексы и таймауты PostgreSQL:**
+  - Батч-обновление трафика через `UPDATE ... FROM jsonb_to_recordset(...)` (по 500 строк за запрос) и 1-запросная проверка отложенного старта (`WHERE expiry_time < 0`).
+  - Добавлены частичные индексы (`idx_ct_delayed_expiry`, `idx_ct_active_expiry`, `idx_ct_active_total`, `idx_ci_inbound_client`), `fillfactor=70`, агрессивный `autovacuum`, `PrepareStmt: true`, пул `32/32`.
+  - Интервал опроса трафика Xray по умолчанию `10s` (`XUI_TRAFFIC_POLL_INTERVAL`), увеличены таймауты (`ReadTimeout=60s`, `WriteTimeout=120s`, `trafficWriterSubmitTimeout=30s`), добавлен лог медленных операций `[SLOW_OP]` (≥ 500 ms).
+- **Замеры в CI на живом PostgreSQL 17 (50 000 клиентов в одном VLESS inbound):**
+  - создание клиента `32 ms`, обновление `18 ms`, удаление `59 ms`, сохранение inbound `9 ms`, тик трафика (1 500 активных + 48 500 idle) `204 ms`.
+- **PostgreSQL-only установка и автоперенос с SQLite:**
+  - `install.sh` всегда ставит и тюнит PostgreSQL (`99-xui-tuning.conf`, `synchronous_commit = off`, параметры памяти от RAM).
+  - `update.sh` автоматически переносит существующие SQLite-серверы на PostgreSQL с резервной копией и откатом при ошибке.
+- **Очистка от лишнего:**
+  - Полностью удалены спонсоры (backend + UI), сервер/страницы/настройки подписок (`subServer`, `RemoteRoutingJob`, `subpage.html`) и `.github/dependabot.yml`.
+  - Сохранены одиночные ключи (`vless://...` + QR) и поле `subId` в БД/API.
 
-## Contributing
+### `2026-12-27 15:18 (UTC+3)` — Релиз [`v3.13.0`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0) — Базовый кастомный релиз с Xray `v26.12.22`
+- Импортирован официальный `MHSanaei/3x-ui v3.13.0` (`522ad1e4b1da`).
+- Настроена сборка кастомного **Xray-core `v26.12.22` (`Karing Compatible`)** из официальных исходников + 4 патча в [`xray-patches/`](xray-patches/):
+  - `01-reality-allow-classic-x25519-karing-compat.patch` — обратная совместимость REALITY с `X25519` для старых клиентов Karing/sing-box при сохранении `X25519MLKEM768` и полной криптографической проверки;
+  - `02-reality-remove-servername-ack-padding-fix.patch` — удаление `serverNameAck` в REALITY (фикс `padding: -4`, `XTLS/Xray-core#7243`);
+  - `04-xray-core-local-reality-and-build-id.patch` — локальный модуль REALITY и идентификатор сборки;
+  - `05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch` — подавление внешнего `close_notify` в `xtls-rprx-vision` на коротких TLS 1.3 ответах (фикс `tls: bad record MAC`, `XTLS/Xray-core#6794`).
+- Все обновления панели, Xray и GeoIP/GeoSite переведены исключительно на `MaNixBlacks/x-ui` с проверкой SHA-256 и автоматической установкой `releases/latest`.
+- Настроена CI-сборка для `linux/amd64` и `linux/arm64`.
 
-Contributions are welcome. Please read the [Contributing Guide](/CONTRIBUTING.md) before opening an issue or pull request.
-
-## A Special Thanks to
-
-- [alireza0](https://github.com/alireza0/)
-
-## Acknowledgment
-
-- [Iran v2ray rules](https://github.com/FDeghy/Iran-v2ray-rules) (License: **GPL-3.0**): _Enhanced v2ray/xray and v2ray/xray-clients routing rules with built-in Iranian domains and a focus on security and adblocking._
-- [Russia v2ray rules](https://github.com/runetfreedom/russia-v2ray-rules-dat) (License: **GPL-3.0**): _This repository contains automatically updated V2Ray routing rules based on data on blocked domains and addresses in Russia._
-
-## Community Tools
-
-Tools and integrations built by the community around 3x-ui.
-
-- [terraform-provider-3x-ui](https://github.com/batonogov/terraform-provider-threexui) (License: **MIT**): _Manage inbounds, clients, panel settings, and Xray configuration as code with Terraform / OpenTofu._
-- [3X-UI Manager](https://github.com/yukh975/3X-UI-Manager) (License: **MIT**): _Native Android client for 3x-ui — dashboard, inbounds, clients with QR sharing, nodes and multi-panel management. Available on F-Droid._
-- [3x-ui-exporter](https://github.com/nike38rus/3x-ui-exporter) (License: **MIT**): _Lightweight Prometheus exporter and Grafana dashboard for 3x-ui and Xray Core — real-time traffic throughput, active clients, open sockets, balancers, and latency health._
-- [xui-rs](https://github.com/LineGM/xui-rs) (License: **Unlicense**): _Typed async Rust SDK for managing clients and inbounds, with support for WebSocket events._
-
-## Support project
-
-**If this project is helpful to you, you may wish to give it a**:star2:
-
-<a href="https://www.buymeacoffee.com/MHSanaei" target="_blank">
-<img src="./media/default-yellow.png" alt="Buy Me A Coffee" style="height: 70px !important;width: 277px !important;" >
-</a>
-
-</br>
-<a href="https://nowpayments.io/donation/hsanaei" target="_blank" rel="noreferrer noopener">
-   <img src="./media/donation-button-black.svg" alt="Crypto donation button by NOWPayments">
-</a>
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=mhsanaei%2F3x-ui&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=mhsanaei/3x-ui&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=mhsanaei/3x-ui&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=mhsanaei/3x-ui&type=date&legend=top-left" />
- </picture>
-</a>
-
-<p align="center">
- <a href="https://www.star-history.com/mhsanaei/3x-ui">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=MHSanaei/3x-ui&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=MHSanaei/3x-ui&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=MHSanaei/3x-ui&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=MHSanaei/3x-ui&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=MHSanaei/3x-ui&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=MHSanaei/3x-ui&type=trending" /></picture>
- </a>
-</p>
+Подробный технический список изменений также ведётся в [`CUSTOMIZATIONS.md`](CUSTOMIZATIONS.md).
