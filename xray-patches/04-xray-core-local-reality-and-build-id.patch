@@ -1,0 +1,25 @@
+diff --git a/core/core.go b/core/core.go
+index 6cf50ea..a3e0692 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -24,8 +24,8 @@ const (
+ )
+ 
+ var (
+-	build    = "Custom"
+-	codename = "Xray, Penetrates Everything."
++	build    = "cb0b20e-karing-compat"
++	codename = "Xray-core v26.12.22 Karing Compatible"
+ 	intro    = "A unified platform for anti-censorship."
+ )
+ 
+diff --git a/go.mod b/go.mod
+index 75418e9..15631e9 100644
+--- a/go.mod
++++ b/go.mod
+@@ -81,3 +81,5 @@ tool (
+ 	google.golang.org/protobuf/cmd/protoc-gen-go
+ 	gotest.tools/gotestsum
+ )
++
++replace github.com/xtls/reality => ../REALITY

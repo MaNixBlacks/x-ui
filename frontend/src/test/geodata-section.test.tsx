@@ -7,11 +7,11 @@ import { HttpUtil, Msg } from '@/utils';
 
 const STANDARD_SOURCES = [
   {
-    url: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat',
+    url: 'https://github.com/MaNixBlacks/x-ui/releases/latest/download/geoip.dat',
     file: 'geoip.dat',
   },
   {
-    url: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat',
+    url: 'https://github.com/MaNixBlacks/x-ui/releases/latest/download/geosite.dat',
     file: 'geosite.dat',
   },
   {

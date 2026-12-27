@@ -996,8 +996,8 @@ const (
 
 // Tests point these at a local server that stands in for GitHub.
 var (
-	xrayReleasesURL = "https://api.github.com/repos/XTLS/Xray-core/releases"
-	xrayDownloadURL = "https://github.com/XTLS/Xray-core/releases/download"
+	xrayReleasesURL = "https://api.github.com/repos/MaNixBlacks/x-ui/releases"
+	xrayDownloadURL = "https://github.com/MaNixBlacks/x-ui/releases/download"
 )
 
 func (s *ServerService) GetXrayVersions() ([]string, error) {
@@ -1045,13 +1045,13 @@ func (s *ServerService) GetXrayVersions() ([]string, error) {
 		}
 
 		major, err1 := strconv.Atoi(tagParts[0])
-		minor, err2 := strconv.Atoi(tagParts[1])
-		patch, err3 := strconv.Atoi(tagParts[2])
+		_, err2 := strconv.Atoi(tagParts[1])
+		_, err3 := strconv.Atoi(tagParts[2])
 		if err1 != nil || err2 != nil || err3 != nil {
 			continue
 		}
 
-		if major > 26 || (major == 26 && minor > 6) || (major == 26 && minor == 6 && patch >= 27) {
+		if major >= 3 {
 			versions = append(versions, release.TagName)
 		}
 	}
@@ -2734,12 +2734,12 @@ type geofileEntry struct {
 }
 
 var geofileAllowlist = map[string]geofileEntry{
-	"geoip.dat":      {"https://github.com/Loyalsoldier/v2ray-rules-dat", "geoip.dat", "geoip.dat"},
-	"geosite.dat":    {"https://github.com/Loyalsoldier/v2ray-rules-dat", "geosite.dat", "geosite.dat"},
-	"geoip_IR.dat":   {"https://github.com/FDeghy/Iran-v2ray-rules", "geoip.dat", "geoip_IR.dat"},
-	"geosite_IR.dat": {"https://github.com/FDeghy/Iran-v2ray-rules", "geosite.dat", "geosite_IR.dat"},
-	"geoip_RU.dat":   {"https://github.com/runetfreedom/russia-v2ray-rules-dat", "geoip.dat", "geoip_RU.dat"},
-	"geosite_RU.dat": {"https://github.com/runetfreedom/russia-v2ray-rules-dat", "geosite.dat", "geosite_RU.dat"},
+	"geoip.dat":      {"https://github.com/MaNixBlacks/x-ui", "geoip.dat", "geoip.dat"},
+	"geosite.dat":    {"https://github.com/MaNixBlacks/x-ui", "geosite.dat", "geosite.dat"},
+	"geoip_IR.dat":   {"https://github.com/MaNixBlacks/x-ui", "geoip_IR.dat", "geoip_IR.dat"},
+	"geosite_IR.dat": {"https://github.com/MaNixBlacks/x-ui", "geosite_IR.dat", "geosite_IR.dat"},
+	"geoip_RU.dat":   {"https://github.com/MaNixBlacks/x-ui", "geoip_RU.dat", "geoip_RU.dat"},
+	"geosite_RU.dat": {"https://github.com/MaNixBlacks/x-ui", "geosite_RU.dat", "geosite_RU.dat"},
 }
 
 // GeodataSource identifies a file Xray downloads through its geodata configuration.

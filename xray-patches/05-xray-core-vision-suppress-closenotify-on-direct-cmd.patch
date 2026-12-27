@@ -1,0 +1,23 @@
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index cb5314d..065a468 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -376,6 +376,10 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 				if isComplete {
+ 					if w.trafficState.EnableXtls {
+ 						*switchToDirectCopy = true
++						// Suppress outer close_notify immediately when CommandPaddingDirect is emitted,
++						// so short responses that reach EOF before a second WriteMultiBuffer cannot leak
++						// an outer 24-byte close_notify record into the peer's raw direct-copy reader.
++						SuppressOuterCloseNotify(w.conn)
+ 					}
+ 					var command byte = CommandPaddingContinue
+ 					if i == len(mb)-1 {
+@@ -398,6 +402,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 					command = CommandPaddingEnd
+ 					if w.trafficState.EnableXtls {
+ 						command = CommandPaddingDirect
++						SuppressOuterCloseNotify(w.conn)
+ 					}
+ 				}
+ 				mb[i] = XtlsPadding(b, command, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)

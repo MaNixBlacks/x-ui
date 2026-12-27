@@ -1,0 +1,17 @@
+diff --git a/handshake_server_tls13.go b/handshake_server_tls13.go
+index f72c422..a511bd6 100644
+--- a/handshake_server_tls13.go
++++ b/handshake_server_tls13.go
+@@ -897,9 +897,9 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
+ 		encryptedExtensions.earlyData = hs.earlyData
+ 	}
+ 
+-	if !hs.c.didResume && hs.clientHello.serverName != "" {
+-		encryptedExtensions.serverNameAck = true
+-	}
++	// [REALITY] SECTION: omit serverNameAck to keep EncryptedExtensions aligned with empty-EE targets (XTLS/Xray-core#7243)
++	// Do not set encryptedExtensions.serverNameAck = true, which adds 4 bytes and causes padding: -4.
++	// [REALITY] SECTION END
+ 
+ 	// If client sent ECH extension, but we didn't accept it,
+ 	// send retry configs, if available.

@@ -502,12 +502,12 @@ func TestUpdateGeofileRejectsNameOutsideAllowlist(t *testing.T) {
 
 func TestStandardGeodataSources(t *testing.T) {
 	want := []GeodataSource{
-		{URL: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat", File: "geoip.dat"},
-		{URL: "https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/geoip.dat", File: "geoip_IR.dat"},
-		{URL: "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat", File: "geoip_RU.dat"},
-		{URL: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat", File: "geosite.dat"},
-		{URL: "https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/geosite.dat", File: "geosite_IR.dat"},
-		{URL: "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat", File: "geosite_RU.dat"},
+		{URL: "https://github.com/MaNixBlacks/x-ui/releases/latest/download/geoip.dat", File: "geoip.dat"},
+		{URL: "https://github.com/MaNixBlacks/x-ui/releases/latest/download/geoip_IR.dat", File: "geoip_IR.dat"},
+		{URL: "https://github.com/MaNixBlacks/x-ui/releases/latest/download/geoip_RU.dat", File: "geoip_RU.dat"},
+		{URL: "https://github.com/MaNixBlacks/x-ui/releases/latest/download/geosite.dat", File: "geosite.dat"},
+		{URL: "https://github.com/MaNixBlacks/x-ui/releases/latest/download/geosite_IR.dat", File: "geosite_IR.dat"},
+		{URL: "https://github.com/MaNixBlacks/x-ui/releases/latest/download/geosite_RU.dat", File: "geosite_RU.dat"},
 	}
 
 	got := StandardGeodataSources()
