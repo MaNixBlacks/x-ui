@@ -972,9 +972,19 @@ install_postgres_local_for_update() {
     sudo -u postgres psql -p "${pg_port}" -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
         | grep -q 1 \
         || sudo -u postgres psql -p "${pg_port}" -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
-    sudo -u postgres psql -p "${pg_port}" -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
-        | grep -q 1 \
-        || sudo -u postgres psql -p "${pg_port}" -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
+    local db_created=0
+    for ((i = 0; i < 5; i++)); do
+        if sudo -u postgres psql -p "${pg_port}" -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null | grep -q 1; then
+            db_created=1
+            break
+        fi
+        if sudo -u postgres psql -p "${pg_port}" -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\" TEMPLATE template0;" >&2; then
+            db_created=1
+            break
+        fi
+        sleep 2
+    done
+    (( db_created == 1 )) || return 1
     sudo -u postgres psql -p "${pg_port}" -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
     pg_ensure_hba_password_auth "${pg_db}" || true
