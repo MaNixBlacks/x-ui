@@ -89,8 +89,6 @@ var defaultValueMap = map[string]string{
 	"ipLimitAllowlist":            "",
 	"clientIpTrackingEnable":      "false",
 	"xrayDnsCacheEnable":          "true",
-	"xrayLowLogEnable":            "true",
-	"xrayFastSniffingEnable":      "true",
 	"pageSize":                    "25",
 	"expireDiff":                  "0",
 	"trafficDiff":                 "0",
@@ -1595,14 +1593,6 @@ func (s *SettingService) SetClientIpTrackingEnable(value bool) error {
 
 func (s *SettingService) GetXrayDnsCacheEnable() (bool, error) {
 	return s.getBool("xrayDnsCacheEnable")
-}
-
-func (s *SettingService) GetXrayLowLogEnable() (bool, error) {
-	return s.getBool("xrayLowLogEnable")
-}
-
-func (s *SettingService) GetXrayFastSniffingEnable() (bool, error) {
-	return s.getBool("xrayFastSniffingEnable")
 }
 
 // GetIpLimitEnable reports whether the IP-limit feature is available. Always

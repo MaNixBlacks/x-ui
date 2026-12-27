@@ -1,0 +1,634 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index b15de52..3d6117c 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/app/dns/types"
+@@ -33,8 +34,9 @@ type nativeReader interface {
+ 
+ type cachedReader struct {
+ 	sync.Mutex
+-	reader buf.TimeoutReader
+-	cache  buf.MultiBuffer
++	hasCache atomic.Bool
++	reader   buf.TimeoutReader
++	cache    buf.MultiBuffer
+ }
+ 
+ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+@@ -46,6 +48,9 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+ 	if !mb.IsEmpty() {
+ 		r.cache, _ = buf.MergeMulti(r.cache, mb)
+ 	}
++	if r.cache != nil && !r.cache.IsEmpty() {
++		r.hasCache.Store(true)
++	}
+ 	b.Clear()
+ 	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
+ 	n := r.cache.Copy(rawBytes)
+@@ -61,25 +66,29 @@ func (r *cachedReader) readInternal() buf.MultiBuffer {
+ 	if r.cache != nil && !r.cache.IsEmpty() {
+ 		mb := r.cache
+ 		r.cache = nil
++		r.hasCache.Store(false)
+ 		return mb
+ 	}
++	r.hasCache.Store(false)
+ 
+ 	return nil
+ }
+ 
+ func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+-	mb := r.readInternal()
+-	if mb != nil {
+-		return mb, nil
++	if r.hasCache.Load() {
++		if mb := r.readInternal(); mb != nil {
++			return mb, nil
++		}
+ 	}
+ 
+ 	return r.reader.ReadMultiBuffer()
+ }
+ 
+ func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
+-	mb := r.readInternal()
+-	if mb != nil {
+-		return mb, nil
++	if r.hasCache.Load() {
++		if mb := r.readInternal(); mb != nil {
++			return mb, nil
++		}
+ 	}
+ 
+ 	return r.reader.ReadMultiBufferTimeout(timeout)
+@@ -90,6 +99,7 @@ func (r *cachedReader) Interrupt() {
+ 	if r.cache != nil {
+ 		r.cache = buf.ReleaseMulti(r.cache)
+ 	}
++	r.hasCache.Store(false)
+ 	r.Unlock()
+ 	common.Interrupt(r.reader)
+ }
+@@ -463,19 +473,21 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+ 	}
+ 
+ 	ob.Tag = handler.Tag()
+-	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
+-		if tag := handler.Tag(); tag != "" {
+-			if inTag == "" {
+-				accessMessage.Detour = tag
+-			} else if isPickRoute == 1 {
+-				accessMessage.Detour = inTag + " ==> " + tag
+-			} else if isPickRoute == 2 {
+-				accessMessage.Detour = inTag + " -> " + tag
+-			} else {
+-				accessMessage.Detour = inTag + " >> " + tag
++	if log.HasAccessLogger() {
++		if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
++			if tag := handler.Tag(); tag != "" {
++				if inTag == "" {
++					accessMessage.Detour = tag
++				} else if isPickRoute == 1 {
++					accessMessage.Detour = inTag + " ==> " + tag
++				} else if isPickRoute == 2 {
++					accessMessage.Detour = inTag + " -> " + tag
++				} else {
++					accessMessage.Detour = inTag + " >> " + tag
++				}
+ 			}
++			log.Record(accessMessage)
+ 		}
+-		log.Record(accessMessage)
+ 	}
+ 
+ 	handler.Dispatch(ctx, link)
+diff --git a/app/dispatcher/sniffer.go b/app/dispatcher/sniffer.go
+index 5367dab..db26e7b 100644
+--- a/app/dispatcher/sniffer.go
++++ b/app/dispatcher/sniffer.go
+@@ -34,28 +34,31 @@ type Sniffer struct {
+ 	sniffer []protocolSnifferWithMetadata
+ }
+ 
++var defaultSniffers = []protocolSnifferWithMetadata{
++	{func(c context.Context, b []byte) (SniffResult, error) { return http.SniffHTTP(b, c) }, false, net.Network_TCP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return tls.SniffTLS(b) }, false, net.Network_TCP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffBittorrent(b) }, false, net.Network_TCP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return quic.SniffQUIC(b) }, false, net.Network_UDP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUTP(b) }, false, net.Network_UDP},
++}
++
+ func NewSniffer(fakeDNS dns.FakeDNSEngine) *Sniffer {
+-	ret := &Sniffer{
+-		sniffer: []protocolSnifferWithMetadata{
+-			{func(c context.Context, b []byte) (SniffResult, error) { return http.SniffHTTP(b, c) }, false, net.Network_TCP},
+-			{func(c context.Context, b []byte) (SniffResult, error) { return tls.SniffTLS(b) }, false, net.Network_TCP},
+-			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffBittorrent(b) }, false, net.Network_TCP},
+-			{func(c context.Context, b []byte) (SniffResult, error) { return quic.SniffQUIC(b) }, false, net.Network_UDP},
+-			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUTP(b) }, false, net.Network_UDP},
+-		},
+-	}
+-	if fakeDNS != nil {
+-		combined := newFakeDNSThenOthers(fakeDNS, ret.sniffer)
+-		ret.sniffer = append([]protocolSnifferWithMetadata{combined}, ret.sniffer...)
+-		ret.sniffer = append(ret.sniffer, newFakeDNSSniffer(fakeDNS))
++	if fakeDNS == nil {
++		return &Sniffer{sniffer: defaultSniffers}
+ 	}
+-	return ret
++	base := make([]protocolSnifferWithMetadata, 0, len(defaultSniffers)+2)
++	combined := newFakeDNSThenOthers(fakeDNS, defaultSniffers)
++	base = append(base, combined)
++	base = append(base, defaultSniffers...)
++	base = append(base, newFakeDNSSniffer(fakeDNS))
++	return &Sniffer{sniffer: base}
+ }
+ 
+ var errUnknownContent = errors.New("unknown content")
+ 
+ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network) (SniffResult, error) {
+-	var pendingSniffer []protocolSnifferWithMetadata
++	var pendingBuf [8]protocolSnifferWithMetadata
++	pendingSniffer := pendingBuf[:0]
+ 	for _, si := range s.sniffer {
+ 		protocolSniffer := si.protocolSniffer
+ 		if si.metadataSniffer || si.network != network {
+@@ -76,7 +79,9 @@ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network)
+ 	}
+ 
+ 	if len(pendingSniffer) > 0 {
+-		s.sniffer = pendingSniffer
++		next := make([]protocolSnifferWithMetadata, len(pendingSniffer))
++		copy(next, pendingSniffer)
++		s.sniffer = next
+ 		return nil, common.ErrNoClue
+ 	}
+ 
+diff --git a/app/log/log.go b/app/log/log.go
+index 2a5545a..df1e4d5 100644
+--- a/app/log/log.go
++++ b/app/log/log.go
+@@ -7,18 +7,31 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ )
+ 
++type logState struct {
++	active        bool
++	dns           bool
++	mask4         int
++	mask6         int
++	maskAddress   string
++	errorLogLevel log.Severity
++	accessLogger  log.Handler
++	errorLogger   log.Handler
++}
++
+ // Instance is a log.Handler that handles logs.
+ type Instance struct {
+ 	sync.RWMutex
+ 	config       *Config
+ 	accessLogger log.Handler
+ 	errorLogger  log.Handler
++	state        atomic.Pointer[logState]
+ 	active       bool
+ 	dns          bool
+ 	mask4        int
+@@ -89,6 +102,16 @@ func (g *Instance) startInternal() error {
+ 	if err := g.initErrorLogger(); err != nil {
+ 		return errors.New("failed to initialize error logger").Base(err)
+ 	}
++	g.state.Store(&logState{
++		active:        true,
++		dns:           g.dns,
++		mask4:         g.mask4,
++		mask6:         g.mask6,
++		maskAddress:   g.config.MaskAddress,
++		errorLogLevel: g.config.ErrorLogLevel,
++		accessLogger:  g.accessLogger,
++		errorLogger:   g.errorLogger,
++	})
+ 
+ 	return nil
+ }
+@@ -98,38 +121,58 @@ func (g *Instance) Start() error {
+ 	return g.startInternal()
+ }
+ 
++// HasAccessLogger reports whether an access logger is currently active.
++func (g *Instance) HasAccessLogger() bool {
++	st := g.state.Load()
++	return st != nil && st.active && st.accessLogger != nil
++}
++
+ // Handle implements log.Handler.
+ func (g *Instance) Handle(msg log.Message) {
+-	g.RLock()
+-	defer g.RUnlock()
+-
+-	if !g.active {
++	st := g.state.Load()
++	if st == nil || !st.active {
+ 		return
+ 	}
+ 
+-	var Msg log.Message
+-	if g.config.MaskAddress != "" {
+-		Msg = &MaskedMsgWrapper{
+-			Message: msg,
+-			Mask4:   g.mask4,
+-			Mask6:   g.mask6,
+-		}
+-	} else {
+-		Msg = msg
+-	}
+-
+ 	switch msg := msg.(type) {
+ 	case *log.AccessMessage:
+-		if g.accessLogger != nil {
+-			g.accessLogger.Handle(Msg)
++		if st.accessLogger == nil {
++			return
++		}
++		if st.maskAddress != "" {
++			st.accessLogger.Handle(&MaskedMsgWrapper{
++				Message: msg,
++				Mask4:   st.mask4,
++				Mask6:   st.mask6,
++			})
++		} else {
++			st.accessLogger.Handle(msg)
+ 		}
+ 	case *log.DNSLog:
+-		if g.dns && g.accessLogger != nil {
+-			g.accessLogger.Handle(Msg)
++		if !st.dns || st.accessLogger == nil {
++			return
++		}
++		if st.maskAddress != "" {
++			st.accessLogger.Handle(&MaskedMsgWrapper{
++				Message: msg,
++				Mask4:   st.mask4,
++				Mask6:   st.mask6,
++			})
++		} else {
++			st.accessLogger.Handle(msg)
+ 		}
+ 	case *log.GeneralMessage:
+-		if g.errorLogger != nil && msg.Severity <= g.config.ErrorLogLevel {
+-			g.errorLogger.Handle(Msg)
++		if st.errorLogger == nil || msg.Severity > st.errorLogLevel {
++			return
++		}
++		if st.maskAddress != "" {
++			st.errorLogger.Handle(&MaskedMsgWrapper{
++				Message: msg,
++				Mask4:   st.mask4,
++				Mask6:   st.mask6,
++			})
++		} else {
++			st.errorLogger.Handle(msg)
+ 		}
+ 	default:
+ 		// Swallow
+@@ -152,6 +195,10 @@ func (g *Instance) Close() error {
+ 	}
+ 
+ 	g.active = false
++	g.state.Store(&logState{
++		active:        false,
++		errorLogLevel: g.config.ErrorLogLevel,
++	})
+ 
+ 	common.Close(g.accessLogger)
+ 	g.accessLogger = nil
+diff --git a/common/log/log.go b/common/log/log.go
+index 9759df2..d4431eb 100644
+--- a/common/log/log.go
++++ b/common/log/log.go
+@@ -39,6 +39,19 @@ type SeverityLogger interface {
+ 	Severity() Severity
+ }
+ 
++type AccessLoggerState interface {
++	HasAccessLogger() bool
++}
++
++func HasAccessLogger() bool {
++	if h := logHandler.Load(); h != nil {
++		if al, ok := (*h).(AccessLoggerState); ok {
++			return al.HasAccessLogger()
++		}
++	}
++	return true
++}
++
+ func GetSeverity() Severity {
+ 	if h := logHandler.Load(); h != nil {
+ 		if sh, ok := (*h).(SeverityLogger); ok {
+diff --git a/common/signal/timer.go b/common/signal/timer.go
+index ffc26fc..9940b5f 100644
+--- a/common/signal/timer.go
++++ b/common/signal/timer.go
+@@ -16,7 +16,7 @@ type ActivityUpdater interface {
+ 
+ type ActivityTimer struct {
+ 	mu        sync.RWMutex
+-	updated   chan struct{}
++	updated   atomic.Bool
+ 	checkTask *task.Periodic
+ 	onTimeout func()
+ 	consumed  atomic.Bool
+@@ -24,16 +24,13 @@ type ActivityTimer struct {
+ }
+ 
+ func (t *ActivityTimer) Update() {
+-	select {
+-	case t.updated <- struct{}{}:
+-	default:
++	if !t.updated.Load() {
++		t.updated.Store(true)
+ 	}
+ }
+ 
+ func (t *ActivityTimer) check() error {
+-	select {
+-	case <-t.updated:
+-	default:
++	if !t.updated.Swap(false) {
+ 		t.finish()
+ 	}
+ 	return nil
+@@ -70,17 +67,13 @@ func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
+ 		Execute:  t.check,
+ 	}
+ 	common.CloseIfExists(t.checkTask)
+-	select {
+-	case <-t.updated:
+-	default:
+-	}
++	t.updated.Store(false)
+ 	t.checkTask = newCheckTask
+ 	common.Must(newCheckTask.Start())
+ }
+ 
+ func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) *ActivityTimer {
+ 	timer := &ActivityTimer{
+-		updated:   make(chan struct{}, 1),
+ 		onTimeout: cancel,
+ 	}
+ 	timer.SetTimeout(timeout)
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index 065a468..771c47b 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -8,9 +8,8 @@ package proxy
+ import (
+ 	"bytes"
+ 	"context"
+-	"crypto/rand"
+ 	"io"
+-	"math/big"
++	randv2 "math/rand/v2"
+ 	"runtime"
+ 	"strconv"
+ 	"time"
+@@ -20,6 +19,7 @@ import (
+ 	"github.com/xtls/xray-core/app/stats"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/session"
+@@ -430,8 +430,13 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ // record), how many bytes of the last record are still to come (-1 if mb is not
+ // TLS records or ends inside a record header) and the type of that record.
+ func tlsRecordEnd(mb buf.MultiBuffer, skip int32, typ byte) (end int32, remaining int32, lastType byte) {
+-	b := make([]byte, mb.Len())
+-	mb.Copy(b)
++	var b []byte
++	if len(mb) == 1 {
++		b = mb[0].Bytes()
++	} else {
++		b = make([]byte, mb.Len())
++		mb.Copy(b)
++	}
+ 	i := int(skip)
+ 	handshake := skip > 0 && typ == 0x16
+ 	if skip > 0 && typ == 0x17 && i <= len(b) {
+@@ -470,6 +475,7 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
+ 		return buffer
+ 	}
+ 	mb2 := make(buf.MultiBuffer, 0, len(buffer)+needReshape)
++	debugLog := log.GetSeverity() >= log.Severity_Debug
+ 	toPrint := ""
+ 	for i, buffer1 := range buffer {
+ 		if buffer1.Len() >= buf.Size-21 {
+@@ -481,15 +487,21 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
+ 			buffer2.Write(buffer1.BytesFrom(index))
+ 			buffer1.Resize(0, index)
+ 			mb2 = append(mb2, buffer1, buffer2)
+-			toPrint += " " + strconv.Itoa(int(buffer1.Len())) + " " + strconv.Itoa(int(buffer2.Len()))
++			if debugLog {
++				toPrint += " " + strconv.Itoa(int(buffer1.Len())) + " " + strconv.Itoa(int(buffer2.Len()))
++			}
+ 		} else {
+ 			mb2 = append(mb2, buffer1)
+-			toPrint += " " + strconv.Itoa(int(buffer1.Len()))
++			if debugLog {
++				toPrint += " " + strconv.Itoa(int(buffer1.Len()))
++			}
+ 		}
+ 		buffer[i] = nil
+ 	}
+ 	buffer = buffer[:0]
+-	errors.LogDebug(ctx, "ReshapeMultiBuffer ", toPrint)
++	if debugLog {
++		errors.LogDebug(ctx, "ReshapeMultiBuffer ", toPrint)
++	}
+ 	return mb2
+ }
+ 
+@@ -501,17 +513,14 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
+ 		contentLen = b.Len()
+ 	}
+ 	if contentLen < int32(testseed[0]) && longPadding {
+-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[1])))
+-		if err != nil {
+-			errors.LogDebugInner(ctx, err, "failed to generate padding")
++		if testseed[1] > 0 {
++			paddingLen = int32(randv2.IntN(int(testseed[1])))
+ 		}
+-		paddingLen = int32(l.Int64()) + int32(testseed[2]) - contentLen
++		paddingLen += int32(testseed[2]) - contentLen
+ 	} else {
+-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[3])))
+-		if err != nil {
+-			errors.LogDebugInner(ctx, err, "failed to generate padding")
++		if testseed[3] > 0 {
++			paddingLen = int32(randv2.IntN(int(testseed[3])))
+ 		}
+-		paddingLen = int32(l.Int64())
+ 	}
+ 	if paddingLen > buf.Size-21-contentLen {
+ 		paddingLen = buf.Size - 21 - contentLen
+@@ -776,16 +785,20 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
+ 			}
+ 			// splice in chunks so stats move during the transfer, not only when it ends.
+ 			// net.TCPConn.ReadFrom still splices through an *io.LimitedReader.
++			lr := io.LimitedReader{R: readerConn}
+ 			for {
+-				w, err := tc.ReadFrom(&io.LimitedReader{R: readerConn, N: maxSpliceSize})
+-				if readCounter != nil {
+-					readCounter.Add(w) // outbound stats
+-				}
+-				if writeCounter != nil {
+-					writeCounter.Add(w) // inbound stats
+-				}
+-				if statWriter != nil {
+-					statWriter.Counter.Add(w) // user stats
++				lr.N = maxSpliceSize
++				w, err := tc.ReadFrom(&lr)
++				if w > 0 {
++					if readCounter != nil {
++						readCounter.Add(w) // outbound stats
++					}
++					if writeCounter != nil {
++						writeCounter.Add(w) // inbound stats
++					}
++					if statWriter != nil {
++						statWriter.Counter.Add(w) // user stats
++					}
+ 				}
+ 				if err != nil && errors.Cause(err) != io.EOF {
+ 					return err
+diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
+index 2a1cf27..a09dde4 100644
+--- a/proxy/vless/inbound/inbound.go
++++ b/proxy/vless/inbound/inbound.go
+@@ -158,14 +158,14 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
+ 	return handler, nil
+ }
+ 
+-func isMuxAndNotXUDP(request *protocol.RequestHeader, first *buf.Buffer) bool {
++func isMuxAndNotXUDP(request *protocol.RequestHeader, mb buf.MultiBuffer) bool {
+ 	if request.Command != protocol.RequestCommandMux {
+ 		return false
+ 	}
+-	if first.Len() < 7 {
++	if len(mb) == 0 || mb[0].Len() < 7 {
+ 		return true
+ 	}
+-	firstBytes := first.Bytes()
++	firstBytes := mb[0].Bytes()
+ 	return !(firstBytes[2] == 0 && // ID high
+ 		firstBytes[3] == 0 && // ID low
+ 		firstBytes[6] == 2) // Network type: UDP
+@@ -315,10 +315,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 		return errors.New("unable to set read deadline").Base(err)
+ 	}
+ 
+-	first := buf.FromBytes(make([]byte, buf.Size))
+-	first.Clear()
++	first := buf.New()
+ 	firstLen, errR := first.ReadFrom(connection)
+ 	if errR != nil {
++		first.Release()
+ 		return errR
+ 	}
+ 	errors.LogInfo(ctx, "firstLen = ", firstLen)
+@@ -327,6 +327,12 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 		Reader: buf.NewReader(connection),
+ 		Buffer: buf.MultiBuffer{first},
+ 	}
++	readerOwned := true
++	defer func() {
++		if readerOwned {
++			reader.Buffer = buf.ReleaseMulti(reader.Buffer)
++		}
++	}()
+ 
+ 	var userSentID []byte // not MemoryAccount.ID
+ 	var request *protocol.RequestHeader
+@@ -536,6 +542,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 				return nil
+ 			}
+ 
++			readerOwned = false
+ 			if err := task.Run(ctx, task.OnSuccess(postRequest, task.Close(serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
+ 				common.Interrupt(serverReader)
+ 				common.Interrupt(serverWriter)
+@@ -621,7 +628,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 		}
+ 	case "":
+ 		inbound.CanSpliceCopy = 3
+-		if account.Flow == vless.XRV && (request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, first)) {
++		if account.Flow == vless.XRV && (request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, reader.Buffer)) {
+ 			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
+ 		}
+ 	default:
+@@ -629,18 +636,21 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 	}
+ 
+ 	if request.Command != protocol.RequestCommandMux {
+-		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
+-			From:   connection.RemoteAddr(),
+-			To:     request.Destination(),
+-			Status: log.AccessAccepted,
+-			Reason: "",
+-			Email:  request.User.Email,
+-		})
++		if log.HasAccessLogger() {
++			ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
++				From:   connection.RemoteAddr(),
++				To:     request.Destination(),
++				Status: log.AccessAccepted,
++				Reason: "",
++				Email:  request.User.Email,
++			})
++		}
+ 	} else if account.Flow == vless.XRV {
+ 		ctx = session.ContextWithAllowedNetwork(ctx, net.Network_UDP)
+ 	}
+ 
+ 	trafficState := proxy.NewTrafficState(userSentID)
++	readerOwned = false
+ 	clientReader := encoding.DecodeBodyAddons(reader, request, requestAddons)
+ 	if requestAddons.Flow == vless.XRV {
+ 		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, connection, input, rawInput, nil)
+diff --git a/transport/internet/stat/connection.go b/transport/internet/stat/connection.go
+index e3d5b84..c8bcd89 100644
+--- a/transport/internet/stat/connection.go
++++ b/transport/internet/stat/connection.go
+@@ -18,7 +18,7 @@ type CounterConnection struct {
+ 
+ func (c *CounterConnection) Read(b []byte) (int, error) {
+ 	nBytes, err := c.Connection.Read(b)
+-	if c.ReadCounter != nil {
++	if nBytes > 0 && c.ReadCounter != nil {
+ 		c.ReadCounter.Add(int64(nBytes))
+ 	}
+ 
+@@ -27,7 +27,7 @@ func (c *CounterConnection) Read(b []byte) (int, error) {
+ 
+ func (c *CounterConnection) Write(b []byte) (int, error) {
+ 	nBytes, err := c.Connection.Write(b)
+-	if c.WriteCounter != nil {
++	if nBytes > 0 && c.WriteCounter != nil {
+ 		c.WriteCounter.Add(int64(nBytes))
+ 	}
+ 	return nBytes, err

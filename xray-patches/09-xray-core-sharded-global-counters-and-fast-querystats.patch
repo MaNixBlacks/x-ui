@@ -1,0 +1,245 @@
+diff --git a/app/stats/command/command.go b/app/stats/command/command.go
+index d727af5..49ea60a 100644
+--- a/app/stats/command/command.go
++++ b/app/stats/command/command.go
+@@ -163,16 +163,28 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
+ 
+ func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest) (*QueryStatsResponse, error) {
+ 	response := &QueryStatsResponse{}
++	total := s.stats.CounterCount()
++	if total == 0 {
++		return response, nil
++	}
++	pattern := request.Pattern
++	est := total
++	if pattern == "inbound>>>" || pattern == "outbound>>>" {
++		est = 16
++	}
++	// Allocate Stat structs contiguously so polling 200k-400k counters produces
++	// 2 heap allocations instead of 200k-400k individual &Stat{} allocations.
++	backing := make([]Stat, 0, est)
+ 
+ 	s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
+-		if strings.Contains(name, request.Pattern) {
++		if pattern == "" || strings.Contains(name, pattern) {
+ 			var value int64
+ 			if request.Reset_ {
+ 				value = c.Set(0)
+ 			} else {
+ 				value = c.Value()
+ 			}
+-			response.Stat = append(response.Stat, &Stat{
++			backing = append(backing, Stat{
+ 				Name:  name,
+ 				Value: value,
+ 			})
+@@ -180,6 +192,13 @@ func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest
+ 		return true
+ 	})
+ 
++	if len(backing) > 0 {
++		response.Stat = make([]*Stat, len(backing))
++		for i := range backing {
++			response.Stat[i] = &backing[i]
++		}
++	}
++
+ 	return response, nil
+ }
+ 
+diff --git a/app/stats/counter.go b/app/stats/counter.go
+index 5cc5847..bd4db3b 100644
+--- a/app/stats/counter.go
++++ b/app/stats/counter.go
+@@ -1,6 +1,10 @@
+ package stats
+ 
+-import "sync/atomic"
++import (
++	"strings"
++	"sync"
++	"sync/atomic"
++)
+ 
+ // Counter is an implementation of stats.Counter.
+ type counterImpl struct {
+@@ -21,3 +25,70 @@ func (c *counterImpl) Set(newValue int64) int64 {
+ func (c *counterImpl) Add(delta int64) int64 {
+ 	return atomic.AddInt64(&c.value, delta)
+ }
++
++const counterShardCount = 128
++
++type counterShard struct {
++	v atomic.Int64
++	_ [56]byte // isolate each shard onto its own 64-byte cache line
++}
++
++// shardedCounterImpl avoids cross-NUMA cache-line bouncing on hot global
++// inbound/outbound counters updated concurrently from every CPU core.
++type shardedCounterImpl struct {
++	shards [counterShardCount]counterShard
++	next   atomic.Uint64
++	pool   sync.Pool
++}
++
++func newShardedCounter() *shardedCounterImpl {
++	c := &shardedCounterImpl{}
++	c.pool.New = func() any {
++		idx := (c.next.Add(1) - 1) & (counterShardCount - 1)
++		return &c.shards[idx]
++	}
++	return c
++}
++
++func useShardedCounter(name string) bool {
++	return strings.HasPrefix(name, "inbound>>>") || strings.HasPrefix(name, "outbound>>>")
++}
++
++func newCounterForName(name string) Counter {
++	if useShardedCounter(name) {
++		return newShardedCounter()
++	}
++	return new(counterImpl)
++}
++
++// Value implements stats.Counter.
++func (c *shardedCounterImpl) Value() int64 {
++	var total int64
++	for i := range c.shards {
++		total += c.shards[i].v.Load()
++	}
++	return total
++}
++
++// Set implements stats.Counter.
++func (c *shardedCounterImpl) Set(newValue int64) int64 {
++	var prev int64
++	for i := range c.shards {
++		prev += c.shards[i].v.Swap(0)
++	}
++	if newValue != 0 {
++		c.shards[0].v.Add(newValue)
++	}
++	return prev
++}
++
++// Add implements stats.Counter.
++func (c *shardedCounterImpl) Add(delta int64) int64 {
++	if delta == 0 {
++		return c.Value()
++	}
++	s := c.pool.Get().(*counterShard)
++	v := s.v.Add(delta)
++	c.pool.Put(s)
++	return v
++}
+diff --git a/app/stats/counter_test.go b/app/stats/counter_test.go
+index 637149b..0b5a2e2 100644
+--- a/app/stats/counter_test.go
++++ b/app/stats/counter_test.go
+@@ -2,6 +2,7 @@ package stats_test
+ 
+ import (
+ 	"context"
++	"sync"
+ 	"testing"
+ 
+ 	. "github.com/xtls/xray-core/app/stats"
+@@ -26,3 +27,41 @@ func TestStatsCounter(t *testing.T) {
+ 		t.Fatal("unexpected Value() return: ", v, ", wanted ", 0)
+ 	}
+ }
++
++func TestShardedGlobalCounterConcurrency(t *testing.T) {
++	m, err := NewManager(context.Background(), &Config{})
++	common.Must(err)
++	c, err := m.GetOrRegisterCounter("inbound>>>main>>>traffic>>>downlink")
++	common.Must(err)
++
++	const workers = 32
++	const iters = 1000
++	var wg sync.WaitGroup
++	wg.Add(workers)
++	for range workers {
++		go func() {
++			defer wg.Done()
++			for range iters {
++				c.Add(13)
++			}
++		}()
++	}
++	wg.Wait()
++
++	want := int64(workers * iters * 13)
++	if got := c.Value(); got != want {
++		t.Fatalf("Value() = %d, want %d", got, want)
++	}
++	if prev := c.Set(0); prev != want {
++		t.Fatalf("Set(0) = %d, want %d", prev, want)
++	}
++	if got := c.Value(); got != 0 {
++		t.Fatalf("after reset Value() = %d, want 0", got)
++	}
++	if prev := c.Set(42); prev != 0 {
++		t.Fatalf("Set(42) prev = %d, want 0", prev)
++	}
++	if got := c.Value(); got != 42 {
++		t.Fatalf("after Set(42) Value() = %d, want 42", got)
++	}
++}
+diff --git a/app/stats/manager.go b/app/stats/manager.go
+index 035dfa3..366254c 100644
+--- a/app/stats/manager.go
++++ b/app/stats/manager.go
+@@ -19,7 +19,7 @@ type userStatsEntry struct {
+ // Instance manages statistics. Its zero value has statistics disabled.
+ type Instance struct {
+ 	access     sync.RWMutex
+-	counters   map[string]*counterImpl
++	counters   map[string]Counter
+ 	onlineMaps map[string]*onlineMapImpl
+ 	channels   map[string]*ChannelImpl
+ 	userCache  sync.Map // email -> *userStatsEntry (lock-free hot path for connections)
+@@ -29,7 +29,7 @@ type Instance struct {
+ // NewManager creates an instance of Statistics Manager.
+ func NewManager(ctx context.Context, config *Config) (*Instance, error) {
+ 	m := &Instance{
+-		counters:   make(map[string]*counterImpl),
++		counters:   make(map[string]Counter),
+ 		onlineMaps: make(map[string]*onlineMapImpl),
+ 		channels:   make(map[string]*ChannelImpl),
+ 	}
+@@ -48,7 +48,7 @@ func (m *Instance) RegisterCounter(name string) (Counter, error) {
+ 		return nil, errors.New("counterImpl ", name, " already registered.")
+ 	}
+ 	errors.LogDebug(context.Background(), "create new counter ", name)
+-	c := new(counterImpl)
++	c := newCounterForName(name)
+ 	m.counters[name] = c
+ 	return c, nil
+ }
+@@ -71,7 +71,7 @@ func (m *Instance) GetOrRegisterCounter(name string) (Counter, error) {
+ 		return c, nil
+ 	}
+ 	errors.LogDebug(context.Background(), "create new counter ", name)
+-	c := new(counterImpl)
++	c := newCounterForName(name)
+ 	m.counters[name] = c
+ 	return c, nil
+ }
+@@ -171,6 +171,14 @@ func (m *Instance) GetCounter(name string) Counter {
+ 	return nil
+ }
+ 
++// CounterCount returns the current number of registered counters.
++func (m *Instance) CounterCount() int {
++	m.access.RLock()
++	n := len(m.counters)
++	m.access.RUnlock()
++	return n
++}
++
+ // VisitCounters calls visitor function on all managed counters.
+ func (m *Instance) VisitCounters(visitor func(string, Counter) bool) {
+ 	m.access.RLock()

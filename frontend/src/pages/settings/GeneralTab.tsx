@@ -393,40 +393,6 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
 
               <SettingListItem
                 paddings="small"
-                title={t('pages.settings.xrayLowLogEnable')}
-                badge={
-                  <DefaultSettingTag
-                    settingKey="xrayLowLogEnable"
-                    value={allSetting.xrayLowLogEnable}
-                  />
-                }
-                description={t('pages.settings.xrayLowLogEnableDesc')}
-              >
-                <Switch
-                  checked={allSetting.xrayLowLogEnable}
-                  onChange={(v) => updateSetting({ xrayLowLogEnable: v })}
-                />
-              </SettingListItem>
-
-              <SettingListItem
-                paddings="small"
-                title={t('pages.settings.xrayFastSniffingEnable')}
-                badge={
-                  <DefaultSettingTag
-                    settingKey="xrayFastSniffingEnable"
-                    value={allSetting.xrayFastSniffingEnable}
-                  />
-                }
-                description={t('pages.settings.xrayFastSniffingEnableDesc')}
-              >
-                <Switch
-                  checked={allSetting.xrayFastSniffingEnable}
-                  onChange={(v) => updateSetting({ xrayFastSniffingEnable: v })}
-                />
-              </SettingListItem>
-
-              <SettingListItem
-                paddings="small"
                 title={t('pages.settings.panelOutbound')}
                 description={t('pages.settings.panelOutboundDesc')}
               >

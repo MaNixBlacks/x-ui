@@ -138,8 +138,6 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 	oldTwoFactor, twoFactorErr := a.settingService.GetTwoFactorEnable()
 	oldPanelOutbound, _ := a.settingService.GetPanelOutbound()
 	oldXrayDnsCache, _ := a.settingService.GetXrayDnsCacheEnable()
-	oldXrayLowLog, _ := a.settingService.GetXrayLowLogEnable()
-	oldXrayFastSniff, _ := a.settingService.GetXrayFastSniffingEnable()
 	oldTgEnable, _ := a.settingService.GetTgbotEnabled()
 	oldTgToken, _ := a.settingService.GetTgBotToken()
 	oldTgChatId, _ := a.settingService.GetTgBotChatId()
@@ -173,9 +171,7 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 			err = bumpErr
 		}
 	}
-	xrayPerfChanged := form.XrayDnsCacheEnable != oldXrayDnsCache ||
-		form.XrayLowLogEnable != oldXrayLowLog ||
-		form.XrayFastSniffingEnable != oldXrayFastSniff
+	xrayPerfChanged := form.XrayDnsCacheEnable != oldXrayDnsCache
 	if err == nil && (form.PanelOutbound != oldPanelOutbound || xrayPerfChanged) {
 		// Reconcile the running core when panel egress or Xray performance settings change.
 		if applyErr := a.xrayService.RestartXray(false); applyErr != nil {

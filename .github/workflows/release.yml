@@ -69,7 +69,9 @@ jobs:
             05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch \
             06-xray-core-stats-lockfree-hotpath.patch \
             07-xray-core-vless-lazy-user-context.patch \
-            08-xray-core-socks-outbound-splice.patch; do
+            08-xray-core-socks-outbound-splice.patch \
+            09-xray-core-sharded-global-counters-and-fast-querystats.patch \
+            10-xray-core-lockfree-log-and-hotpath-cpu.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -78,7 +80,7 @@ jobs:
           cd "$WORK/Xray-core"
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
-            CGO_ENABLED=0 go test ./common/protocol ./app/stats/... ./app/dispatcher/... ./proxy/vless/... ./proxy/socks/...
+            CGO_ENABLED=0 go test ./common/protocol ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./transport/internet/stat/...
           fi
 
           export CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}"
@@ -405,15 +407,17 @@ jobs:
             - REALITY classic \`X25519\` backward compatibility for Karing / sing-box (while preserving \`X25519MLKEM768\` and full REALITY crypto checks)
             - REALITY \`serverNameAck\` fix for \`padding: -4\` (\`XTLS/Xray-core#7243\`)
             - XTLS Vision short-response \`close_notify\` leak fix (\`XTLS/Xray-core#6794\`)
-            - Lock-free per-user stats hot path (\`sync.Map\` + \`RLock\` fast path in \`app/stats\` & \`app/dispatcher\`) eliminating global write-lock contention across cores
+            - Lock-free per-user stats hot path (\`sync.Map\` + \`RLock\` fast path), 128-shard cache-line-padded global \`inbound>>>\`/\`outbound>>>\` counters (eliminating 72-core cross-NUMA cache-line bouncing), and contiguous backing-slice \`QueryStats\` (2 allocs instead of 400k per poll)
+            - Lock-free \`app/log\` via immutable \`atomic.Pointer\` snapshot (zero global \`RWMutex\` contention + zero \`AccessMessage\`/\`Detour\` allocations when access log is \`none\`)
+            - Lock-free \`atomic.Bool\` \`ActivityTimer\` (eliminates channel \`hchan.lock\` per packet), lock-free \`cachedReader\` fast path after sniffing, zero-alloc stateless \`Sniffer\`, ChaCha8 \`math/rand/v2\` + zero-copy \`tlsRecordEnd\` in Vision, and pooled \`buf.New()\` initial VLESS read buffer
             - Lazy per-user \`context.WithCancel\` in VLESS validator (eliminates 100k–200k idle cancelCtx allocations)
             - Linux kernel zero-copy \`splice(2)\` on SOCKS5 outbound TCP downlink (\`proxy/socks\`)
             - Auto-selected \`GOAMD64=v3\` (AVX2 + BMI2 + AES-NI) builds on supported x86_64 CPUs with universal \`amd64\` fallback
           - High-scale X-UI & PostgreSQL optimizations:
-            - O(1) blobless PostgreSQL client storage (100k–200k+ clients per inbound), partial indexes (including \`clients(limit_ip > 0)\`), batched traffic polling, and automatic SQLite -> PostgreSQL migration + tuning
+            - O(1) blobless PostgreSQL client storage (100k–200k+ clients per inbound), partial indexes (\`idx_clients_limit_ip_pos\`, \`idx_ct_quota_exceeded\`, \`idx_ct_auto_renew\`), correlated \`EXISTS\` in \`autoRenewClients\`, batched traffic polling, and automatic SQLite -> PostgreSQL migration + tuning
             - Zero-alloc stat parsing in \`GetTraffic\` skipping unchanged idle counters (100x less GC churn at 100k–200k clients)
             - RAM-aware \`GOGC\`/\`GOMEMLIMIT\` for Xray and X-UI eliminating multi-core GC spikes
-            - New Panel Settings: Client IP tracking toggle (off by default), Xray built-in DNS cache (on by default), minimal Xray logging (on by default), and routeOnly sniffing optimization (on by default)
+            - Panel Settings: Client IP tracking toggle (off by default) and Xray built-in DNS cache (on by default); sniffing and logging templates remain untouched by default
           - All panel updates, Xray updates, and GeoIP/GeoSite downloads strictly use \`MaNixBlacks/x-ui\` with sequential Xray outbound proxy fallback.
           - Architectures: \`linux/amd64-v3\` (AVX2/BMI2 auto-selected), \`linux/amd64\`, \`linux/arm64\`.
 

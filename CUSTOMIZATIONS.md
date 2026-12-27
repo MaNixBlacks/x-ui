@@ -4,6 +4,31 @@
 
 ---
 
+## `2026-12-27 20:05 (UTC+3)` — `v3.13.0.7` — Глубокие кодовые CPU-оптимизации Xray-core (`09`–`10`) + PostgreSQL и удаление `xrayLowLogEnable`/`xrayFastSniffingEnable`
+
+- **Удалены настройки `xrayLowLogEnable` и `xrayFastSniffingEnable`** (бэкенд, фронтенд, переводы, `xray_perf.go`); `sniffing` и `log` в конфиге Xray больше не модифицируются панелью. Оставлены `clientIpTrackingEnable` (выкл. по умолчанию) и `xrayDnsCacheEnable` (вкл. по умолчанию).
+- **`xray-patches/09-xray-core-sharded-global-counters-and-fast-querystats.patch`:**
+  - `app/stats/counter.go`, `app/stats/manager.go`: 128-шардовый cache-line-padded `shardedCounterImpl` (per-P `sync.Pool`) для глобальных счётчиков `inbound>>>` / `outbound>>>` — устранён кросс-NUMA cache-line bounce на 72 ядрах.
+  - `app/stats/command/command.go`: единый смежный буфер `[]Stat` в `QueryStats` (2 аллокации вместо 200k–400k на каждый опрос трафика).
+- **`xray-patches/10-xray-core-lockfree-log-and-hotpath-cpu.patch`:**
+  - `common/log/log.go`, `app/log/log.go`: lock-free `Handle()` через `atomic.Pointer[logState]` + `log.HasAccessLogger()`, убирающий глобальный `RWMutex` и лишние аллокации `AccessMessage`/`Detour` при `access: "none"`.
+  - `common/signal/timer.go`: `ActivityTimer.updated` переведён с `chan struct{}` на `atomic.Bool` (убран `hchan.lock` на каждый пакет).
+  - `app/dispatcher/default.go`, `sniffer.go`: `cachedReader.hasCache` (`atomic.Bool`, убран `sync.Mutex` с каждого uplink-пакета), общий `defaultSniffers` и стековый массив в `Sniff()`.
+  - `proxy/proxy.go`: `math/rand/v2.IntN` (ChaCha8) вместо `crypto/rand.Int` + `big.Int` в `XtlsPadding`, zero-copy `tlsRecordEnd` для одиночного буфера, отключение сборки `toPrint` в `ReshapeMultiBuffer` вне `debug`, переиспользование `io.LimitedReader` в splice-цикле.
+  - `proxy/vless/inbound/inbound.go`, `transport/internet/stat/connection.go`: пулированный `buf.New()` вместо `make([]byte, 8192)` на каждом VLESS-соединении, пропуск `.Add(0)`.
+- **PostgreSQL (`internal/database/db.go`, `inbound_traffic.go`, `inbound_disable.go`):**
+  - Частичные индексы `idx_ct_quota_exceeded` и `idx_ct_auto_renew`, перевод `autoRenewClients` на коррелированный `EXISTS`, пропуск пустого `UPDATE` в `disableInvalidInbounds`.
+
+---
+
+## `2026-12-27 19:15 (UTC+3)` — `v3.13.0.6` — Оптимизация CPU Xray-core (`06`–`08`, `GOAMD64=v3`), X-UI и PostgreSQL
+
+- **`xray-patches/06`–`08`:** lock-free `GetOrRegisterUserStats` (`sync.Map`), lazy `UserContext(u)` в VLESS validator, Linux kernel `splice(2)` в `proxy/socks/client.go`.
+- **Автовыбор `GOAMD64=v3`** в CI, `install.sh`, `update.sh` и `downloadXRay`.
+- **`internal/xray/api.go`, `gc_env.go`, `db.go`, `check_client_ip_job.go`:** zero-alloc парсер `GetTraffic` с пропуском неизменившихся idle-счётчиков, `GOGC=300`/`GOMEMLIMIT=50% RAM`, индекс `idx_clients_limit_ip_pos`, настройки `clientIpTrackingEnable` и `xrayDnsCacheEnable`.
+
+---
+
 ## `2026-12-27 17:25 (UTC+3)` — `v3.13.0.5` — Маркировка ядра Xray `26.12.22+singbox`
 
 - **`xray-patches/04-xray-core-local-reality-and-build-id.patch`:** `common/version/version.go` возвращает `26.12.22+singbox` (при сохранении `Major/Minor/Patch = 26/12/22` в протоколе REALITY).

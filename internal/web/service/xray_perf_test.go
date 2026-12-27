@@ -18,27 +18,28 @@ func TestXrayPerfSettings(t *testing.T) {
 	db := database.GetDB()
 	ss := &SettingService{}
 
-	// Defaults: clientIpTrackingEnable=false; xrayDnsCacheEnable/LowLog/FastSniffing=true.
+	// Defaults: clientIpTrackingEnable=false; xrayDnsCacheEnable=true.
 	if enabled, err := ss.GetClientIpTrackingEnable(); err != nil || enabled {
 		t.Fatalf("default clientIpTrackingEnable = (%v, %v), want (false, nil)", enabled, err)
 	}
 
+	origLog := `{"loglevel":"warning","access":"/var/log/access.log"}`
+	origSniff := `{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":false}`
 	cfg := &xray.Config{
-		LogConfig: json_util.RawMessage(`{"loglevel":"warning","access":"/var/log/access.log"}`),
+		LogConfig: json_util.RawMessage(origLog),
 		DNSConfig: json_util.RawMessage(`{}`),
 		InboundConfigs: []xray.InboundConfig{
 			{Tag: "api"},
-			{Tag: "inbound-443", Sniffing: json_util.RawMessage(`{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":false}`)},
+			{Tag: "inbound-443", Sniffing: json_util.RawMessage(origSniff)},
 		},
 	}
 	applyXrayPerformanceSettings(db, cfg)
 
-	var logObj map[string]any
-	if err := json.Unmarshal(cfg.LogConfig, &logObj); err != nil {
-		t.Fatalf("unmarshal log: %v", err)
+	if string(cfg.LogConfig) != origLog {
+		t.Fatalf("LogConfig must remain untouched, got %s", string(cfg.LogConfig))
 	}
-	if logObj["loglevel"] != "none" || logObj["access"] != "none" {
-		t.Fatalf("expected low log config, got %s", string(cfg.LogConfig))
+	if string(cfg.InboundConfigs[1].Sniffing) != origSniff {
+		t.Fatalf("Sniffing must remain untouched, got %s", string(cfg.InboundConfigs[1].Sniffing))
 	}
 
 	var dnsObj struct {
@@ -52,51 +53,23 @@ func TestXrayPerfSettings(t *testing.T) {
 		t.Fatalf("expected built-in cached DNS, got %s", string(cfg.DNSConfig))
 	}
 
-	var sniffObj struct {
-		Enabled      bool     `json:"enabled"`
-		RouteOnly    bool     `json:"routeOnly"`
-		DestOverride []string `json:"destOverride"`
-	}
-	if err := json.Unmarshal(cfg.InboundConfigs[1].Sniffing, &sniffObj); err != nil {
-		t.Fatalf("unmarshal sniffing: %v", err)
-	}
-	if !sniffObj.Enabled || !sniffObj.RouteOnly || !slices.Equal(sniffObj.DestOverride, []string{"http", "tls"}) {
-		t.Fatalf("expected routeOnly + no quic sniffing, got %s", string(cfg.InboundConfigs[1].Sniffing))
-	}
-
-	// Explicit debug loglevel and custom DNS servers must be preserved.
+	// Custom DNS servers must be preserved.
 	customCfg := &xray.Config{
-		LogConfig: json_util.RawMessage(`{"loglevel":"debug"}`),
 		DNSConfig: json_util.RawMessage(`{"servers":["9.9.9.9"]}`),
 	}
 	applyXrayPerformanceSettings(db, customCfg)
-	if string(customCfg.LogConfig) != `{"loglevel":"debug"}` {
-		t.Fatalf("explicit debug loglevel was overwritten: %s", string(customCfg.LogConfig))
-	}
 	if string(customCfg.DNSConfig) != `{"servers":["9.9.9.9"]}` {
 		t.Fatalf("custom DNS servers were overwritten: %s", string(customCfg.DNSConfig))
 	}
 
-	// Disabling toggles leaves everything untouched.
-	_ = ss.setBool("xrayLowLogEnable", false)
+	// Disabling xrayDnsCacheEnable leaves DNSConfig untouched.
 	_ = ss.setBool("xrayDnsCacheEnable", false)
-	_ = ss.setBool("xrayFastSniffingEnable", false)
 	offCfg := &xray.Config{
-		LogConfig: json_util.RawMessage(`{"loglevel":"warning"}`),
 		DNSConfig: json_util.RawMessage(`{}`),
-		InboundConfigs: []xray.InboundConfig{
-			{Tag: "inbound-443", Sniffing: json_util.RawMessage(`{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":false}`)},
-		},
 	}
 	applyXrayPerformanceSettings(db, offCfg)
-	if string(offCfg.LogConfig) != `{"loglevel":"warning"}` {
-		t.Fatalf("low log disabled still modified LogConfig: %s", string(offCfg.LogConfig))
-	}
 	if string(offCfg.DNSConfig) != `{}` {
 		t.Fatalf("dns cache disabled still modified DNSConfig: %s", string(offCfg.DNSConfig))
-	}
-	if string(offCfg.InboundConfigs[0].Sniffing) != `{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":false}` {
-		t.Fatalf("fast sniffing disabled still modified Sniffing: %s", string(offCfg.InboundConfigs[0].Sniffing))
 	}
 }
 

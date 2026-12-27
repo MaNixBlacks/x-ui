@@ -582,11 +582,11 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB, mutationBatch *trafficMut
 		// A prepaid plan stops itself: once as many renewals have fired as the
 		// operator allowed, the client is left to expire like any other.
 		Where("reset_max <= 0 or reset_count < reset_max").
-		Where("email IN (?)", tx.Table("client_inbounds ci").
-			Select("c.email").
-			Joins("JOIN clients c ON c.id = ci.client_id").
+		Where("EXISTS (?)", tx.Table("clients c").
+			Select("1").
+			Joins("JOIN client_inbounds ci ON ci.client_id = c.id").
 			Joins("JOIN inbounds i ON i.id = ci.inbound_id").
-			Where("i.node_id IS NULL")).
+			Where("c.email = client_traffics.email AND i.node_id IS NULL")).
 		Find(&traffics).Error
 	if err != nil {
 		return false, 0, err

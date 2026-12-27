@@ -37,8 +37,6 @@ export const AllSettingFieldsSchema = z
     ipLimitAllowlist: z.string().optional(),
     clientIpTrackingEnable: z.boolean().optional(),
     xrayDnsCacheEnable: z.boolean().optional(),
-    xrayLowLogEnable: z.boolean().optional(),
-    xrayFastSniffingEnable: z.boolean().optional(),
     panelOutbound: z.string().optional(),
     networkTrafficMode: NetworkTrafficModeSchema.optional(),
     networkTrafficInterface: z.string().max(255).optional(),

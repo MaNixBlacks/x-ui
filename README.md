@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.6
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.7
 ```
 
 ### После установки
@@ -59,6 +59,19 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-27 20:05 (UTC+3)` — Релиз [`v3.13.0.7`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.7) — Глубокие кодовые оптимизации CPU (Xray-core патчи `09`–`10` + PostgreSQL) и чистка настроек
+- **Удалены настройки `xrayFastSniffingEnable` («Оптимизация Sniffing Xray (routeOnly)») и `xrayLowLogEnable` («Минимальное логирование Xray»):** конфиги `sniffing` и `log` больше не переопределяются панелью; оставлены только **«Сбор IP пользователей и проверка лимитов»** (выкл. по умолчанию) и **«Встроенный DNS-кэш Xray»** (вкл. по умолчанию).
+- **Новые кодовые оптимизации CPU в Xray-core (`09`–`10`, 100% без изменения поведения протокола):**
+  - **128-шардовые cache-line-padded счётчики (`09-xray-core-sharded-global-counters-and-fast-querystats.patch`):** глобальные счётчики `inbound>>>` и `outbound>>>` используют 128 изолированных по 64-байтным кэш-линиям шардов с per-P `sync.Pool` привязкой — полностью устранён кросс-NUMA cache-line ping-pong на 72 ядрах на каждом пакете (при этом пер-юзерные счётчики остаются компактными 8-байтными).
+  - **Быстрый `QueryStats`:** один смежный срез `[]Stat` вместо 200k–400k отдельных heap-аллокаций `*Stat` каждые 10 секунд.
+  - **Lock-free логирование (`10-xray-core-lockfree-log-and-hotpath-cpu.patch`):** `app/log/Instance.Handle()` переведён с глобального `sync.RWMutex` на неизменяемый снимок `atomic.Pointer[logState]`, плюс при `access: "none"` пропускаются аллокации `AccessMessage`, `context.WithValue` и склейка строки `Detour` на каждом соединении.
+  - **Lock-free `ActivityTimer` (`common/signal/timer.go`):** `chan struct{}` (бравший `hchan.lock` на каждом пакете!) заменён на `atomic.Bool` — 0 блокировок, 0 аллокаций канала на 124k соединений.
+  - **Lock-free `cachedReader` + zero-alloc `Sniffer` (`app/dispatcher/`):** убран `sync.Mutex` с каждого uplink-пакета после окончания sniffing; 5 stateless-снифферов вынесены в общий слайс + стековый буфер в `Sniff()`.
+  - **Оптимизации Vision и VLESS (`proxy/proxy.go`, `proxy/vless/inbound/inbound.go`):** в `XtlsPadding` системный вызов `crypto/rand.Int` + `big.Int` заменён на ChaCha8 `math/rand/v2.IntN` (0 сисколлов, 0 аллокаций); zero-copy `tlsRecordEnd` для одиночного буфера; убрана безусловная склейка debug-строк в `ReshapeMultiBuffer`; начальный 8 КБ буфер VLESS-подключения переведён с `make([]byte, 8192)` на пул `buf.New()`.
+- **Оптимизации PostgreSQL в X-UI (устранение полных сканов на 200k строках каждые 10 секунд):**
+  - Добавлены частичные индексы **`idx_ct_quota_exceeded`** (`WHERE enable = true AND total > 0 AND up + down >= total` — 0 КБ для клиентов в пределах лимита, сохраняет HOT-обновления) и **`idx_ct_auto_renew`** (`WHERE (reset > 0 OR reset_day > 0 OR reset_weekday > 0) AND expiry_time > 0`).
+  - В `autoRenewClients` подзапрос `WHERE email IN (SELECT ... 200k rows)` переписан на коррелированный `EXISTS`, использующий `idx_ct_auto_renew`; в `disableInvalidInbounds` убран лишний `UPDATE`, когда `SELECT` вернул 0 строк.
 
 ### `2026-12-27 19:15 (UTC+3)` — Релиз [`v3.13.0.6`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.6) — Крупная оптимизация CPU для Xray-core, X-UI и PostgreSQL (72 ядра / 100k–200k клиентов)
 - **Оптимизации Xray-core `26.12.22+singbox` (патчи `06`–`08` + `GOAMD64=v3`):**
