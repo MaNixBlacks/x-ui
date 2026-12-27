@@ -64,7 +64,18 @@ func NewCheckClientIpJob() *CheckClientIpJob {
 	}
 }
 
+func (j *CheckClientIpJob) isTrackingEnabled() bool {
+	enabled, err := (&service.SettingService{}).GetClientIpTrackingEnable()
+	if err != nil {
+		return false
+	}
+	return enabled
+}
+
 func (j *CheckClientIpJob) Run() {
+	if !j.isTrackingEnabled() {
+		return
+	}
 	j.pruneStaleIpRows()
 	observed, apiMode := j.collectFromOnlineAPI()
 	// Kernel-mode AmneziaWG peers and MTProto clients never reach Xray, so its online

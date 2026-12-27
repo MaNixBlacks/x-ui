@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,12 +53,59 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Compiled once at package load: GetTraffic runs on every traffic-stats tick,
-// so recompiling these per call is wasted work.
-var (
-	trafficRegex       = regexp.MustCompile(`(inbound|outbound)>>>([^>]+)>>>traffic>>>(downlink|uplink)`)
-	clientTrafficRegex = regexp.MustCompile(`user>>>([^>]+)>>>traffic>>>(downlink|uplink)`)
+// Zero-allocation stat name parsers replacing regexes on the 100k-200k client hot path.
+const (
+	statSuffixUplink   = ">>>traffic>>>uplink"
+	statSuffixDownlink = ">>>traffic>>>downlink"
 )
+
+func parseClientTrafficStat(name string) (email string, isDown bool, ok bool) {
+	const prefix = "user>>>"
+	if !strings.HasPrefix(name, prefix) {
+		return "", false, false
+	}
+	rest := name[len(prefix):]
+	switch {
+	case strings.HasSuffix(rest, statSuffixDownlink):
+		email = rest[:len(rest)-len(statSuffixDownlink)]
+		isDown = true
+	case strings.HasSuffix(rest, statSuffixUplink):
+		email = rest[:len(rest)-len(statSuffixUplink)]
+	default:
+		return "", false, false
+	}
+	if email == "" || strings.IndexByte(email, '>') >= 0 {
+		return "", false, false
+	}
+	return email, isDown, true
+}
+
+func parseTagTrafficStat(name string) (kind string, tag string, isDown bool, ok bool) {
+	var rest string
+	switch {
+	case strings.HasPrefix(name, "inbound>>>"):
+		kind = "inbound"
+		rest = name[len("inbound>>>"):]
+	case strings.HasPrefix(name, "outbound>>>"):
+		kind = "outbound"
+		rest = name[len("outbound>>>"):]
+	default:
+		return "", "", false, false
+	}
+	switch {
+	case strings.HasSuffix(rest, statSuffixDownlink):
+		tag = rest[:len(rest)-len(statSuffixDownlink)]
+		isDown = true
+	case strings.HasSuffix(rest, statSuffixUplink):
+		tag = rest[:len(rest)-len(statSuffixUplink)]
+	default:
+		return "", "", false, false
+	}
+	if tag == "" || strings.IndexByte(tag, '>') >= 0 {
+		return "", "", false, false
+	}
+	return kind, tag, isDown, true
+}
 
 // statsFamilies are polled one query each: outbound counters are named after third-party
 // subscription tags, and their reply must not take the clients' counters down with it.
@@ -1780,11 +1826,17 @@ func (x *XrayAPI) getTraffic(ctx context.Context, requireComplete bool, confirm 
 			}
 			value := stat.Value - lastValue
 			if family == "user>>>" {
-				if matches := clientTrafficRegex.FindStringSubmatch(stat.Name); len(matches) == 3 {
-					processClientTraffic(matches, value, emailTrafficMap)
+				// Skip unchanged existing counters so 100k-200k idle users don't allocate
+				// structs or churn GC every poll; brand-new counters (!ok) are still emitted
+				// so delayed-expiry (expiry_time < 0) rows activate on first appearance.
+				if ok && value == 0 {
+					continue
 				}
-			} else if matches := trafficRegex.FindStringSubmatch(stat.Name); len(matches) == 4 {
-				processTraffic(matches, value, tagTrafficMap)
+				if email, isDown, parsed := parseClientTrafficStat(stat.Name); parsed {
+					processClientTrafficParsed(email, isDown, value, emailTrafficMap)
+				}
+			} else if kind, tag, isDown, parsed := parseTagTrafficStat(stat.Name); parsed {
+				processTrafficParsed(kind, tag, isDown, value, tagTrafficMap)
 			}
 		}
 	}
@@ -1864,19 +1916,21 @@ func IsUnimplementedErr(err error) bool {
 	return status.Code(err) == codes.Unimplemented
 }
 
-// processTraffic aggregates a traffic stat into trafficMap using regex matches and value.
+// processTraffic aggregates a traffic stat using regex-style match tuples (kept for test compatibility).
 func processTraffic(matches []string, value int64, trafficMap map[string]*Traffic) {
-	isInbound := matches[1] == "inbound"
-	tag := matches[2]
-	isDown := matches[3] == "downlink"
+	if len(matches) < 4 {
+		return
+	}
+	processTrafficParsed(matches[1], matches[2], matches[3] == "downlink", value, trafficMap)
+}
 
+// processTrafficParsed aggregates an inbound/outbound traffic stat without regex allocations.
+func processTrafficParsed(kind, tag string, isDown bool, value int64, trafficMap map[string]*Traffic) {
 	if tag == "api" {
 		return
 	}
-
-	// Key by direction + tag so an inbound and an outbound that share the same
-	// tag never overwrite each other's counters or flags.
-	key := matches[1] + ":" + tag
+	isInbound := kind == "inbound"
+	key := kind + ":" + tag
 	traffic, ok := trafficMap[key]
 	if !ok {
 		traffic = &Traffic{
@@ -1894,11 +1948,8 @@ func processTraffic(matches []string, value int64, trafficMap map[string]*Traffi
 	}
 }
 
-// processClientTraffic updates clientTrafficMap with upload/download values for a client email.
-func processClientTraffic(matches []string, value int64, clientTrafficMap map[string]*ClientTraffic) {
-	email := matches[1]
-	isDown := matches[2] == "downlink"
-
+// processClientTrafficParsed updates clientTrafficMap without regex allocations.
+func processClientTrafficParsed(email string, isDown bool, value int64, clientTrafficMap map[string]*ClientTraffic) {
 	traffic, ok := clientTrafficMap[email]
 	if !ok {
 		traffic = &ClientTraffic{Email: email}

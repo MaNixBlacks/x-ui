@@ -355,10 +355,29 @@ func (s staticOnlineUsers) GetOnlineUsers() ([]xray.OnlineUser, bool, error) {
 	return s, true, nil
 }
 
+func TestRun_SkipsWhenClientIpTrackingDisabled(t *testing.T) {
+	setupIntegrationDB(t)
+	const email = "tracking-disabled-user"
+	seedLinkedInboundWithClient(t, "inbound-no-track", email, 1)
+
+	j := NewCheckClientIpJob()
+	j.onlineUsers = staticOnlineUsers{{Email: email, IPs: []xray.OnlineIP{
+		{IP: "203.0.113.50"}, {IP: "203.0.113.51"},
+	}}}
+	j.Run()
+
+	if got := readClientIps(t, email); len(got) != 0 {
+		t.Fatalf("expected no IPs recorded when clientIpTrackingEnable=false (default), got %v", got)
+	}
+}
+
 // #6722: fail2ban disabled — an over-limit client is recorded but never banned;
 // the setup can ban (limit 1, two IPs, fake fail2ban), so the flag stops it.
 func TestRun_RecordsIpsWhenFail2banDisabled(t *testing.T) {
 	setupIntegrationDB(t)
+	if err := (&service.SettingService{}).SetClientIpTrackingEnable(true); err != nil {
+		t.Fatalf("enable clientIpTrackingEnable: %v", err)
+	}
 	t.Setenv("XUI_ENABLE_FAIL2BAN", "false")
 	fakeFail2BanClient(t)
 

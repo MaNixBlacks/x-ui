@@ -40,6 +40,28 @@ arch() {
 
 echo "Arch: $(arch)"
 
+cpu_supports_amd64_v3() {
+    [[ "$(arch)" == "amd64" && -r /proc/cpuinfo ]] || return 1
+    local flags f
+    flags="$(grep -m1 '^flags[[:space:]]*:' /proc/cpuinfo 2> /dev/null || true)"
+    [[ -n "$flags" ]] || return 1
+    for f in avx avx2 bmi1 bmi2 f16c fma movbe popcnt sse4_2 xsave; do
+        [[ " $flags " == *" $f "* ]] || return 1
+    done
+    [[ " $flags " == *" abm "* || " $flags " == *" lzcnt "* ]] || return 1
+    return 0
+}
+
+release_arch() {
+    local a
+    a="$(arch)"
+    if [[ "$a" == "amd64" ]] && cpu_supports_amd64_v3; then
+        echo "amd64-v3"
+    else
+        echo "$a"
+    fi
+}
+
 # Non-interactive mode: triggered explicitly via XUI_NONINTERACTIVE=1, or
 # implicitly when stdin is not a TTY (e.g. `curl ... | bash`, cloud-init).
 # In this mode every prompt below is replaced by an env var or a sane default.
@@ -3033,7 +3055,9 @@ install_x-ui() {
         echo -e "${red}Failed to create install staging directory${plain}"
         exit 1
     }
-    archive="${install_stage}/x-ui-linux-$(arch).tar.gz"
+    local dl_arch
+    dl_arch="$(release_arch)"
+    archive="${install_stage}/x-ui-linux-${dl_arch}.tar.gz"
 
     # Download resources
     if [ $# == 0 ]; then
@@ -3042,18 +3066,29 @@ install_x-ui() {
             echo -e "${red}Failed to fetch x-ui version, it may be due to GitHub API restrictions, please try it later${plain}"
             exit 1
         fi
-        echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."
-        "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}Downloading x-ui failed, please be sure that your server can access GitHub ${plain}"
-            exit 1
+        echo -e "Got x-ui latest version: ${tag_version} (package: ${dl_arch}), beginning the installation..."
+        local url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-${dl_arch}.tar.gz"
+        if ! "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "${url}"; then
+            if [[ "${dl_arch}" != "$(arch)" ]]; then
+                echo -e "${yellow}Optimized ${dl_arch} package unavailable for ${tag_version}; falling back to $(arch)...${plain}"
+                dl_arch="$(arch)"
+                archive="${install_stage}/x-ui-linux-${dl_arch}.tar.gz"
+                url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-${dl_arch}.tar.gz"
+                "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "${url}" || {
+                    echo -e "${red}Downloading x-ui failed, please be sure that your server can access GitHub ${plain}"
+                    exit 1
+                }
+            else
+                echo -e "${red}Downloading x-ui failed, please be sure that your server can access GitHub ${plain}"
+                exit 1
+            fi
         fi
         if [[ ! -s "${archive}" ]]; then
             rm -f "${archive}"
             echo -e "${red}Downloaded x-ui release archive is empty${plain}"
             exit 1
         fi
-        verify_release_checksum "https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz" "${archive}" "latest" || exit 1
+        verify_release_checksum "${url}" "${archive}" "latest" || exit 1
     else
         tag_version=$1
         # The rolling dev channel ships under a fixed, non-semver tag that is
@@ -3072,12 +3107,22 @@ install_x-ui() {
             fi
         fi
 
-        url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
-        echo -e "Beginning to install x-ui ${tag_version}"
-        "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "${url}"
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}Download x-ui ${tag_version} failed, please check if the version exists ${plain}"
-            exit 1
+        url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-${dl_arch}.tar.gz"
+        echo -e "Beginning to install x-ui ${tag_version} (package: ${dl_arch})"
+        if ! "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "${url}"; then
+            if [[ "${dl_arch}" != "$(arch)" ]]; then
+                echo -e "${yellow}Optimized ${dl_arch} package unavailable for ${tag_version}; falling back to $(arch)...${plain}"
+                dl_arch="$(arch)"
+                archive="${install_stage}/x-ui-linux-${dl_arch}.tar.gz"
+                url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-${dl_arch}.tar.gz"
+                "${gh_curl_cmd[@]}" -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o "${archive}" "${url}" || {
+                    echo -e "${red}Download x-ui ${tag_version} failed, please check if the version exists ${plain}"
+                    exit 1
+                }
+            else
+                echo -e "${red}Download x-ui ${tag_version} failed, please check if the version exists ${plain}"
+                exit 1
+            fi
         fi
         if [[ ! -s "${archive}" ]]; then
             rm -f "${archive}"

@@ -22,7 +22,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [amd64, arm64]
+        include:
+          - platform: amd64
+            goarch: amd64
+            goamd64: v1
+            zip: Xray-linux-64.zip
+            build_suffix: ""
+          - platform: amd64-v3
+            goarch: amd64
+            goamd64: v3
+            zip: Xray-linux-64-v3.zip
+            build_suffix: "-v3"
+          - platform: arm64
+            goarch: arm64
+            goamd64: ""
+            zip: Xray-linux-arm64-v8a.zip
+            build_suffix: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -33,7 +48,7 @@ jobs:
           go-version-file: go.mod
           check-latest: true
 
-      - name: Clone, patch, and build Xray-core v26.12.22 Karing Compatible
+      - name: Clone, patch, test, and build Xray-core v26.12.22+singbox
         run: |
           set -euo pipefail
           WORK="/tmp/xray-build"
@@ -49,33 +64,44 @@ jobs:
           git -C "$WORK/REALITY" apply "$PATCH_DIR/02-reality-remove-servername-ack-padding-fix.patch"
 
           git clone --depth 1 --branch v26.12.22 https://github.com/XTLS/Xray-core.git "$WORK/Xray-core"
-          git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/04-xray-core-local-reality-and-build-id.patch"
-          git -C "$WORK/Xray-core" apply "$PATCH_DIR/04-xray-core-local-reality-and-build-id.patch"
-          git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch"
-          git -C "$WORK/Xray-core" apply "$PATCH_DIR/05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch"
+          for p in \
+            04-xray-core-local-reality-and-build-id.patch \
+            05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch \
+            06-xray-core-stats-lockfree-hotpath.patch \
+            07-xray-core-vless-lazy-user-context.patch \
+            08-xray-core-socks-outbound-splice.patch; do
+            git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
+            git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
+          done
 
           mkdir -p "$PWD/out-xray"
           cd "$WORK/Xray-core"
-          CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.platform }}" go build \
+
+          if [ "${{ matrix.platform }}" = "amd64" ]; then
+            CGO_ENABLED=0 go test ./common/protocol ./app/stats/... ./app/dispatcher/... ./proxy/vless/... ./proxy/socks/...
+          fi
+
+          export CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}"
+          if [ -n "${{ matrix.goamd64 }}" ]; then
+            export GOAMD64="${{ matrix.goamd64 }}"
+          fi
+          go build \
             -trimpath \
             -buildvcs=false \
             -gcflags="all=-l=4" \
-            -ldflags="-X github.com/xtls/xray-core/core.build=cb0b20e-karing-compat -s -w -buildid=" \
+            -ldflags="-X github.com/xtls/xray-core/core.build=cb0b20e-karing-compat${{ matrix.build_suffix }} -s -w -buildid=" \
             -o "$WORK/xray" \
             ./main
           chmod 0755 "$WORK/xray"
 
-          if [ "${{ matrix.platform }}" = "amd64" ]; then
+          if [ "${{ matrix.platform }}" = "amd64" ] || { [ "${{ matrix.platform }}" = "amd64-v3" ] && grep -qm1 ' avx2 ' /proc/cpuinfo; }; then
             "$WORK/xray" version
             "$WORK/xray" version | grep -q "Xray 26.12.22+singbox (Xray-core v26.12.22 Karing Compatible)"
           fi
 
-          cp "$WORK/xray" "$GITHUB_WORKSPACE/out-xray/xray-linux-${{ matrix.platform }}"
+          cp "$WORK/xray" "$GITHUB_WORKSPACE/out-xray/xray-bin-${{ matrix.platform }}"
 
-          case "${{ matrix.platform }}" in
-            amd64) ZIP_NAME="Xray-linux-64.zip" ;;
-            arm64) ZIP_NAME="Xray-linux-arm64-v8a.zip" ;;
-          esac
+          ZIP_NAME="${{ matrix.zip }}"
           (
             cd "$WORK"
             zip -q -9 "$GITHUB_WORKSPACE/out-xray/${ZIP_NAME}" xray
@@ -218,8 +244,10 @@ jobs:
           XUI_TEST_PG_DSN: "postgres://xui:xuipass@127.0.0.1:5432/xui_test?sslmode=disable"
         run: |
           go test -v ./internal/util/version
+          go test -v ./internal/xray -run 'TestGetTraffic|TestDefaultXrayGCSettings|TestParse.*TrafficStat'
           go test -v ./internal/web/service -run '^TestBloblessMigrateOnNilPublishedDB$'
-          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseXrayDigestSHA256|TestGetXrayVersionsCatalogAndResolution|TestUpdateXray|TestParseProxyOutboundsJSON|TestDoGitHubRequest'
+          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseGeofileDigest|TestParseXrayDigest|TestGetXrayVersionsCatalogAndResolution|TestUpdateXray|TestParseProxyOutboundsJSON|TestDoGitHubRequest|TestXrayPerfSettings|TestCpuSupportsAMD64v3'
+          go test -v ./internal/web/job -run 'TestRun_SkipsWhenClientIpTrackingDisabled|TestRun_RecordsIpsWhenFail2banDisabled'
           go test -v ./internal/web -run 'TestJobCadences|TestStartXrayTraffic|TestRoutesContract'
 
   build-xui:
@@ -229,7 +257,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [amd64, arm64]
+        include:
+          - platform: amd64
+            goarch: amd64
+            goamd64: v1
+            bootlin: x86-64
+          - platform: amd64-v3
+            goarch: amd64
+            goamd64: v3
+            bootlin: x86-64
+          - platform: arm64
+            goarch: arm64
+            goamd64: ""
+            bootlin: aarch64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -276,12 +316,12 @@ jobs:
           CURL_RETRY="--retry 5 --retry-all-errors --retry-delay 3"
           export CGO_ENABLED=1
           export GOOS=linux
-          export GOARCH="${{ matrix.platform }}"
+          export GOARCH="${{ matrix.goarch }}"
+          if [ -n "${{ matrix.goamd64 }}" ]; then
+            export GOAMD64="${{ matrix.goamd64 }}"
+          fi
 
-          case "${{ matrix.platform }}" in
-            amd64) BOOTLIN_ARCH="x86-64" ;;
-            arm64) BOOTLIN_ARCH="aarch64" ;;
-          esac
+          BOOTLIN_ARCH="${{ matrix.bootlin }}"
 
           TARBALL_BASE="https://toolchains.bootlin.com/downloads/releases/toolchains/${BOOTLIN_ARCH}/tarballs/"
           TARBALL_URL=$(curl -fsSL $CURL_RETRY "$TARBALL_BASE" | grep -oE "${BOOTLIN_ARCH}--musl--stable-[^\"]+\\.tar\\.xz" | sort -r | head -n1)
@@ -301,10 +341,10 @@ jobs:
           mkdir -p x-ui/bin
           cp xui-release x-ui/x-ui
           cp x-ui.service.debian x-ui.service.arch x-ui.service.rhel x-ui.sh x-ui/
-          cp "stage-xray/xray-linux-${{ matrix.platform }}" "x-ui/bin/xray-linux-${{ matrix.platform }}"
-          cp "stage-mtg/mtg-linux-${{ matrix.platform }}" "x-ui/bin/mtg-linux-${{ matrix.platform }}"
+          cp "stage-xray/xray-bin-${{ matrix.platform }}" "x-ui/bin/xray-linux-${{ matrix.goarch }}"
+          cp "stage-mtg/mtg-linux-${{ matrix.goarch }}" "x-ui/bin/mtg-linux-${{ matrix.goarch }}"
           cp stage-geo/*.dat x-ui/bin/
-          chmod 0755 x-ui/x-ui x-ui/x-ui.sh "x-ui/bin/xray-linux-${{ matrix.platform }}" "x-ui/bin/mtg-linux-${{ matrix.platform }}"
+          chmod 0755 x-ui/x-ui x-ui/x-ui.sh "x-ui/bin/xray-linux-${{ matrix.goarch }}" "x-ui/bin/mtg-linux-${{ matrix.goarch }}"
 
           tar -zcvf "x-ui-linux-${{ matrix.platform }}.tar.gz" x-ui
           sha256sum "x-ui-linux-${{ matrix.platform }}.tar.gz" > "x-ui-linux-${{ matrix.platform }}.tar.gz.sha256"
@@ -354,30 +394,32 @@ jobs:
           REL_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          rm -f release-assets/xray-linux-amd64 release-assets/xray-linux-arm64
+          rm -f release-assets/xray-bin-*
           ls -lh release-assets/
 
           NOTES=$(cat <<EOF
           Custom build of **3X-UI ${REL_TAG}** with bundled **Xray-core v26.12.22+singbox Karing Compatible**.
 
           ### Included changes
-          - Bundled custom Xray-core v26.12.22+singbox (\`cb0b20e-karing-compat\`):
+          - Bundled custom Xray-core v26.12.22+singbox (\`cb0b20e-karing-compat\` / \`-v3\`):
             - REALITY classic \`X25519\` backward compatibility for Karing / sing-box (while preserving \`X25519MLKEM768\` and full REALITY crypto checks)
             - REALITY \`serverNameAck\` fix for \`padding: -4\` (\`XTLS/Xray-core#7243\`)
             - XTLS Vision short-response \`close_notify\` leak fix (\`XTLS/Xray-core#6794\`)
-          - O(1) blobless PostgreSQL client storage (100k–200k+ clients per inbound), batched traffic polling, partial indexes, and automatic SQLite -> PostgreSQL migration + tuning.
-          - Real Xray version catalog (\`v26.12.22\` + any future custom Xray builds from \`MaNixBlacks/x-ui\`) instead of panel \`v3.x.y\` tags in the Xray switcher modal.
-          - All panel updates, Xray updates, and GeoIP/GeoSite downloads strictly use \`MaNixBlacks/x-ui\`.
-          - Sponsors and Dependabot removed; subscription server/pages (\`suburl\`) and single \`vless://\` links + QR preserved.
-          - Automatic sequential Xray outbound proxy fallback (SOCKS/HTTP outbounds) whenever GitHub is unreachable directly.
-          - Inbounds page runs in server-side summary mode with accurate client & live online counts at 100k–200k+ scale.
-          - Architectures: \`linux/amd64\`, \`linux/arm64\`.
+            - Lock-free per-user stats hot path (\`sync.Map\` + \`RLock\` fast path in \`app/stats\` & \`app/dispatcher\`) eliminating global write-lock contention across cores
+            - Lazy per-user \`context.WithCancel\` in VLESS validator (eliminates 100k–200k idle cancelCtx allocations)
+            - Linux kernel zero-copy \`splice(2)\` on SOCKS5 outbound TCP downlink (\`proxy/socks\`)
+            - Auto-selected \`GOAMD64=v3\` (AVX2 + BMI2 + AES-NI) builds on supported x86_64 CPUs with universal \`amd64\` fallback
+          - High-scale X-UI & PostgreSQL optimizations:
+            - O(1) blobless PostgreSQL client storage (100k–200k+ clients per inbound), partial indexes (including \`clients(limit_ip > 0)\`), batched traffic polling, and automatic SQLite -> PostgreSQL migration + tuning
+            - Zero-alloc stat parsing in \`GetTraffic\` skipping unchanged idle counters (100x less GC churn at 100k–200k clients)
+            - RAM-aware \`GOGC\`/\`GOMEMLIMIT\` for Xray and X-UI eliminating multi-core GC spikes
+            - New Panel Settings: Client IP tracking toggle (off by default), Xray built-in DNS cache (on by default), minimal Xray logging (on by default), and routeOnly sniffing optimization (on by default)
+          - All panel updates, Xray updates, and GeoIP/GeoSite downloads strictly use \`MaNixBlacks/x-ui\` with sequential Xray outbound proxy fallback.
+          - Architectures: \`linux/amd64-v3\` (AVX2/BMI2 auto-selected), \`linux/amd64\`, \`linux/arm64\`.
 
           ### Install / Update (latest)
           \`\`\`bash
           bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh)
-          # or update existing server:
-          bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/update.sh)
           \`\`\`
           EOF
           )

@@ -87,6 +87,10 @@ var defaultValueMap = map[string]string{
 	"realityScanCandidates":       DefaultRealityScanCandidatesCSV,
 	"realityWatch":                "{}",
 	"ipLimitAllowlist":            "",
+	"clientIpTrackingEnable":      "false",
+	"xrayDnsCacheEnable":          "true",
+	"xrayLowLogEnable":            "true",
+	"xrayFastSniffingEnable":      "true",
 	"pageSize":                    "25",
 	"expireDiff":                  "0",
 	"trafficDiff":                 "0",
@@ -1579,6 +1583,26 @@ func (s *SettingService) GetDevChannelEnable() (bool, error) {
 
 func (s *SettingService) SetDevChannelEnable(value bool) error {
 	return s.setBool("devChannelEnable", value)
+}
+
+func (s *SettingService) GetClientIpTrackingEnable() (bool, error) {
+	return s.getBool("clientIpTrackingEnable")
+}
+
+func (s *SettingService) SetClientIpTrackingEnable(value bool) error {
+	return s.setBool("clientIpTrackingEnable", value)
+}
+
+func (s *SettingService) GetXrayDnsCacheEnable() (bool, error) {
+	return s.getBool("xrayDnsCacheEnable")
+}
+
+func (s *SettingService) GetXrayLowLogEnable() (bool, error) {
+	return s.getBool("xrayLowLogEnable")
+}
+
+func (s *SettingService) GetXrayFastSniffingEnable() (bool, error) {
+	return s.getBool("xrayFastSniffingEnable")
 }
 
 // GetIpLimitEnable reports whether the IP-limit feature is available. Always

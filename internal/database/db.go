@@ -519,7 +519,10 @@ func migrateSyncOrphanColumns() error {
 	if err := db.Exec("UPDATE clients SET sync_orphaned_by = 0 WHERE sync_orphaned_by IS NULL").Error; err != nil {
 		return err
 	}
-	return db.Exec("CREATE INDEX IF NOT EXISTS idx_clients_sync_orphan_marked ON clients (id) WHERE sync_orphaned_at > 0").Error
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_clients_sync_orphan_marked ON clients (id) WHERE sync_orphaned_at > 0").Error; err != nil {
+		return err
+	}
+	return db.Exec("CREATE INDEX IF NOT EXISTS idx_clients_limit_ip_pos ON clients (id) WHERE limit_ip > 0").Error
 }
 
 // The client identity checks match emails case-insensitively; without an
@@ -3944,6 +3947,7 @@ func migratePostgresScaleIndexes(conn *gorm.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_ct_active_expiry ON client_traffics (expiry_time) WHERE enable = true AND expiry_time > 0`,
 		`CREATE INDEX IF NOT EXISTS idx_ct_active_total ON client_traffics (id) WHERE enable = true AND total > 0`,
 		`CREATE INDEX IF NOT EXISTS idx_ci_inbound_client ON client_inbounds (inbound_id, client_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_clients_limit_ip_pos ON clients (id) WHERE limit_ip > 0`,
 	}
 	for _, stmt := range stmts {
 		if err := conn.Exec(stmt).Error; err != nil {

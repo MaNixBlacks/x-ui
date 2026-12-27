@@ -23,7 +23,7 @@
 
 ## Установка и обновление
 
-Поддерживаемые архитектуры: **`linux/amd64`**, **`linux/arm64`**.
+Поддерживаемые архитектуры: **`linux/amd64-v3`** (AVX2/BMI2, автовыбор), **`linux/amd64`**, **`linux/arm64`**.
 
 Одна команда для **новой установки** и **обновления любого существующего сервера** (всегда ставит последнюю версию):
 
@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.5
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.6
 ```
 
 ### После установки
@@ -59,6 +59,23 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-27 19:15 (UTC+3)` — Релиз [`v3.13.0.6`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.6) — Крупная оптимизация CPU для Xray-core, X-UI и PostgreSQL (72 ядра / 100k–200k клиентов)
+- **Оптимизации Xray-core `26.12.22+singbox` (патчи `06`–`08` + `GOAMD64=v3`):**
+  - **Автовыбор сборки `GOAMD64=v3` (AVX2 + BMI2 + AES-NI):** CI собирает `x-ui-linux-amd64-v3.tar.gz` и `Xray-linux-64-v3.zip` рядом с универсальной `amd64` (`v1`); `install.sh`, `update.sh` и `downloadXRay` автоматически определяют флаги `/proc/cpuinfo` и ставят `-v3` (с прозрачным откатом на `amd64` на старых CPU).
+  - **Lock-free горячий путь статистики (`06-xray-core-stats-lockfree-hotpath.patch`):** в `app/stats/manager.go` добавлен `sync.Map` кэш `GetOrRegisterUserStats` + fast-path `RLock` в `GetOrRegisterCounter`/`GetOrRegisterOnlineMap` — устранён глобальный write-lock и склейка строк на каждом новом подключении.
+  - **Ленивый `context.WithCancel` в VLESS (`07-xray-core-vless-lazy-user-context.patch`):** контексты отмены создаются только для реально подключившихся пользователей, а не для 100k–200k оффлайновых.
+  - **Kernel zero-copy `splice(2)` для `socks` outbound (`08-xray-core-socks-outbound-splice.patch`):** в `proxy/socks/client.go` добавлен `CopyRawConnIfExist` (как в `freedom`) для TCP downlink через `vps-psiphon` и другие SOCKS5 outbound.
+- **Оптимизации X-UI и PostgreSQL:**
+  - **Частичный индекс `idx_clients_limit_ip_pos`** на `clients (id) WHERE limit_ip > 0` (убирает Seq Scan по 200k строкам в PostgreSQL).
+  - **Zero-alloc парсер статистики в `GetTraffic` (`internal/xray/api.go`):** убраны регулярные выражения и аллокации `ClientTraffic` для неизменившихся оффлайновых счётчиков.
+  - **Умный Go GC тюнинг (`GOGC` / `GOMEMLIMIT`):** для `xray` автоматически выставляется `GOGC=300` (при ≥4 ГБ RAM) и `GOMEMLIMIT=50% RAM` (переопределяется через `XRAY_GOGC` / `XRAY_GOMEMLIMIT`), для `x-ui` — `GOGC=200`.
+  - **Новые переключатели в Настройках панели (вкладка «Общие»):**
+    - **Сбор IP пользователей и проверка лимитов (`clientIpTrackingEnable`)** — **выключено по умолчанию** (экономит CPU X-UI, Xray API и PostgreSQL, когда `limitIp` не используется).
+    - **Встроенный DNS-кэш Xray (`xrayDnsCacheEnable`)** — **включено по умолчанию** (подставляет кэширующий `1.1.1.1`/`8.8.8.8`, если в шаблоне не заданы свои DNS — снимает нагрузку с `systemd-resolved`).
+    - **Минимальное логирование Xray (`xrayLowLogEnable`)** — **включено по умолчанию** (`loglevel=none`, `access=none`, с сохранением явного `debug`).
+    - **Оптимизация Sniffing (`xrayFastSniffingEnable`)** — **включено по умолчанию** (`routeOnly=true` на пользовательских входящих + исключение лишнего `quic`-сниффинга).
+- **Установщик и апдейтер (`install.sh` / `update.sh`):** добавлено безопасное обнаружение и завершение реально зависших `apt`/`dpkg`-локов + потоковый вывод `apt-get`.
 
 ### `2026-12-27 17:25 (UTC+3)` — Релиз [`v3.13.0.5`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.5) — Маркировка ядра Xray `26.12.22+singbox`
 - Встроенное пропатченное ядро Xray теперь возвращает версию **`26.12.22+singbox`** (`common/version/version.go`: `String()`), при этом байты протокола `Major/Minor/Patch` остаются `26/12/22` без изменений в REALITY handshake.

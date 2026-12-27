@@ -981,6 +981,10 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 		xrayConfig.OpenVPN = plan
 	}
 
+	// Apply high-scale Xray CPU optimization settings (minimal log, built-in DNS cache,
+	// routeOnly sniffing on user inbounds) before injecting internal sidecar bridges.
+	applyXrayPerformanceSettings(db, xrayConfig)
+
 	// Masters' rules join once the outbound list is final, so a rule to a subscription
 	// outbound resolves, and before the bridges below put their own rules in front.
 	masterRouting, err := masterRoutingRows(db)

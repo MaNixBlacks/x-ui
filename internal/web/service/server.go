@@ -1189,77 +1189,132 @@ func (s *ServerService) downloadXRay(version string) (string, error) {
 		arch = "s390x"
 	}
 
-	fileName := fmt.Sprintf("Xray-%s-%s.zip", osName, arch)
-	url := fmt.Sprintf("%s/%s/%s", xrayDownloadURL, version, fileName)
-	var downloadedPath string
-	err := s.settingService.WithGitHubFallbackClient(60*time.Second, func(client *http.Client, _ string) error {
-		req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
-		if reqErr != nil {
-			return NonRetryableGitHubError(reqErr)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			statusErr := fmt.Errorf("download xray: unexpected HTTP %d", resp.StatusCode)
-			if isRetryableGitHubStatus(resp.StatusCode) {
-				return statusErr
+	fileNames := []string{fmt.Sprintf("Xray-%s-%s.zip", osName, arch)}
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" && cpuSupportsAMD64v3() {
+		fileNames = []string{"Xray-linux-64-v3.zip", "Xray-linux-64.zip"}
+	}
+
+	var lastErr error
+	for idx, fileName := range fileNames {
+		url := fmt.Sprintf("%s/%s/%s", xrayDownloadURL, version, fileName)
+		var downloadedPath string
+		notFound := false
+		err := s.settingService.WithGitHubFallbackClient(60*time.Second, func(client *http.Client, _ string) error {
+			req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+			if reqErr != nil {
+				return NonRetryableGitHubError(reqErr)
 			}
-			return NonRetryableGitHubError(statusErr)
-		}
-		if resp.ContentLength > maxXrayArchiveBytes {
-			return NonRetryableGitHubError(fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes))
-		}
-
-		file, err := os.CreateTemp("", "xray-*.zip")
-		if err != nil {
-			return NonRetryableGitHubError(err)
-		}
-		path := file.Name()
-		ok := false
-		defer func() {
-			_ = file.Close()
-			if !ok {
-				_ = os.Remove(path)
+			resp, err := client.Do(req)
+			if err != nil {
+				return err
 			}
-		}()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				if resp.StatusCode == http.StatusNotFound {
+					notFound = true
+				}
+				statusErr := fmt.Errorf("download xray: unexpected HTTP %d", resp.StatusCode)
+				if isRetryableGitHubStatus(resp.StatusCode) {
+					return statusErr
+				}
+				return NonRetryableGitHubError(statusErr)
+			}
+			if resp.ContentLength > maxXrayArchiveBytes {
+				return NonRetryableGitHubError(fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes))
+			}
 
-		n, err := io.Copy(file, io.LimitReader(resp.Body, maxXrayArchiveBytes+1))
-		if err != nil {
-			return err
-		}
-		if n > maxXrayArchiveBytes {
-			return NonRetryableGitHubError(fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes))
-		}
+			file, err := os.CreateTemp("", "xray-*.zip")
+			if err != nil {
+				return NonRetryableGitHubError(err)
+			}
+			path := file.Name()
+			ok := false
+			defer func() {
+				_ = file.Close()
+				if !ok {
+					_ = os.Remove(path)
+				}
+			}()
 
-		// Verify the archive against the SHA2-256 published in the release's .dgst
-		// sidecar before installing it. TLS protects the transport, not the artifact;
-		// a corrupted or tampered asset must not be installed and run as xray.
-		want, err := s.fetchXrayDigestSHA256(client, url+".dgst")
-		if err != nil {
-			return err
-		}
-		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return NonRetryableGitHubError(err)
-		}
-		hasher := sha256.New()
-		if _, err := io.Copy(hasher, file); err != nil {
-			return NonRetryableGitHubError(err)
-		}
-		if got := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(got, want) {
-			return NonRetryableGitHubError(fmt.Errorf("Xray update aborted: the downloaded archive does not match the official SHA-256 checksum, so the image is corrupted or differs from the official release. Please exit and re-download the official image, then try again (expected %s, got %s)", want, got))
-		}
+			n, err := io.Copy(file, io.LimitReader(resp.Body, maxXrayArchiveBytes+1))
+			if err != nil {
+				return err
+			}
+			if n > maxXrayArchiveBytes {
+				return NonRetryableGitHubError(fmt.Errorf("download xray: archive exceeds %d bytes", maxXrayArchiveBytes))
+			}
 
-		ok = true
-		downloadedPath = path
-		return nil
-	})
-	if err != nil {
+			// Verify the archive against the SHA2-256 published in the release's .dgst
+			// sidecar before installing it. TLS protects the transport, not the artifact;
+			// a corrupted or tampered asset must not be installed and run as xray.
+			want, err := s.fetchXrayDigestSHA256(client, url+".dgst")
+			if err != nil {
+				return err
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				return NonRetryableGitHubError(err)
+			}
+			hasher := sha256.New()
+			if _, err := io.Copy(hasher, file); err != nil {
+				return NonRetryableGitHubError(err)
+			}
+			if got := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(got, want) {
+				return NonRetryableGitHubError(fmt.Errorf("Xray update aborted: the downloaded archive does not match the official SHA-256 checksum, so the image is corrupted or differs from the official release. Please exit and re-download the official image, then try again (expected %s, got %s)", want, got))
+			}
+
+			ok = true
+			downloadedPath = path
+			return nil
+		})
+		if err == nil {
+			return downloadedPath, nil
+		}
+		lastErr = err
+		if notFound && idx+1 < len(fileNames) {
+			logger.Infof("Optimized Xray asset %s not found in %s; falling back to %s", fileName, version, fileNames[idx+1])
+			continue
+		}
 		return "", err
 	}
-	return downloadedPath, nil
+	return "", lastErr
+}
+
+// cpuSupportsAMD64v3 checks Linux /proc/cpuinfo for the exact x86-64-v3 ISA feature set
+// required by GOAMD64=v3 (AVX, AVX2, BMI1, BMI2, F16C, FMA, MOVBE, POPCNT, SSE4.2, XSAVE, ABM/LZCNT).
+func cpuSupportsAMD64v3() bool {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		return false
+	}
+	raw, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return false
+	}
+	return parseCPUInfoSupportsAMD64v3(string(raw))
+}
+
+func parseCPUInfoSupportsAMD64v3(cpuinfo string) bool {
+	for line := range strings.SplitSeq(cpuinfo, "\n") {
+		if !strings.HasPrefix(line, "flags") {
+			continue
+		}
+		_, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		have := make(map[string]struct{}, 64)
+		for f := range strings.FieldsSeq(rest) {
+			have[f] = struct{}{}
+		}
+		for _, req := range []string{"avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "movbe", "popcnt", "sse4_2", "xsave"} {
+			if _, ok := have[req]; !ok {
+				return false
+			}
+		}
+		_, hasABM := have["abm"]
+		_, hasLZCNT := have["lzcnt"]
+		return hasABM || hasLZCNT
+	}
+	return false
 }
 
 // fetchXrayDigestSHA256 downloads the .dgst sidecar XTLS publishes next to each

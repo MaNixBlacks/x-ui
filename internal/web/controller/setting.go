@@ -137,6 +137,9 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 	allSetting := &form.AllSetting
 	oldTwoFactor, twoFactorErr := a.settingService.GetTwoFactorEnable()
 	oldPanelOutbound, _ := a.settingService.GetPanelOutbound()
+	oldXrayDnsCache, _ := a.settingService.GetXrayDnsCacheEnable()
+	oldXrayLowLog, _ := a.settingService.GetXrayLowLogEnable()
+	oldXrayFastSniff, _ := a.settingService.GetXrayFastSniffingEnable()
 	oldTgEnable, _ := a.settingService.GetTgbotEnabled()
 	oldTgToken, _ := a.settingService.GetTgBotToken()
 	oldTgChatId, _ := a.settingService.GetTgBotChatId()
@@ -170,12 +173,13 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 			err = bumpErr
 		}
 	}
-	if err == nil && form.PanelOutbound != oldPanelOutbound {
-		// The egress bridge lives in the generated config; reconcile the
-		// running core. One SOCKS inbound plus one routing rule — both
-		// hot-appliable, so this normally does not restart Xray.
+	xrayPerfChanged := form.XrayDnsCacheEnable != oldXrayDnsCache ||
+		form.XrayLowLogEnable != oldXrayLowLog ||
+		form.XrayFastSniffingEnable != oldXrayFastSniff
+	if err == nil && (form.PanelOutbound != oldPanelOutbound || xrayPerfChanged) {
+		// Reconcile the running core when panel egress or Xray performance settings change.
 		if applyErr := a.xrayService.RestartXray(false); applyErr != nil {
-			logger.Warning("apply panel outbound change failed:", applyErr)
+			logger.Warning("apply panel xray setting change failed:", applyErr)
 		}
 	}
 	// UpdateAllSetting already restored a redacted-blank token, so allSetting.TgBotToken is the effective value to compare.

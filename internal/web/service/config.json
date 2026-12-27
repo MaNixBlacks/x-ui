@@ -21,7 +21,7 @@
     "access": "none",
     "dnsLog": false,
     "error": "",
-    "loglevel": "warning",
+    "loglevel": "none",
     "maskAddress": ""
   },
   "metrics": {

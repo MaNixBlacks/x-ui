@@ -1,0 +1,240 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index f7811ab..b15de52 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -143,27 +143,21 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link)
+ 
+ 	if user != nil && len(user.Email) > 0 {
+ 		p := d.policy.ForLevel(user.Level)
+-		if p.Stats.UserUplink {
+-			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+-			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
+-				inboundLink.Writer = &buf.SizeStatWriter{
+-					Counter: c,
+-					Writer:  inboundLink.Writer,
+-				}
++		up, down, om := d.stats.GetOrRegisterUserStats(user.Email, p.Stats.UserUplink, p.Stats.UserDownlink, p.Stats.UserOnline)
++		if up != nil {
++			inboundLink.Writer = &buf.SizeStatWriter{
++				Counter: up,
++				Writer:  inboundLink.Writer,
+ 			}
+ 		}
+-		if p.Stats.UserDownlink {
+-			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
+-			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
+-				outboundLink.Writer = &buf.SizeStatWriter{
+-					Counter: c,
+-					Writer:  outboundLink.Writer,
+-				}
++		if down != nil {
++			outboundLink.Writer = &buf.SizeStatWriter{
++				Counter: down,
++				Writer:  outboundLink.Writer,
+ 			}
+ 		}
+-
+-		if p.Stats.UserOnline {
+-			trackOnlineIP(ctx, d.stats, user.Email, sessionInbound.Source.Address.String())
++		if om != nil {
++			trackOnlineIPMap(ctx, om, sessionInbound.Source.Address.String())
+ 		}
+ 	}
+ 
+@@ -181,21 +175,16 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
+ 
+ 	if user != nil && len(user.Email) > 0 {
+ 		p := policyManager.ForLevel(user.Level)
+-		if p.Stats.UserUplink {
+-			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+-			uplinkCounter, _ = statsManager.GetOrRegisterCounter(name)
+-		}
+-		if p.Stats.UserDownlink {
+-			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
+-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
+-				link.Writer = &buf.SizeStatWriter{
+-					Counter: c,
+-					Writer:  link.Writer,
+-				}
++		up, down, om := statsManager.GetOrRegisterUserStats(user.Email, p.Stats.UserUplink, p.Stats.UserDownlink, p.Stats.UserOnline)
++		uplinkCounter = up
++		if down != nil {
++			link.Writer = &buf.SizeStatWriter{
++				Counter: down,
++				Writer:  link.Writer,
+ 			}
+ 		}
+-		if p.Stats.UserOnline {
+-			trackOnlineIP(ctx, statsManager, user.Email, sessionInbound.Source.Address.String())
++		if om != nil {
++			trackOnlineIPMap(ctx, om, sessionInbound.Source.Address.String())
+ 		}
+ 	}
+ 
+@@ -207,9 +196,8 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
+ 	return link
+ }
+ 
+-func trackOnlineIP(ctx context.Context, sm *stats.Instance, email, ip string) {
+-	name := "user>>>" + email + ">>>online"
+-	if om, _ := sm.GetOrRegisterOnlineMap(name); om != nil {
++func trackOnlineIPMap(ctx context.Context, om stats.OnlineMap, ip string) {
++	if om != nil {
+ 		om.AddIP(ip)
+ 		context.AfterFunc(ctx, func() { om.RemoveIP(ip) })
+ 	}
+diff --git a/app/stats/manager.go b/app/stats/manager.go
+index b2aef90..035dfa3 100644
+--- a/app/stats/manager.go
++++ b/app/stats/manager.go
+@@ -7,12 +7,22 @@ import (
+ 	"github.com/xtls/xray-core/common/errors"
+ )
+ 
++type userStatsEntry struct {
++	uplink   Counter
++	downlink Counter
++	online   OnlineMap
++	hasUp    bool
++	hasDown  bool
++	hasOn    bool
++}
++
+ // Instance manages statistics. Its zero value has statistics disabled.
+ type Instance struct {
+ 	access     sync.RWMutex
+ 	counters   map[string]*counterImpl
+ 	onlineMaps map[string]*onlineMapImpl
+ 	channels   map[string]*ChannelImpl
++	userCache  sync.Map // email -> *userStatsEntry (lock-free hot path for connections)
+ 	running    bool
+ }
+ 
+@@ -47,6 +57,13 @@ func (m *Instance) GetOrRegisterCounter(name string) (Counter, error) {
+ 	if m.counters == nil {
+ 		return nil, errors.New("not implemented")
+ 	}
++	m.access.RLock()
++	if c, found := m.counters[name]; found {
++		m.access.RUnlock()
++		return c, nil
++	}
++	m.access.RUnlock()
++
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 
+@@ -59,6 +76,65 @@ func (m *Instance) GetOrRegisterCounter(name string) (Counter, error) {
+ 	return c, nil
+ }
+ 
++// GetOrRegisterUserStats returns cached per-user traffic counters and online map
++// via a lock-free sync.Map read on the hot path, avoiding string allocations and
++// global RWMutex contention across cores on every new connection.
++func (m *Instance) GetOrRegisterUserStats(email string, wantUp, wantDown, wantOnline bool) (Counter, Counter, OnlineMap) {
++	if m == nil || m.counters == nil || email == "" || (!wantUp && !wantDown && !wantOnline) {
++		return nil, nil, nil
++	}
++	var prev *userStatsEntry
++	if v, ok := m.userCache.Load(email); ok {
++		e := v.(*userStatsEntry)
++		if (!wantUp || e.hasUp) && (!wantDown || e.hasDown) && (!wantOnline || e.hasOn) {
++			var up, down Counter
++			var om OnlineMap
++			if wantUp {
++				up = e.uplink
++			}
++			if wantDown {
++				down = e.downlink
++			}
++			if wantOnline {
++				om = e.online
++			}
++			return up, down, om
++		}
++		prev = e
++	}
++
++	next := &userStatsEntry{}
++	if prev != nil {
++		*next = *prev
++	}
++	if wantUp && !next.hasUp {
++		next.uplink, _ = m.GetOrRegisterCounter("user>>>" + email + ">>>traffic>>>uplink")
++		next.hasUp = true
++	}
++	if wantDown && !next.hasDown {
++		next.downlink, _ = m.GetOrRegisterCounter("user>>>" + email + ">>>traffic>>>downlink")
++		next.hasDown = true
++	}
++	if wantOnline && !next.hasOn {
++		next.online, _ = m.GetOrRegisterOnlineMap("user>>>" + email + ">>>online")
++		next.hasOn = true
++	}
++	m.userCache.Store(email, next)
++
++	var up, down Counter
++	var om OnlineMap
++	if wantUp {
++		up = next.uplink
++	}
++	if wantDown {
++		down = next.downlink
++	}
++	if wantOnline {
++		om = next.online
++	}
++	return up, down, om
++}
++
+ func (m *Instance) UnregisterCounter(name string) error {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+@@ -66,10 +142,25 @@ func (m *Instance) UnregisterCounter(name string) error {
+ 	if _, found := m.counters[name]; found {
+ 		errors.LogDebug(context.Background(), "remove counter ", name)
+ 		delete(m.counters, name)
++		m.invalidateUserCache(name)
+ 	}
+ 	return nil
+ }
+ 
++func (m *Instance) invalidateUserCache(statName string) {
++	const prefix = "user>>>"
++	if len(statName) <= len(prefix) || statName[:len(prefix)] != prefix {
++		return
++	}
++	rest := statName[len(prefix):]
++	for i := 0; i+2 < len(rest); i++ {
++		if rest[i] == '>' && rest[i+1] == '>' && rest[i+2] == '>' {
++			m.userCache.Delete(rest[:i])
++			return
++		}
++	}
++}
++
+ func (m *Instance) GetCounter(name string) Counter {
+ 	m.access.RLock()
+ 	defer m.access.RUnlock()
+@@ -112,6 +203,13 @@ func (m *Instance) GetOrRegisterOnlineMap(name string) (OnlineMap, error) {
+ 	if m.counters == nil {
+ 		return nil, errors.New("not implemented")
+ 	}
++	m.access.RLock()
++	if om, found := m.onlineMaps[name]; found {
++		m.access.RUnlock()
++		return om, nil
++	}
++	m.access.RUnlock()
++
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 
+@@ -131,6 +229,7 @@ func (m *Instance) UnregisterOnlineMap(name string) error {
+ 	if _, found := m.onlineMaps[name]; found {
+ 		errors.LogDebug(context.Background(), "remove onlineMapImpl ", name)
+ 		delete(m.onlineMaps, name)
++		m.invalidateUserCache(name)
+ 	}
+ 	return nil
+ }

@@ -347,6 +347,23 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
 
               <SettingListItem
                 paddings="small"
+                title={t('pages.settings.clientIpTrackingEnable')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="clientIpTrackingEnable"
+                    value={allSetting.clientIpTrackingEnable}
+                  />
+                }
+                description={t('pages.settings.clientIpTrackingEnableDesc')}
+              >
+                <Switch
+                  checked={allSetting.clientIpTrackingEnable}
+                  onChange={(v) => updateSetting({ clientIpTrackingEnable: v })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
                 title={t('pages.settings.ipLimitAllowlist')}
                 description={t('pages.settings.ipLimitAllowlistDesc')}
               >
@@ -354,6 +371,57 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
                   value={allSetting.ipLimitAllowlist}
                   placeholder="203.0.113.10,198.51.100.0/24"
                   onChange={(e) => updateSetting({ ipLimitAllowlist: e.target.value })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.xrayDnsCacheEnable')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="xrayDnsCacheEnable"
+                    value={allSetting.xrayDnsCacheEnable}
+                  />
+                }
+                description={t('pages.settings.xrayDnsCacheEnableDesc')}
+              >
+                <Switch
+                  checked={allSetting.xrayDnsCacheEnable}
+                  onChange={(v) => updateSetting({ xrayDnsCacheEnable: v })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.xrayLowLogEnable')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="xrayLowLogEnable"
+                    value={allSetting.xrayLowLogEnable}
+                  />
+                }
+                description={t('pages.settings.xrayLowLogEnableDesc')}
+              >
+                <Switch
+                  checked={allSetting.xrayLowLogEnable}
+                  onChange={(v) => updateSetting({ xrayLowLogEnable: v })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.xrayFastSniffingEnable')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="xrayFastSniffingEnable"
+                    value={allSetting.xrayFastSniffingEnable}
+                  />
+                }
+                description={t('pages.settings.xrayFastSniffingEnableDesc')}
+              >
+                <Switch
+                  checked={allSetting.xrayFastSniffingEnable}
+                  onChange={(v) => updateSetting({ xrayFastSniffingEnable: v })}
                 />
               </SettingListItem>
 

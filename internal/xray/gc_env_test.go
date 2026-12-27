@@ -1,0 +1,48 @@
+package xray
+
+import "testing"
+
+func TestParseClientAndTagTrafficStat(t *testing.T) {
+	email, isDown, ok := parseClientTrafficStat("user>>>alice@example.com>>>traffic>>>downlink")
+	if !ok || email != "alice@example.com" || !isDown {
+		t.Fatalf("downlink parse = (%q, %v, %v), want (alice@example.com, true, true)", email, isDown, ok)
+	}
+	email, isDown, ok = parseClientTrafficStat("user>>>bob>>>traffic>>>uplink")
+	if !ok || email != "bob" || isDown {
+		t.Fatalf("uplink parse = (%q, %v, %v), want (bob, false, true)", email, isDown, ok)
+	}
+	if _, _, ok := parseClientTrafficStat("user>>>a>b>>>traffic>>>uplink"); ok {
+		t.Fatal("email containing '>' must be rejected")
+	}
+	if _, _, ok := parseClientTrafficStat("inbound>>>in-443>>>traffic>>>uplink"); ok {
+		t.Fatal("inbound stat must not parse as client stat")
+	}
+
+	kind, tag, isDown, ok := parseTagTrafficStat("inbound>>>vless-443>>>traffic>>>uplink")
+	if !ok || kind != "inbound" || tag != "vless-443" || isDown {
+		t.Fatalf("inbound parse = (%q, %q, %v, %v)", kind, tag, isDown, ok)
+	}
+	kind, tag, isDown, ok = parseTagTrafficStat("outbound>>>psiphon_1>>>traffic>>>downlink")
+	if !ok || kind != "outbound" || tag != "psiphon_1" || !isDown {
+		t.Fatalf("outbound parse = (%q, %q, %v, %v)", kind, tag, isDown, ok)
+	}
+}
+
+func TestDefaultXrayGCSettings(t *testing.T) {
+	const gib = 1 << 30
+	if gogc, lim := defaultXrayGCSettings(128 * gib); gogc != "300" || lim != "65536MiB" {
+		t.Fatalf("128GiB => (%q, %q), want (300, 65536MiB)", gogc, lim)
+	}
+	if gogc, lim := defaultXrayGCSettings(4 * gib); gogc != "300" || lim != "2048MiB" {
+		t.Fatalf("4GiB => (%q, %q), want (300, 2048MiB)", gogc, lim)
+	}
+	if gogc, lim := defaultXrayGCSettings(2 * gib); gogc != "200" || lim != "1126MiB" {
+		t.Fatalf("2GiB => (%q, %q), want (200, 1126MiB)", gogc, lim)
+	}
+	if gogc, lim := defaultXrayGCSettings(512 << 20); gogc != "200" || lim != "384MiB" {
+		t.Fatalf("512MiB => (%q, %q), want (200, 384MiB)", gogc, lim)
+	}
+	if gogc, lim := defaultXrayGCSettings(0); gogc != "200" || lim != "" {
+		t.Fatalf("unknown RAM => (%q, %q), want (200, '')", gogc, lim)
+	}
+}

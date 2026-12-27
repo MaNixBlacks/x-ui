@@ -106,6 +106,28 @@ arch() {
 
 echo "Arch: $(arch)"
 
+cpu_supports_amd64_v3() {
+    [[ "$(arch)" == "amd64" && -r /proc/cpuinfo ]] || return 1
+    local flags f
+    flags="$(grep -m1 '^flags[[:space:]]*:' /proc/cpuinfo 2> /dev/null || true)"
+    [[ -n "$flags" ]] || return 1
+    for f in avx avx2 bmi1 bmi2 f16c fma movbe popcnt sse4_2 xsave; do
+        [[ " $flags " == *" $f "* ]] || return 1
+    done
+    [[ " $flags " == *" abm "* || " $flags " == *" lzcnt "* ]] || return 1
+    return 0
+}
+
+release_arch() {
+    local a
+    a="$(arch)"
+    if [[ "$a" == "amd64" ]] && cpu_supports_amd64_v3; then
+        echo "amd64-v3"
+    else
+        echo "$a"
+    fi
+}
+
 gen_random_string() {
     local length="$1"
     openssl rand -base64 $((length * 2)) \
@@ -1325,15 +1347,26 @@ update_x-ui() {
     # they are checked at that point instead of here.
     [[ $release == "alpine" ]] && require_repo_files "${script_ref}" "x-ui.rc"
     stage_dir="$(mktemp -d "${parent_dir}/.x-ui-update-stage.XXXXXX")" || _fail "ERROR: Failed to create staging directory in ${parent_dir}"
-    archive="${stage_dir}/x-ui-linux-$(arch).tar.gz"
-    "${curl_cmd[@]}" -fLRo "${archive}" "https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz" 2> /dev/null
-    if [[ $? -ne 0 ]]; then
-        _fail "ERROR: Failed to download x-ui, please be sure that your server can access GitHub"
+    local dl_arch release_url
+    dl_arch="$(release_arch)"
+    archive="${stage_dir}/x-ui-linux-${dl_arch}.tar.gz"
+    release_url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-${dl_arch}.tar.gz"
+    echo -e "Selected release package architecture: ${dl_arch}"
+    if ! "${curl_cmd[@]}" -fLRo "${archive}" "${release_url}" 2> /dev/null; then
+        if [[ "${dl_arch}" != "$(arch)" ]]; then
+            echo -e "${yellow}Optimized ${dl_arch} package unavailable for ${tag_version}; falling back to $(arch)...${plain}"
+            dl_arch="$(arch)"
+            archive="${stage_dir}/x-ui-linux-${dl_arch}.tar.gz"
+            release_url="https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-${dl_arch}.tar.gz"
+            "${curl_cmd[@]}" -fLRo "${archive}" "${release_url}" 2> /dev/null || _fail "ERROR: Failed to download x-ui, please be sure that your server can access GitHub"
+        else
+            _fail "ERROR: Failed to download x-ui, please be sure that your server can access GitHub"
+        fi
     fi
     if [[ ! -s "${archive}" ]]; then
         _fail "ERROR: Downloaded x-ui release archive is empty, please be sure that your server can access GitHub"
     fi
-    verify_release_checksum "https://github.com/MaNixBlacks/x-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz" "${archive}" "${requested_tag}" || _fail "ERROR: Release checksum verification failed. The current installation is untouched."
+    verify_release_checksum "${release_url}" "${archive}" "${requested_tag}" || _fail "ERROR: Release checksum verification failed. The current installation is untouched."
 
     # Extract and verify the release archive in staging BEFORE stopping or
     # modifying the live installation, so corrupt downloads never brick the panel.

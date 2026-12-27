@@ -1,0 +1,123 @@
+diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
+index fc5fede..2a1cf27 100644
+--- a/proxy/vless/inbound/inbound.go
++++ b/proxy/vless/inbound/inbound.go
+@@ -183,12 +183,13 @@ func (h *Handler) GetReverse(a *vless.MemoryAccount) (*reverse.PublicEndpoint, e
+ 	tag := a.Reverse.Tag
+ 	// Do not let the first reverse connection become the default outbound.
+ 	// Wait outside reverseMu so user removal and shutdown can cancel the wait.
++	acctCtx := h.validator.UserContext(u)
+ 	for h.outboundHandlerManager.GetDefaultHandler() == nil && len(h.outboundHandlerManager.ListHandlers(h.ctx)) == 0 {
+ 		select {
+ 		case <-h.ctx.Done():
+ 			return nil, h.ctx.Err()
+-		case <-a.Ctx.Done():
+-			return nil, a.Ctx.Err()
++		case <-acctCtx.Done():
++			return nil, acctCtx.Err()
+ 		case <-time.After(time.Second):
+ 		}
+ 	}
+@@ -577,7 +578,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 	account := request.User.Account.(*vless.MemoryAccount)
+ 
+ 	var cancel context.CancelFunc
+-	ctx, cancel = c.ContextWithParents(ctx, account.Ctx)
++	ctx, cancel = c.ContextWithParents(ctx, h.validator.UserContext(request.User))
+ 	defer cancel()
+ 
+ 	if account.Reverse != nil && request.Command != protocol.RequestCommandRvs {
+diff --git a/proxy/vless/validator.go b/proxy/vless/validator.go
+index 06568ff..85502d1 100644
+--- a/proxy/vless/validator.go
++++ b/proxy/vless/validator.go
+@@ -3,6 +3,7 @@ package vless
+ import (
+ 	"context"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/protocol"
+@@ -17,6 +18,7 @@ type Validator interface {
+ 	GetByEmail(email string) *protocol.MemoryUser
+ 	GetAll() []*protocol.MemoryUser
+ 	GetCount() int64
++	UserContext(u *protocol.MemoryUser) context.Context
+ }
+ 
+ func ProcessUUID(id [16]byte) [16]byte {
+@@ -29,8 +31,10 @@ func ProcessUUID(id [16]byte) [16]byte {
+ type MemoryValidator struct {
+ 	ctx context.Context
+ 	// Considering email's usage here, map + sync.Mutex/RWMutex may have better performance.
+-	email utils.TypedSyncMap[string, *protocol.MemoryUser]
+-	users utils.TypedSyncMap[[16]byte, *protocol.MemoryUser]
++	email     utils.TypedSyncMap[string, *protocol.MemoryUser]
++	users     utils.TypedSyncMap[[16]byte, *protocol.MemoryUser]
++	activeCtx utils.TypedSyncMap[*MemoryAccount, context.Context]
++	ctxMu     sync.Mutex
+ }
+ 
+ func NewMemoryValidator(ctx context.Context) *MemoryValidator {
+@@ -38,9 +42,12 @@ func NewMemoryValidator(ctx context.Context) *MemoryValidator {
+ }
+ 
+ // Add a VLESS user, Email must be empty or unique.
++// Context cancellation is initialized lazily on first active connection to avoid
++// retaining hundreds of thousands of cancelCtx objects for offline users.
+ func (v *MemoryValidator) Add(u *protocol.MemoryUser) error {
+ 	a := u.Account.(*MemoryAccount)
+-	a.Ctx, a.Cancel = context.WithCancel(v.ctx)
++	a.Ctx = nil
++	a.Cancel = nil
+ 	if u.Email != "" {
+ 		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
+ 		if loaded {
+@@ -64,10 +71,45 @@ func (v *MemoryValidator) Del(e string) error {
+ 	v.email.Delete(le)
+ 	a := u.Account.(*MemoryAccount)
+ 	v.users.Delete(ProcessUUID(a.ID.UUID()))
+-	a.Cancel()
++	v.ctxMu.Lock()
++	v.activeCtx.Delete(a)
++	cancel := a.Cancel
++	v.ctxMu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
+ 	return nil
+ }
+ 
++// UserContext returns the cancellable context for an active user, allocating it
++// lazily on first connection and caching it in a lock-free map for subsequent connections.
++func (v *MemoryValidator) UserContext(u *protocol.MemoryUser) context.Context {
++	a := u.Account.(*MemoryAccount)
++	if ctx, ok := v.activeCtx.Load(a); ok {
++		return ctx
++	}
++	v.ctxMu.Lock()
++	if a.Ctx == nil {
++		parent := v.ctx
++		if parent == nil {
++			parent = context.Background()
++		}
++		ctx, cancel := context.WithCancel(parent)
++		cur, _ := v.users.Load(ProcessUUID(a.ID.UUID()))
++		if cur != u {
++			cancel()
++		}
++		a.Ctx = ctx
++		a.Cancel = cancel
++		if cur == u {
++			v.activeCtx.Store(a, ctx)
++		}
++	}
++	ctx := a.Ctx
++	v.ctxMu.Unlock()
++	return ctx
++}
++
+ // Get a VLESS user with UUID, nil if user doesn't exist.
+ func (v *MemoryValidator) Get(id uuid.UUID) *protocol.MemoryUser {
+ 	u, _ := v.users.Load(ProcessUUID(id))

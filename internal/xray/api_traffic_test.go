@@ -345,7 +345,8 @@ func TestGetTrafficWithCoverageDistinguishesPartialAndBaseline(t *testing.T) {
 	})
 }
 
-// Family-targeted regex dispatch preserves full zero-delta rosters, mixed deltas, pruning, and coverage (#7536).
+// Zero-allocation stat parser skips unchanged existing idle counters while keeping
+// baselines, pruning, coverage, and non-zero/newly-appearing deltas intact.
 func TestGetTrafficPreservesFullZeroDeltaRosterBaselinesPruningAndCoverage(t *testing.T) {
 	api := startFakeStats(t, [][]*statsService.Stat{
 		{
@@ -376,12 +377,13 @@ func TestGetTrafficPreservesFullZeroDeltaRosterBaselinesPruningAndCoverage(t *te
 			stat("inbound>>>quiet-in>>>traffic>>>downlink", 60),
 			stat("outbound>>>quiet-out>>>traffic>>>uplink", 70),
 		},
-		// Round 3: mixed@x moves only downlink (+2048); idle@x and quiet-in/out stay unchanged.
+		// Round 3: mixed@x moves only downlink (+2048); brand-new@x appears with 0 bytes; idle@x stays unchanged.
 		{
 			stat("user>>>idle@x>>>traffic>>>uplink", 100),
 			stat("user>>>idle@x>>>traffic>>>downlink", 200),
 			stat("user>>>mixed@x>>>traffic>>>uplink", 300),
 			stat("user>>>mixed@x>>>traffic>>>downlink", 2448),
+			stat("user>>>brand-new@x>>>traffic>>>uplink", 0),
 			stat("inbound>>>quiet-in>>>traffic>>>uplink", 50),
 			stat("inbound>>>quiet-in>>>traffic>>>downlink", 60),
 			stat("outbound>>>quiet-out>>>traffic>>>uplink", 70),
@@ -399,8 +401,8 @@ func TestGetTrafficPreservesFullZeroDeltaRosterBaselinesPruningAndCoverage(t *te
 	if !cov.Complete() {
 		t.Fatalf("all-zero poll coverage = %+v, want complete", cov)
 	}
-	if len(tags) != 2 || len(clients) != 2 {
-		t.Fatalf("all-zero poll returned tags=%d clients=%d, want full roster 2/2", len(tags), len(clients))
+	if len(tags) != 2 || len(clients) != 0 {
+		t.Fatalf("all-zero poll returned tags=%d clients=%d, want tags=2 active-clients=0", len(tags), len(clients))
 	}
 	if got := api.StatsLastValues["user>>>idle@x>>>traffic>>>uplink"]; got != 100 {
 		t.Fatalf("idle@x baseline = %d, want 100 preserved", got)
@@ -417,28 +419,26 @@ func TestGetTrafficPreservesFullZeroDeltaRosterBaselinesPruningAndCoverage(t *te
 		t.Fatalf("mixed poll coverage = %+v, want complete", cov)
 	}
 	if len(tags) != 2 || len(clients) != 2 {
-		t.Fatalf("mixed poll returned tags=%d clients=%d, want full roster 2/2", len(tags), len(clients))
+		t.Fatalf("mixed poll returned tags=%d clients=%d, want tags=2 clients=2 (mixed@x + brand-new@x)", len(tags), len(clients))
 	}
 	byEmail := clientTrafficByEmail(t, clients)
 	if mixed := byEmail["mixed@x"]; mixed == nil || mixed.Up != 0 || mixed.Down != 2048 {
 		t.Fatalf("mixed@x = %+v, want Up=0 Down=2048", mixed)
 	}
-	if idle := byEmail["idle@x"]; idle == nil || idle.Up != 0 || idle.Down != 0 {
-		t.Fatalf("idle@x = %+v, want Up=0 Down=0", idle)
+	if fresh := byEmail["brand-new@x"]; fresh == nil || fresh.Up != 0 || fresh.Down != 0 {
+		t.Fatalf("brand-new@x = %+v, want Up=0 Down=0 on first appearance", fresh)
+	}
+	if _, ok := byEmail["idle@x"]; ok {
+		t.Fatalf("idle@x should be skipped when unchanged")
 	}
 
-	// Drain (GetCompleteTraffic) retains zero-delta rows identically.
+	// Drain (GetCompleteTraffic) with no movement returns 0 idle clients and preserves tags.
 	tagsZero, clientsZero, err := api.GetCompleteTraffic(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("GetCompleteTraffic all-zero: %v", err)
 	}
-	if len(tagsZero) != 2 || len(clientsZero) != 2 {
-		t.Fatalf("GetCompleteTraffic all-zero returned tags=%d clients=%d, want 2/2", len(tagsZero), len(clientsZero))
-	}
-	for _, c := range clientsZero {
-		if c.Up != 0 || c.Down != 0 {
-			t.Fatalf("GetCompleteTraffic client %+v had non-zero delta", c)
-		}
+	if len(tagsZero) != 2 || len(clientsZero) != 0 {
+		t.Fatalf("GetCompleteTraffic all-zero returned tags=%d clients=%d, want 2/0", len(tagsZero), len(clientsZero))
 	}
 }
 
@@ -521,8 +521,8 @@ func BenchmarkGetTrafficWithCoverageMostlyIdle(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		_, clients, cov, err := api.GetTrafficWithCoverage()
-		if err != nil || !cov.Complete() || len(clients) != totalUsers {
-			b.Fatalf("unexpected bench poll: clients=%d want=%d cov=%+v err=%v", len(clients), totalUsers, cov, err)
+		if err != nil || !cov.Complete() || len(clients) != activeUsers {
+			b.Fatalf("unexpected bench poll: clients=%d want=%d cov=%+v err=%v", len(clients), activeUsers, cov, err)
 		}
 	}
 }
