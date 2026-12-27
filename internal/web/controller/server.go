@@ -49,9 +49,7 @@ type ServerController struct {
 // NewServerController creates a new ServerController, initializes routes, and starts background tasks.
 func NewServerController(g *gin.RouterGroup) *ServerController {
 	a := &ServerController{}
-	if persist, _ := a.settingService.GetMetricsHistoryPersistEnable(); persist {
-		service.RestoreSystemMetrics()
-	}
+	service.RestoreSystemMetrics()
 	a.initRouter(g)
 	a.startTask()
 	return a
@@ -110,28 +108,15 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 // the cross-service side effects (xrayMetrics sample + websocket broadcast).
 func (a *ServerController) startTask() {
 	c := global.GetWebServer().GetCron()
-	const idleStatusRefreshInterval = 10 * time.Second
-	var lastRefresh time.Time
 	_, _ = c.AddFunc("@every 2s", func() {
-		now := time.Now()
-		hasWS := websocket.HasClients()
-		if !hasWS && a.serverService.LastStatus() != nil && !lastRefresh.IsZero() && now.Sub(lastRefresh) < idleStatusRefreshInterval {
-			return
-		}
-		lastRefresh = now
 		status := a.serverService.RefreshStatus()
 		if status == nil {
 			return
 		}
-		a.xrayMetricsService.Sample(now)
-		if hasWS {
-			websocket.BroadcastStatus(status)
-		}
+		a.xrayMetricsService.Sample(time.Now())
+		websocket.BroadcastStatus(status)
 	})
 	_, _ = c.AddFunc("@every 1m", func() {
-		if persist, _ := a.settingService.GetMetricsHistoryPersistEnable(); !persist {
-			return
-		}
 		if err := service.PersistSystemMetrics(); err != nil {
 			logger.Warning("persist system metrics failed:", err)
 		}

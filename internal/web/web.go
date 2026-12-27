@@ -925,10 +925,8 @@ func (s *Server) stop(ctx context.Context, stopXray bool, stopTgBot bool) error 
 			return nil
 		})
 	}
-	if persist, _ := s.settingService.GetMetricsHistoryPersistEnable(); persist {
-		if err := runPanelStopPhase("system metrics", service.PersistSystemMetrics); err != nil {
-			logger.Warning("persist system metrics on shutdown failed:", err)
-		}
+	if err := runPanelStopPhase("system metrics", service.PersistSystemMetrics); err != nil {
+		logger.Warning("persist system metrics on shutdown failed:", err)
 	}
 	if stopXray {
 		service.StopTrafficWriter()

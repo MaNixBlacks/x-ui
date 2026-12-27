@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.10
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.11
 ```
 
 ### После установки
@@ -59,6 +59,12 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-28 01:05 (UTC+3)` — Релиз [`v3.13.0.11`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.11) — Возврат штатного сбора системной статистики и истории графиков
+- **Возвращено штатное поведение системных метрик 3X-UI (`internal/web/controller/server.go`, `web.go`):**
+  - `RefreshStatus` и `XrayMetricsService.Sample` снова выполняются каждые **2 секунды 24/7** независимо от наличия открытых WebSocket-вкладок.
+  - Восстановление (`RestoreSystemMetrics`) при запуске и сохранение 7-дневной истории системных графиков на диск (`PersistSystemMetrics` раз в минуту и при остановке панели) снова работают безусловно; настройка `metricsHistoryPersistEnable` полностью удалена из бэкенда, фронтенда и переводов.
+  - Все внутренние оптимизации CPU/RAM (`01`–`13` в Xray-core, `O(1)` `sockstat`, кэширование пустых таблиц, `gzip.BestSpeed`, лёгкий `lastOnline`, PR `#7871`) сохранены.
 
 ### `2026-12-28 00:45 (UTC+3)` — Релиз [`v3.13.0.10`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.10) — Zero-buffer idle ReadV, 64-шардовый VLESS validator, zero-reflection Addons и бэкпорты оптимизаций сообщества
 - **Xray-core (патч `13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch`, 100% без изменения поведения протокола):**

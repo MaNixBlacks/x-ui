@@ -18,18 +18,9 @@ func TestXrayPerfSettings(t *testing.T) {
 	db := database.GetDB()
 	ss := &SettingService{}
 
-	// Defaults: clientIpTrackingEnable=false; metricsHistoryPersistEnable=false; xrayDnsCacheEnable=true.
+	// Defaults: clientIpTrackingEnable=false; xrayDnsCacheEnable=true.
 	if enabled, err := ss.GetClientIpTrackingEnable(); err != nil || enabled {
 		t.Fatalf("default clientIpTrackingEnable = (%v, %v), want (false, nil)", enabled, err)
-	}
-	if enabled, err := ss.GetMetricsHistoryPersistEnable(); err != nil || enabled {
-		t.Fatalf("default metricsHistoryPersistEnable = (%v, %v), want (false, nil)", enabled, err)
-	}
-	if err := ss.SetMetricsHistoryPersistEnable(true); err != nil {
-		t.Fatalf("SetMetricsHistoryPersistEnable(true): %v", err)
-	}
-	if enabled, err := ss.GetMetricsHistoryPersistEnable(); err != nil || !enabled {
-		t.Fatalf("metricsHistoryPersistEnable after set = (%v, %v), want (true, nil)", enabled, err)
 	}
 
 	origLog := `{"loglevel":"warning","access":"/var/log/access.log"}`

@@ -4,6 +4,13 @@
 
 ---
 
+## `2026-12-28 01:05 (UTC+3)` — `v3.13.0.11` — Возврат штатного сбора системной статистики и истории графиков
+
+- **`internal/web/controller/server.go`, `internal/web/web.go`:** возвращён безусловный тик `RefreshStatus` + `XrayMetricsService.Sample` каждые **2с 24/7**, а также безусловные `RestoreSystemMetrics` при старте и `PersistSystemMetrics` (раз в минуту и на shutdown).
+- **`internal/web/entity/entity.go`, `internal/web/service/{setting,xray_perf_test}.go`, `internal/web/translation/{en-US,ru-RU}.json`, `frontend/src/{models/setting,schemas/setting,pages/settings/GeneralTab}`:** полностью удалена настройка `metricsHistoryPersistEnable`.
+
+---
+
 ## `2026-12-28 00:45 (UTC+3)` — `v3.13.0.10` — Zero-buffer idle ReadV, 64-шардовый VLESS validator, zero-reflection Addons и бэкпорты оптимизаций (`13` + `#7871`)
 
 - **`xray-patches/13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch`:**

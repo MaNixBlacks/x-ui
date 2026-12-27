@@ -393,23 +393,6 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
 
               <SettingListItem
                 paddings="small"
-                title={t('pages.settings.metricsHistoryPersistEnable')}
-                badge={
-                  <DefaultSettingTag
-                    settingKey="metricsHistoryPersistEnable"
-                    value={allSetting.metricsHistoryPersistEnable}
-                  />
-                }
-                description={t('pages.settings.metricsHistoryPersistEnableDesc')}
-              >
-                <Switch
-                  checked={allSetting.metricsHistoryPersistEnable}
-                  onChange={(v) => updateSetting({ metricsHistoryPersistEnable: v })}
-                />
-              </SettingListItem>
-
-              <SettingListItem
-                paddings="small"
                 title={t('pages.settings.panelOutbound')}
                 description={t('pages.settings.panelOutboundDesc')}
               >

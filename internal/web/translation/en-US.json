@@ -1981,8 +1981,6 @@
       "clientIpTrackingEnableDesc": "Poll live client IP addresses from Xray every 10s for IP history and limitIp enforcement. Disabled by default to reduce CPU and PostgreSQL load on high-scale servers.",
       "xrayDnsCacheEnable": "Xray built-in DNS cache",
       "xrayDnsCacheEnableDesc": "Inject built-in cached DNS (1.1.1.1, 8.8.8.8) when no custom DNS servers are configured in the Xray template, reducing systemd-resolved CPU overhead.",
-      "metricsHistoryPersistEnable": "Persist 7-day metrics history to disk",
-      "metricsHistoryPersistEnableDesc": "Save system CPU/RAM/network history snapshots to disk every minute so charts survive panel restarts. Disabled by default to reduce disk I/O and CPU on nodes (in-memory live charts remain active).",
       "ipLimitAllowlist": "IP limit allowlist",
       "ipLimitAllowlistDesc": "Addresses and networks that the IP limit never counts and never bans, so a shared office or campus address cannot use up a client's limit. Comma-separated, IP or CIDR.",
       "subBalancers": {
