@@ -404,12 +404,12 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
               >
                 <Select
                   style={{ width: '100%' }}
-                  value={allSetting.torrentBlockerMode || 'auto'}
+                  value={allSetting.torrentBlockerMode || 'off'}
                   onChange={(v) => updateSetting({ torrentBlockerMode: v as TorrentBlockerMode })}
                   options={[
-                    { value: 'auto', label: t('pages.settings.torrentBlockerModeAuto') },
-                    { value: 'on', label: t('pages.settings.torrentBlockerModeOn') },
                     { value: 'off', label: t('pages.settings.torrentBlockerModeOff') },
+                    { value: 'on', label: t('pages.settings.torrentBlockerModeOn') },
+                    { value: 'auto', label: t('pages.settings.torrentBlockerModeAuto') },
                   ]}
                 />
               </SettingListItem>
@@ -427,12 +427,31 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
                     }
                     description={t('pages.settings.torrentBlockerDurationDesc')}
                   >
-                    <InputNumber
-                      value={allSetting.torrentBlockerDuration}
-                      min={30}
-                      max={86400}
+                    <Select
                       style={{ width: '100%' }}
-                      onChange={onNumber((v) => updateSetting({ torrentBlockerDuration: v }))}
+                      value={allSetting.torrentBlockerDuration || 300}
+                      onChange={(v) => updateSetting({ torrentBlockerDuration: Number(v) || 300 })}
+                      options={[
+                        { value: 60, label: t('pages.settings.torrentDuration1m') },
+                        { value: 180, label: t('pages.settings.torrentDuration3m') },
+                        { value: 300, label: t('pages.settings.torrentDuration5m') },
+                        { value: 600, label: t('pages.settings.torrentDuration10m') },
+                        { value: 900, label: t('pages.settings.torrentDuration15m') },
+                        { value: 1800, label: t('pages.settings.torrentDuration30m') },
+                        { value: 3600, label: t('pages.settings.torrentDuration1h') },
+                        { value: 10800, label: t('pages.settings.torrentDuration3h') },
+                        { value: 86400, label: t('pages.settings.torrentDuration24h') },
+                        ...([60, 180, 300, 600, 900, 1800, 3600, 10800, 86400].includes(
+                          allSetting.torrentBlockerDuration || 300,
+                        )
+                          ? []
+                          : [
+                              {
+                                value: allSetting.torrentBlockerDuration,
+                                label: `${allSetting.torrentBlockerDuration}s`,
+                              },
+                            ]),
+                      ]}
                     />
                   </SettingListItem>
 

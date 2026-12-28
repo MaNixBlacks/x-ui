@@ -67,13 +67,13 @@ func torrentEventKey(blockedAt int64, email, protocol string) string {
 func (s *TorrentBlockService) IsEffectivelyEnabled() (enabled bool, mode string) {
 	mode, err := s.settingService.GetTorrentBlockerMode()
 	if err != nil {
-		mode = "auto"
+		mode = "off"
 	}
 	if mode == "on" {
 		return true, mode
 	}
-	if mode == "off" {
-		return false, mode
+	if mode != "auto" {
+		return false, "off"
 	}
 	accessEnabled, err := s.settingService.GetAccessLogEnable()
 	if err != nil {

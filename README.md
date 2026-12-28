@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.14
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.15
 ```
 
 ### После установки
@@ -59,6 +59,12 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-29 00:55 (UTC+3)` — Релиз [`v3.13.0.15`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.15) — Торрент-блокер выкл. по умолчанию, выбор длительности, управление через `/panel/api/xray/update` и фикс счётчика активных
+- **Торрент-блокер отключён по умолчанию (`torrentBlockerMode = "off"`):** включается явно в `Настройки → Общие` либо передаётся контроллером при обновлении роутинга.
+- **Выбор длительности блокировки (`torrentBlockerDuration`):** удобный выпадающий выбор (1 / 3 / 5 / 10 / 15 / 30 мин / 1 / 3 / 24 ч, по умолчанию **5 минут / 300с**).
+- **Управление из `/panel/api/xray/update`:** принимает необязательные поля `torrentBlockerMode` (`on`/`off`/`auto`) и `torrentBlockerDuration` (сек.) и сохраняет их до перезапуска Xray в одном запросе обновления роутинга.
+- **Исправлен вывод `Активных: {count}` и `Блокировка снята для {email}`** в окне «Торрент-блокировки» (одиночные скобки i18next).
 
 ### `2026-12-28 20:25 (UTC+3)` — Релиз [`v3.13.0.14`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.14) — Встроенная автоблокировка торрентов (BitTorrent) в Xray-core + журнал, JSON API и UI
 - **Xray-core (патч `16-xray-core-torrent-blocker-and-sniffers.patch`):**

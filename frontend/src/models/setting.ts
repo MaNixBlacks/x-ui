@@ -26,7 +26,7 @@ export class AllSetting {
   ipLimitAllowlist = '';
   clientIpTrackingEnable = false;
   xrayDnsCacheEnable = true;
-  torrentBlockerMode: TorrentBlockerMode = 'auto';
+  torrentBlockerMode: TorrentBlockerMode = 'off';
   torrentBlockerDuration = 300;
   torrentBlockerFanoutEnable = false;
   torrentBlockerWhitelist = '';

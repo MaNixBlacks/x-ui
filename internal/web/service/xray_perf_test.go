@@ -103,7 +103,23 @@ func TestTorrentBlockerPerfSettings(t *testing.T) {
 	db := database.GetDB()
 	ss := &SettingService{}
 
-	// Default mode is "auto": enabled ONLY when log.access is non-empty and != "none".
+	// Default mode is "off": disabled even when log.access is set, sniffing untouched.
+	cfgDefault := &xray.Config{
+		LogConfig: json_util.RawMessage(`{"access":"/var/log/xray-access.log","loglevel":"warning"}`),
+		InboundConfigs: []xray.InboundConfig{
+			{Tag: "in-disabled", Sniffing: json_util.RawMessage(`{"enabled":false}`)},
+		},
+	}
+	applyXrayPerformanceSettings(db, cfgDefault)
+	if !slices.Contains(cfgDefault.ExtraEnv, "XRAY_TORRENT_BLOCKER=0") {
+		t.Fatalf("default mode (off) should disable torrent blocker, got env=%v", cfgDefault.ExtraEnv)
+	}
+	if string(cfgDefault.InboundConfigs[0].Sniffing) != `{"enabled":false}` {
+		t.Fatalf("disabled blocker must not modify sniffing, got %s", string(cfgDefault.InboundConfigs[0].Sniffing))
+	}
+
+	// Mode "auto": enabled ONLY when log.access is non-empty and != "none".
+	_ = ss.SetTorrentBlockerMode("auto")
 	cfgWithAccess := &xray.Config{
 		LogConfig: json_util.RawMessage(`{"access":"/var/log/xray-access.log","loglevel":"warning"}`),
 		InboundConfigs: []xray.InboundConfig{
@@ -142,8 +158,8 @@ func TestTorrentBlockerPerfSettings(t *testing.T) {
 	}
 
 	// mode="on" overrides access="none" and passes custom duration/fanout/whitelist.
-	_ = ss.setString("torrentBlockerMode", "on")
-	_ = ss.setInt("torrentBlockerDuration", 600)
+	_ = ss.SetTorrentBlockerMode("on")
+	_ = ss.SetTorrentBlockerDuration(600)
 	_ = ss.setBool("torrentBlockerFanoutEnable", true)
 	_ = ss.setString("torrentBlockerWhitelist", "vip@example.com")
 	cfgForcedOn := &xray.Config{
@@ -161,7 +177,7 @@ func TestTorrentBlockerPerfSettings(t *testing.T) {
 	}
 
 	// mode="off" overrides active access log.
-	_ = ss.setString("torrentBlockerMode", "off")
+	_ = ss.SetTorrentBlockerMode("off")
 	cfgForcedOff := &xray.Config{
 		LogConfig: json_util.RawMessage(`{"access":"/var/log/xray-access.log"}`),
 	}

@@ -203,6 +203,23 @@ func (a *XraySettingController) updateSetting(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifySettings"), err)
 		return
 	}
+	if rawMode := strings.TrimSpace(c.PostForm("torrentBlockerMode")); rawMode != "" {
+		mode := strings.ToLower(rawMode)
+		if mode == "on" || mode == "off" || mode == "auto" {
+			if err := a.SettingService.SetTorrentBlockerMode(mode); err != nil {
+				jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifySettings"), err)
+				return
+			}
+		}
+	}
+	if rawDur := strings.TrimSpace(c.PostForm("torrentBlockerDuration")); rawDur != "" {
+		if dur, err := strconv.Atoi(rawDur); err == nil && dur >= 30 && dur <= 86400 {
+			if err := a.SettingService.SetTorrentBlockerDuration(dur); err != nil {
+				jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifySettings"), err)
+				return
+			}
+		}
+	}
 	// Only reconcile a running core; a manually stopped xray stays stopped.
 	if a.XrayService.IsXrayRunning() {
 		err := a.XrayService.RestartXray(false)

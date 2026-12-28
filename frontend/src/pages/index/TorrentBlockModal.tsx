@@ -181,6 +181,7 @@ export default function TorrentBlockModal({ open, onClose }: TorrentBlockModalPr
 
   const liveActiveCount = useMemo(() => {
     if (!data) return 0;
+    if (filter.trim() !== '') return data.activeCount;
     const liveEmails = new Set<string>();
     for (const b of blocks) {
       if (b.active && !b.unblockedEarly && b.unblockAt > nowSec) {
@@ -188,7 +189,7 @@ export default function TorrentBlockModal({ open, onClose }: TorrentBlockModalPr
       }
     }
     return liveEmails.size > 0 ? Math.max(liveEmails.size, data.activeCount) : 0;
-  }, [data, blocks, nowSec]);
+  }, [data, blocks, nowSec, filter]);
 
   function formatUnix(sec?: number): string {
     if (!sec) return '—';
@@ -230,10 +231,10 @@ export default function TorrentBlockModal({ open, onClose }: TorrentBlockModalPr
     switch (data?.mode) {
       case 'on':
         return t('pages.settings.torrentBlockerModeOn');
-      case 'off':
-        return t('pages.settings.torrentBlockerModeOff');
-      default:
+      case 'auto':
         return t('pages.settings.torrentBlockerModeAuto');
+      default:
+        return t('pages.settings.torrentBlockerModeOff');
     }
   }, [data?.mode, t]);
 

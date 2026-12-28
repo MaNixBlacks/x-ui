@@ -4,6 +4,15 @@
 
 ---
 
+## `2026-12-29 00:55 (UTC+3)` — `v3.13.0.15` — Торрент-блокер выкл. по умолчанию, выбор длительности, `/panel/api/xray/update` и фикс i18n `{count}`
+
+- **По умолчанию `torrentBlockerMode = "off"`** (`setting.go`, `xray_perf.go`, `torrent_blocker.go`, `frontend/src/models/setting.ts`, `GeneralTab.tsx`).
+- **`POST /panel/api/xray/update` (`xray_setting.go`):** поддержка необязательных form-полей `torrentBlockerMode` (`on`/`off`/`auto`) и `torrentBlockerDuration` (`30..86400` сек.), применяемых атомарно перед `RestartXray(false)`.
+- **Выбор длительности в UI (`GeneralTab.tsx`):** выпадающий список пресетов (1/3/5/10/15/30 мин, 1/3/24 ч, по умолчанию 5 мин).
+- **Фикс интерполяции (`en-US.json`, `ru-RU.json`, `TorrentBlockModal.tsx`):** `{{count}}`/`{{email}}` → `{count}`/`{email}` под `INTERPOLATION` (`prefix: '{', suffix: '}'`).
+
+---
+
 ## `2026-12-28 20:25 (UTC+3)` — `v3.13.0.14` — Автоблокировка торрентов (BitTorrent) в Xray-core (`16`) + журнал, JSON API и UI
 
 - **`xray-patches/16-xray-core-torrent-blocker-and-sniffers.patch` (`Xray-core`):**

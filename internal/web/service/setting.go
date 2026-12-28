@@ -89,7 +89,7 @@ var defaultValueMap = map[string]string{
 	"ipLimitAllowlist":            "",
 	"clientIpTrackingEnable":      "false",
 	"xrayDnsCacheEnable":          "true",
-	"torrentBlockerMode":          "auto",
+	"torrentBlockerMode":          "off",
 	"torrentBlockerDuration":      "300",
 	"torrentBlockerFanoutEnable":  "false",
 	"torrentBlockerWhitelist":     "",
@@ -1602,15 +1602,26 @@ func (s *SettingService) GetXrayDnsCacheEnable() (bool, error) {
 func (s *SettingService) GetTorrentBlockerMode() (string, error) {
 	mode, err := s.getString("torrentBlockerMode")
 	if err != nil {
-		return "auto", err
+		return "off", err
 	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "on":
 		return "on", nil
-	case "off":
-		return "off", nil
-	default:
+	case "auto":
 		return "auto", nil
+	default:
+		return "off", nil
+	}
+}
+
+func (s *SettingService) SetTorrentBlockerMode(mode string) error {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "on":
+		return s.setString("torrentBlockerMode", "on")
+	case "auto":
+		return s.setString("torrentBlockerMode", "auto")
+	default:
+		return s.setString("torrentBlockerMode", "off")
 	}
 }
 
@@ -1626,6 +1637,16 @@ func (s *SettingService) GetTorrentBlockerDuration() (int, error) {
 		return 86400, nil
 	}
 	return dur, nil
+}
+
+func (s *SettingService) SetTorrentBlockerDuration(seconds int) error {
+	if seconds < 30 {
+		seconds = 30
+	}
+	if seconds > 86400 {
+		seconds = 86400
+	}
+	return s.setInt("torrentBlockerDuration", seconds)
 }
 
 func (s *SettingService) GetTorrentBlockerFanoutEnable() (bool, error) {
@@ -1971,7 +1992,7 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 	if !preserveTorrentBlocker {
 		switch strings.ToLower(strings.TrimSpace(allSetting.TorrentBlockerMode)) {
 		case "":
-			allSetting.TorrentBlockerMode = "auto"
+			allSetting.TorrentBlockerMode = "off"
 		case "auto", "on", "off":
 			allSetting.TorrentBlockerMode = strings.ToLower(strings.TrimSpace(allSetting.TorrentBlockerMode))
 		default:

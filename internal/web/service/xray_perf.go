@@ -94,15 +94,15 @@ func isTorrentBlockerActive(mode string, accessLogEnabled bool) bool {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "on":
 		return true
-	case "off":
-		return false
-	default: // "auto"
+	case "auto":
 		return accessLogEnabled
+	default: // "off"
+		return false
 	}
 }
 
 func applyTorrentBlockerSettings(db *gorm.DB, cfg *xray.Config) {
-	mode := strings.ToLower(getStringSettingOrDefault(db, "torrentBlockerMode", "auto"))
+	mode := strings.ToLower(getStringSettingOrDefault(db, "torrentBlockerMode", "off"))
 	duration := getIntSettingOrDefault(db, "torrentBlockerDuration", 300, 30, 86400)
 	fanout := getBoolSettingOrDefault(db, "torrentBlockerFanoutEnable", false)
 	whitelist := ""
