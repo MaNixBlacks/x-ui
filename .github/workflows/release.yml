@@ -77,7 +77,8 @@ jobs:
             11-xray-core-lockfree-router-balancer-observatory-quic.patch \
             12-xray-core-hotpath-copy-router-pipe-dns.patch \
             13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch \
-            14-xray-core-zero-alloc-online-map.patch; do
+            14-xray-core-zero-alloc-online-map.patch \
+            15-xray-core-grpc-server-keepalive-and-readbuf.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -86,8 +87,8 @@ jobs:
           cd "$WORK/Xray-core"
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
-            (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run TestLoopbackTemplateCacheAndFallback .)
-            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/quic/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/stat/... ./transport/internet/tls/...
+            (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run 'TestLoopbackTemplateCacheAndFallback|TestLoopbackHandshakeTimeoutOnStalledClient' .)
+            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/quic/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/grpc ./transport/internet/stat/... ./transport/internet/tls/...
             CGO_ENABLED=0 go test -run 'TestIPMatcher' -skip 'TestIPMatcher4CN|TestIPMatcher6RU' ./common/geodata
             CGO_ENABLED=0 go test -skip 'TestChinaSites' ./app/router/...
           fi

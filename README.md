@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.12
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.13
 ```
 
 ### После установки
@@ -59,6 +59,18 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-28 16:40 (UTC+3)` — Релиз [`v3.13.0.13`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.13) — Фикс накопления TCP-сокетов/RAM/CPU на VLESS gRPC + таймаут хендшейка REALITY
+- **Xray-core gRPC сервер (патч `15-xray-core-grpc-server-keepalive-and-readbuf.patch`):**
+  - Включены безопасные дефолты `keepalive.ServerParameters` (`Time: 60s`, `Timeout: 30s`, `MaxConnectionIdle: 5m`) и `EnforcementPolicy` (`MinTime: 10s`, `PermitWithoutStream: true`), когда в `grpcSettings` не заданы таймауты: мёртвые полуоткрытые клиенты очищаются за 90с вместо 2 часов, а пустые HTTP/2 соединения с 0 стримов закрываются через 5 минут (активные тихие ИИ-стримы не затрагиваются вообще — `MaxConnectionIdle` считает только простой при 0 активных RPC, а HTTP/2 PING раз в 60с дополнительно защищает их от NAT/DPI-таймаутов).
+  - `grpc.ReadBufferSize(16 KiB)` вместо `32 KiB` — вдвое меньше закреплённой RAM на каждое gRPC-соединение без потери скорости.
+- **REALITY (обновлён патч `03-reality-loopback-template-cache-and-buffer-pool.patch`):**
+  - Добавлен `15s` read-таймаут на фазу хендшейка (`ClientHello` / `ClientFinished` и захват шаблона) в `serverLoopback()` с немедленным сбросом после хендшейка/перед fallback, а 0-байтовые зависшие сканеры закрываются без лишнего подключения к Caddy.
+- **X-UI (`internal/xray/gc_env.go`):**
+  - Для серверов `>= 8 ГБ` RAM поднят `GOMEMLIMIT` с `50%` до `65%` (устраняет преждевременный GC thrashing на крупных транзитных gRPC-нодах).
+- **Установщик (`install.sh` / `update.sh` / `x-ui.sh`):**
+  - Автотюнинг сетевых очередей **RPS/RFS** под любой сервер (2..256+ ядер, NUMA-aware, с автозапуском `x-ui-rps.service`).
+  - Принудительное создание PostgreSQL БД `xui` в кодировке `UTF8` (`LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0`) и автопересоздание пустых `LATIN1`/`SQL_ASCII`-баз.
 
 ### `2026-12-28 12:20 (UTC+3)` — Релиз [`v3.13.0.12`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.12) — Оптимизация CPU для 4-ядерных / 4 ГБ VPS и нод с локальным Caddy
 - **REALITY (патч `03-reality-loopback-template-cache-and-buffer-pool.patch`, 100% идентичные wire-байты):**

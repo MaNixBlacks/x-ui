@@ -1,9 +1,9 @@
 diff --git a/loopback_cache.go b/loopback_cache.go
 new file mode 100644
-index 0000000..d5caf91
+index 0000000..22b8284
 --- /dev/null
 +++ b/loopback_cache.go
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,622 @@
 +package reality
 +
 +import (
@@ -28,6 +28,11 @@ index 0000000..d5caf91
 +)
 +
 +const localTemplateTTL = 10 * time.Minute
++
++// loopbackHandshakeTimeout bounds how long serverLoopback waits for a client's
++// ClientHello / ClientFinished (and local target template capture) so stalled
++// scanners or half-open drops cannot leak goroutines/sockets indefinitely.
++var loopbackHandshakeTimeout = 15 * time.Second
 +
 +var realityHandshakeBufPool = sync.Pool{
 +	New: func() any {
@@ -397,6 +402,9 @@ index 0000000..d5caf91
 +	}
 +
 +	var err error
++	if loopbackHandshakeTimeout > 0 {
++		_ = conn.SetReadDeadline(time.Now().Add(loopbackHandshakeTimeout))
++	}
 +	hs.clientHello, _, err = hs.c.readClientHello(context.Background())
 +	if err == nil {
 +		authenticateClientHello(&hs, conn, config, remoteAddr)
@@ -407,6 +415,13 @@ index 0000000..d5caf91
 +
 +	// Unauthenticated connection (probe, scanner, browser): forward verbatim to live loopback target.
 +	if hs.c.conn != conn {
++		if len(capConn.captured) == 0 && err != nil {
++			conn.Close()
++			return nil, formatFailureError(&hs, conn, config, remoteAddr)
++		}
++		if loopbackHandshakeTimeout > 0 {
++			_ = conn.SetReadDeadline(time.Time{})
++		}
 +		if config.Show && hs.clientHello != nil {
 +			fmt.Printf("REALITY remoteAddr: %v\tforwarded SNI: %v\n", remoteAddr, hs.clientHello.serverName)
 +		}
@@ -443,6 +458,9 @@ index 0000000..d5caf91
 +						fmt.Printf("REALITY remoteAddr: %v\t[loopback-cache] hs.readClientFinished() err: %v\n", remoteAddr, err)
 +					}
 +					if err == nil {
++						if loopbackHandshakeTimeout > 0 {
++							_ = conn.SetReadDeadline(time.Time{})
++						}
 +						sendPostHandshakeRecords(&hs, config, remoteAddr)
 +						hs.c.isHandshakeComplete.Store(true)
 +						return hs.c, nil
@@ -459,6 +477,9 @@ index 0000000..d5caf91
 +	if dialErr != nil {
 +		conn.Close()
 +		return nil, dialErr
++	}
++	if loopbackHandshakeTimeout > 0 {
++		_ = target.SetDeadline(time.Now().Add(loopbackHandshakeTimeout))
 +	}
 +	if _, werr := target.Write(capConn.captured); werr != nil {
 +		target.Close()
@@ -552,6 +573,10 @@ index 0000000..d5caf91
 +
 +	if !parsedOK {
 +		if hs.c.out.handshakeLen[0] == 0 {
++			if loopbackHandshakeTimeout > 0 {
++				_ = conn.SetReadDeadline(time.Time{})
++				_ = target.SetDeadline(time.Time{})
++			}
 +			proxyBidirectionalFallback(underlying, target, nil, s2cSaved, config)
 +		} else {
 +			target.Close()
@@ -580,6 +605,9 @@ index 0000000..d5caf91
 +		conn.Close()
 +		return nil, formatFailureError(&hs, conn, config, remoteAddr)
 +	}
++	if loopbackHandshakeTimeout > 0 {
++		_ = conn.SetReadDeadline(time.Time{})
++	}
 +
 +	// Cache validated template for subsequent authenticated clients on this loopback target.
 +	if len(origHelloRaw) > 0 && savedHandshakeLen[0] != 0 && hs.hello != nil {
@@ -600,10 +628,10 @@ index 0000000..d5caf91
 +}
 diff --git a/loopback_cache_test.go b/loopback_cache_test.go
 new file mode 100644
-index 0000000..052247a
+index 0000000..478744c
 --- /dev/null
 +++ b/loopback_cache_test.go
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,315 @@
 +package reality
 +
 +import (
@@ -856,6 +884,67 @@ index 0000000..052247a
 +	}
 +	if got := targetDials.Load(); got != 3 {
 +		t.Fatalf("expected unauthenticated probe to dial live target (want 3 dials, got %d)", got)
++	}
++}
++
++func TestLoopbackHandshakeTimeoutOnStalledClient(t *testing.T) {
++	origTimeout := loopbackHandshakeTimeout
++	loopbackHandshakeTimeout = 150 * time.Millisecond
++	t.Cleanup(func() { loopbackHandshakeTimeout = origTimeout })
++
++	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatalf("generate x25519 key: %v", err)
++	}
++
++	var targetDials atomic.Int32
++	cfg := &Config{
++		Type:        "tcp",
++		Dest:        "127.0.0.1:1",
++		ServerNames: map[string]bool{"example.com": true},
++		PrivateKey:  priv,
++		ShortIds:    map[[8]byte]bool{{1, 2, 3, 4, 5, 6, 7, 8}: true},
++		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++			targetDials.Add(1)
++			return nil, io.EOF
++		},
++	}
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("listen: %v", err)
++	}
++	defer ln.Close()
++
++	done := make(chan error, 1)
++	go func() {
++		srvConn, aerr := ln.Accept()
++		if aerr != nil {
++			done <- aerr
++			return
++		}
++		_, serr := Server(context.Background(), srvConn, cfg)
++		done <- serr
++	}()
++
++	// Open TCP connection and stall without sending any bytes.
++	stalled, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	defer stalled.Close()
++
++	select {
++	case serr := <-done:
++		if serr == nil {
++			t.Fatal("expected error for stalled client, got nil")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("serverLoopback hung waiting on stalled client (handshake timeout did not fire)")
++	}
++
++	if got := targetDials.Load(); got != 0 {
++		t.Fatalf("expected 0 target dials for 0-byte stalled client, got %d", got)
 +	}
 +}
 diff --git a/tls.go b/tls.go

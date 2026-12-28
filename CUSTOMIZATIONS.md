@@ -4,6 +4,17 @@
 
 ---
 
+## `2026-12-28 16:40 (UTC+3)` — `v3.13.0.13` — Фикс накопления сокетов/RAM/CPU на VLESS gRPC (`15` + `03` + `gc_env`)
+
+- **`xray-patches/15-xray-core-grpc-server-keepalive-and-readbuf.patch` (`Xray-core`):**
+  - `transport/internet/grpc/hub.go` (+ `hub_keepalive_test.go`): серверные дефолты `keepalive.ServerParameters{MaxConnectionIdle: 5m, Time: 60s, Timeout: 30s}` (с уважением кастомных `IdleTimeout`/`HealthCheckTimeout`), `keepalive.EnforcementPolicy{MinTime: 10s, PermitWithoutStream: true}` и `grpc.ReadBufferSize(16 KiB)`.
+- **`xray-patches/03-reality-loopback-template-cache-and-buffer-pool.patch` (`REALITY`):**
+  - `loopback_cache.go` (+ `TestLoopbackHandshakeTimeoutOnStalledClient`): `15s` таймаут хендшейка (`ClientHello`/`ClientFinished` и захват шаблона) со сбросом дедлайна после хендшейка/перед fallback, без dial к локальному target для 0-байтовых зависших подключений.
+- **X-UI (`internal/xray/gc_env.go`, `gc_env_test.go`):**
+  - `GOMEMLIMIT` для серверов `>= 8 GiB` увеличен с `50%` до `65%` RAM (оставляя `35%` под ОС/сокеты/PostgreSQL/Caddy).
+
+---
+
 ## `2026-12-28 15:45 (UTC+3)` — `main` (`install.sh` / `update.sh` / `x-ui.sh`) — Принудительная кодировка `UTF8` для PostgreSQL БД
 
 - **`install.sh`, `update.sh`, `x-ui.sh`:**

@@ -30,8 +30,14 @@ func TestParseClientAndTagTrafficStat(t *testing.T) {
 
 func TestDefaultXrayGCSettings(t *testing.T) {
 	const gib = 1 << 30
-	if gogc, lim := defaultXrayGCSettings(128 * gib); gogc != "400" || lim != "65536MiB" {
-		t.Fatalf("128GiB => (%q, %q), want (400, 65536MiB)", gogc, lim)
+	if gogc, lim := defaultXrayGCSettings(128 * gib); gogc != "400" || lim != "85196MiB" {
+		t.Fatalf("128GiB => (%q, %q), want (400, 85196MiB)", gogc, lim)
+	}
+	if gogc, lim := defaultXrayGCSettings(24 * gib); gogc != "400" || lim != "15974MiB" {
+		t.Fatalf("24GiB => (%q, %q), want (400, 15974MiB)", gogc, lim)
+	}
+	if gogc, lim := defaultXrayGCSettings(12 * gib); gogc != "400" || lim != "7987MiB" {
+		t.Fatalf("12GiB => (%q, %q), want (400, 7987MiB)", gogc, lim)
 	}
 	// Typical 4 GB VPS reports ~3.82 GiB MemTotal in /proc/meminfo.
 	if gogc, lim := defaultXrayGCSettings(3914 << 20); gogc != "400" || lim != "2152MiB" {
