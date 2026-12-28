@@ -972,19 +972,44 @@ install_postgres_local_for_update() {
     sudo -u postgres psql -p "${pg_port}" -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
         | grep -q 1 \
         || sudo -u postgres psql -p "${pg_port}" -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+    local existing_enc=""
+    existing_enc=$(sudo -u postgres psql -p "${pg_port}" -tAc \
+        "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
+        | tr -d '[:space:]')
+    if [[ -n "${existing_enc}" && "${existing_enc}" != "UTF8" ]]; then
+        local existing_rows=""
+        existing_rows=$(sudo -u postgres psql -p "${pg_port}" -d "${pg_db}" -tAc \
+            "SELECT (CASE WHEN to_regclass('public.inbounds') IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM public.inbounds) END) + (CASE WHEN to_regclass('public.users') IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM public.users) END)" \
+            2> /dev/null | tr -d '[:space:]')
+        if [[ "${existing_rows}" == "0" ]]; then
+            echo -e "${yellow}Existing PostgreSQL database \"${pg_db}\" uses ${existing_enc} encoding (empty); recreating with UTF8...${plain}" >&2
+            sudo -u postgres psql -p "${pg_port}" -c \
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='${pg_db}' AND pid <> pg_backend_pid();" \
+                > /dev/null 2>&1 || true
+            sudo -u postgres psql -p "${pg_port}" -c "DROP DATABASE IF EXISTS \"${pg_db}\";" >&2 || return 1
+        else
+            echo -e "${red}ERROR: Existing PostgreSQL database \"${pg_db}\" uses ${existing_enc} encoding (must be UTF8) and is not empty.${plain}" >&2
+            return 1
+        fi
+    fi
+
     local db_created=0
     for ((i = 0; i < 5; i++)); do
         if sudo -u postgres psql -p "${pg_port}" -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null | grep -q 1; then
             db_created=1
             break
         fi
-        if sudo -u postgres psql -p "${pg_port}" -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\" TEMPLATE template0;" >&2; then
+        if sudo -u postgres psql -p "${pg_port}" -c \
+            "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\" ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;" >&2 \
+            || sudo -u postgres psql -p "${pg_port}" -c \
+                "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\" ENCODING 'UTF8' TEMPLATE template0;" >&2; then
             db_created=1
             break
         fi
         sleep 2
     done
     (( db_created == 1 )) || return 1
+    sudo -u postgres psql -p "${pg_port}" -c "ALTER DATABASE \"${pg_db}\" SET client_encoding TO 'UTF8';" > /dev/null 2>&1 || true
     sudo -u postgres psql -p "${pg_port}" -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
     pg_ensure_hba_password_auth "${pg_db}" || true

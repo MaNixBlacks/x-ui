@@ -4,6 +4,14 @@
 
 ---
 
+## `2026-12-28 15:45 (UTC+3)` — `main` (`install.sh` / `update.sh` / `x-ui.sh`) — Принудительная кодировка `UTF8` для PostgreSQL БД
+
+- **`install.sh`, `update.sh`, `x-ui.sh`:**
+  - `CREATE DATABASE "xui"` теперь всегда задаёт `ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0` (с фолбэком на `ENCODING 'UTF8' TEMPLATE template0`) и `ALTER DATABASE "xui" SET client_encoding TO 'UTF8'` — исправляет ошибку `pgx/v5` (`simple protocol queries must be run with client_encoding=UTF8`) на старых/минимальных серверах с кластером PostgreSQL в `SQL_ASCII` / `C`.
+  - Если пустая БД `xui` уже успела создаться в не-`UTF8` кодировке при прошлой попытке, установщик автоматически пересоздаёт её в `UTF8` (непустую БД не трогает).
+
+---
+
 ## `2026-12-28 12:55 (UTC+3)` — `main` (`install.sh` / `update.sh`) — Автотюнинг сетевых очередей RPS/RFS под любой сервер (2..256+ ядер)
 
 - **`install.sh`, `update.sh` (`setup_network_rps`):**
