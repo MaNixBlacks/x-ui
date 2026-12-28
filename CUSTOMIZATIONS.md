@@ -4,6 +4,18 @@
 
 ---
 
+## `2026-12-28 12:20 (UTC+3)` — `v3.13.0.12` — Оптимизация CPU для 4-ядерных / 4 ГБ VPS и нод с локальным Caddy (`03` + `14` + `gc_env` + `xray_perf`)
+
+- **`xray-patches/03-reality-loopback-template-cache-and-buffer-pool.patch` (`REALITY`):**
+  - `loopback_cache.go` (+ `loopback_cache_test.go`), `tls.go`: 10-минутный кэш шаблона `ServerHello` и `handshakeLen[0..6]` (включая coalesced-режим Go/Caddy `handshakeLen[2] > 512`) для локальных loopback-таргетов (`127.0.0.1:*` / `[::1]:*` / Unix), с генерацией свежего `random`, `sessionId` и эфемерных ключей X25519/ML-KEM-768 на каждый хендшейк; живой прозрачный fallback на target для неавторизованных подключений; `sync.Pool` для 17 КБ буферов + стековые `[32]byte` + ленивый `RemoteAddr().String()`.
+- **`xray-patches/14-xray-core-zero-alloc-online-map.patch` (`Xray-core`):**
+  - `common/net/address.go`, `app/stats/online_map.go` (+ `online_map_test.go`), `app/dispatcher/default.go`: zero-alloc `net.NetipAddr` + `AddAddr`/`RemoveAddr` на `netip.Addr` вместо аллокации строки IP на каждом соединении.
+- **X-UI (`internal/xray/gc_env.go`, `internal/web/service/xray_perf.go`):**
+  - Порог `GOGC=400` снижен с `4 GiB` до `3 GiB` (учитывая резерв ядра на 4 ГБ VPS `~3.82 GiB`) с `GOMEMLIMIT=55%` (3–8 GiB) и `50%` (`≥8 GiB`).
+  - `applyFreedomCachedDNS`: при `xrayDnsCacheEnable=true` выставляет `domainStrategy: "UseIPv4v6"` для `freedom`-аутбаундов без явной стратегии (убирает запросы в `systemd-resolved`).
+
+---
+
 ## `2026-12-28 01:05 (UTC+3)` — `v3.13.0.11` — Возврат штатного сбора системной статистики и истории графиков
 
 - **`internal/web/controller/server.go`, `internal/web/web.go`:** возвращён безусловный тик `RefreshStatus` + `XrayMetricsService.Sample` каждые **2с 24/7**, а также безусловные `RestoreSystemMetrics` при старте и `PersistSystemMetrics` (раз в минуту и на shutdown).

@@ -1,0 +1,1052 @@
+diff --git a/loopback_cache.go b/loopback_cache.go
+new file mode 100644
+index 0000000..d5caf91
+--- /dev/null
++++ b/loopback_cache.go
+@@ -0,0 +1,594 @@
++package reality
++
++import (
++	"bytes"
++	"context"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/hkdf"
++	"crypto/mlkem"
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/pires/go-proxyproto"
++)
++
++const localTemplateTTL = 10 * time.Minute
++
++var realityHandshakeBufPool = sync.Pool{
++	New: func() any {
++		return new([17 * 1024]byte)
++	},
++}
++
++type localTemplateKey struct {
++	dest          string
++	sni           string
++	alpn          uint8
++	hasMLKEM      bool
++	hasX25519     bool
++	firstCipher   uint16
++	chachaOffered bool
++}
++
++type localTemplateEntry struct {
++	helloRaw          []byte
++	handshakeLen      [7]int
++	coalesceHandshake bool
++	cipherSuite       uint16
++	serverGroup       CurveID
++	sessionIdLen      int
++	created           time.Time
++}
++
++var localTemplateCache sync.Map // localTemplateKey -> *localTemplateEntry
++
++func isLoopbackTarget(typ, dest string) bool {
++	if typ == "unix" {
++		return true
++	}
++	host, _, err := net.SplitHostPort(dest)
++	if err != nil {
++		return false
++	}
++	ip := net.ParseIP(host)
++	return ip != nil && ip.IsLoopback()
++}
++
++func clientALPNBucket(ch *clientHelloMsg) uint8 {
++	if len(ch.alpnProtocols) == 0 {
++		return 0
++	}
++	if ch.alpnProtocols[0] == "h2" {
++		return 2
++	}
++	return 1
++}
++
++func makeLocalTemplateKey(dest string, ch *clientHelloMsg) localTemplateKey {
++	k := localTemplateKey{
++		dest: dest,
++		sni:  ch.serverName,
++		alpn: clientALPNBucket(ch),
++	}
++	for _, ks := range ch.keyShares {
++		switch ks.group {
++		case X25519MLKEM768:
++			if len(ks.data) == mlkem.EncapsulationKeySize768+32 {
++				k.hasMLKEM = true
++			}
++		case X25519:
++			if len(ks.data) == 32 {
++				k.hasX25519 = true
++			}
++		}
++	}
++	for _, cs := range ch.cipherSuites {
++		switch cs {
++		case TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256:
++			if k.firstCipher == 0 {
++				k.firstCipher = cs
++			}
++			if cs == TLS_CHACHA20_POLY1305_SHA256 {
++				k.chachaOffered = true
++			}
++		}
++	}
++	return k
++}
++
++func clientMatchesTemplate(ch *clientHelloMsg, entry *localTemplateEntry) bool {
++	if entry == nil || len(entry.helloRaw) == 0 || time.Since(entry.created) >= localTemplateTTL {
++		return false
++	}
++	if len(ch.sessionId) != entry.sessionIdLen {
++		return false
++	}
++	if !slices.Contains(ch.cipherSuites, entry.cipherSuite) {
++		return false
++	}
++	for _, ks := range ch.keyShares {
++		if ks.group != entry.serverGroup {
++			continue
++		}
++		if entry.serverGroup == X25519 && len(ks.data) == 32 {
++			return true
++		}
++		if entry.serverGroup == X25519MLKEM768 && len(ks.data) == mlkem.EncapsulationKeySize768+32 {
++			return true
++		}
++	}
++	return false
++}
++
++func loadLocalTemplate(key localTemplateKey, ch *clientHelloMsg) (*localTemplateEntry, bool) {
++	val, ok := localTemplateCache.Load(key)
++	if !ok {
++		return nil, false
++	}
++	entry, ok := val.(*localTemplateEntry)
++	if !ok || !clientMatchesTemplate(ch, entry) {
++		return nil, false
++	}
++	return entry, true
++}
++
++// captureConn buffers the exact raw bytes read during ClientHello parsing so
++// unauthenticated probes (or cache misses) can replay them verbatim to a
++// loopback target without pre-dialing it on every authenticated connection.
++type captureConn struct {
++	net.Conn
++	captured []byte
++}
++
++func (c *captureConn) Read(b []byte) (int, error) {
++	n, err := c.Conn.Read(b)
++	if n > 0 {
++		c.captured = append(c.captured, b[:n]...)
++	}
++	return n, err
++}
++
++func (c *captureConn) Write(b []byte) (int, error) {
++	return 0, fmt.Errorf("Write(%v)", len(b))
++}
++
++func (c *captureConn) Close() error {
++	return fmt.Errorf("Close()")
++}
++
++func (c *captureConn) SetDeadline(t time.Time) error      { return nil }
++func (c *captureConn) SetReadDeadline(t time.Time) error  { return nil }
++func (c *captureConn) SetWriteDeadline(t time.Time) error { return nil }
++
++// authenticateClientHello runs the REALITY cryptographic authentication check
++// on an already-parsed ClientHello, setting hs.c.conn = conn on success.
++func authenticateClientHello(hs *serverHandshakeStateTLS13, conn net.Conn, config *Config, remoteAddr string) {
++	if hs.clientHello == nil || hs.c.vers != VersionTLS13 || !config.ServerNames[hs.clientHello.serverName] {
++		return
++	}
++	var peerPub, peerPub2 []byte
++	for _, keyShare := range hs.clientHello.keyShares {
++		if keyShare.group == X25519MLKEM768 {
++			if len(keyShare.data) != mlkem.EncapsulationKeySize768+32 || peerPub2 != nil {
++				return
++			}
++			peerPub2 = keyShare.data[mlkem.EncapsulationKeySize768:]
++			continue
++		}
++		if keyShare.group == X25519 {
++			if len(keyShare.data) != 32 || peerPub != nil {
++				return
++			}
++			peerPub = keyShare.data
++			continue
++		}
++	}
++	if peerPub == nil {
++		peerPub = peerPub2 // secondary choice: X25519 in X25519MLKEM768
++	}
++	if peerPub == nil || config.PrivateKey == nil {
++		return
++	}
++	peerKey, err := ecdh.X25519().NewPublicKey(peerPub)
++	if err != nil {
++		return
++	}
++	if hs.c.AuthKey, err = config.PrivateKey.ECDH(peerKey); err != nil {
++		return
++	}
++	if hs.c.AuthKey, err = hkdf.Key(sha256.New, hs.c.AuthKey, hs.clientHello.random[:20], "REALITY", 32); err != nil {
++		return
++	}
++	block, _ := aes.NewCipher(hs.c.AuthKey)
++	aeadCipher, _ := cipher.NewGCM(block)
++	if config.Show {
++		fmt.Printf("REALITY remoteAddr: %v\ths.c.AuthKey[:16]: %v\tAEAD: %T\n", remoteAddr, hs.c.AuthKey[:16], aeadCipher)
++	}
++	var ciphertextBuf, plainTextBuf [32]byte
++	ciphertext := ciphertextBuf[:]
++	plainText := plainTextBuf[:]
++	copy(ciphertext, hs.clientHello.sessionId)
++	copy(hs.clientHello.sessionId, plainText) // hs.clientHello.sessionId points to hs.clientHello.raw[39:]
++	if _, err = aeadCipher.Open(plainText[:0], hs.clientHello.random[20:], ciphertext, hs.clientHello.original); err != nil {
++		return
++	}
++	copy(hs.clientHello.sessionId, ciphertext)
++	copy(hs.c.ClientVer[:], plainText)
++	hs.c.ClientTime = time.Unix(int64(binary.BigEndian.Uint32(plainText[4:])), 0)
++	copy(hs.c.ClientShortId[:], plainText[8:])
++	if config.Show {
++		fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientVer: %v\n", remoteAddr, hs.c.ClientVer)
++		fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientTime: %v\n", remoteAddr, hs.c.ClientTime)
++		fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientShortId: %v\n", remoteAddr, hs.c.ClientShortId)
++	}
++	if (config.MinClientVer == nil || Value(hs.c.ClientVer[:]...) >= Value(config.MinClientVer...)) &&
++		(config.MaxClientVer == nil || Value(hs.c.ClientVer[:]...) <= Value(config.MaxClientVer...)) &&
++		(config.MaxTimeDiff == 0 || time.Since(hs.c.ClientTime).Abs() <= config.MaxTimeDiff) &&
++		(config.ShortIds[hs.c.ClientShortId]) {
++		hs.c.conn = conn
++	}
++}
++
++func sendPostHandshakeRecords(hs *serverHandshakeStateTLS13, config *Config, remoteAddr string) {
++	key := config.Dest + " " + hs.clientHello.serverName
++	switch clientALPNBucket(hs.clientHello) {
++	case 0:
++		key += " 0"
++	case 2:
++		key += " 2"
++	default:
++		key += " 1"
++	}
++	var stackPlain [512]byte
++	for {
++		if val, ok := GlobalPostHandshakeRecordsLens.Load(key); ok {
++			if postHandshakeRecordsLens, ok := val.([]int); ok {
++				if maxUseless, ok := GlobalMaxCSSMsgCount.Load(key); ok {
++					hs.c.MaxUselessRecords = maxUseless.(int)
++				}
++				for _, length := range postHandshakeRecordsLens {
++					if length < 22 {
++						continue
++					}
++					var plainText []byte
++					if length <= len(stackPlain) {
++						plainText = stackPlain[: length-16 : length]
++						clear(plainText)
++					} else {
++						plainText = make([]byte, length-16, length)
++					}
++					plainText[0] = 23
++					plainText[1] = 3
++					plainText[2] = 3
++					plainText[3] = byte((length - 5) >> 8)
++					plainText[4] = byte(length - 5)
++					plainText[5] = 23
++					postHandshakeRecord := hs.c.out.cipher.(aead).Seal(plainText[:5], hs.c.out.seq[:], plainText[5:], plainText[:5])
++					hs.c.out.incSeq()
++					hs.c.write(postHandshakeRecord)
++					if config.Show {
++						fmt.Printf("REALITY remoteAddr: %v\tlen(postHandshakeRecord): %v\n", remoteAddr, len(postHandshakeRecord))
++					}
++				}
++				break
++			}
++		}
++		time.Sleep(5 * time.Second)
++		if maxUseless, ok := GlobalMaxCSSMsgCount.Load(key); ok {
++			hs.c.MaxUselessRecords = maxUseless.(int)
++		}
++	}
++}
++
++func dialLoopbackTarget(ctx context.Context, conn net.Conn, config *Config) (net.Conn, error) {
++	target, err := config.DialContext(ctx, config.Type, config.Dest)
++	if err != nil {
++		return nil, errors.New("REALITY: failed to dial dest: " + err.Error())
++	}
++	if config.Xver == 1 || config.Xver == 2 {
++		if _, err = proxyproto.HeaderProxyFromAddrs(config.Xver, conn.RemoteAddr(), conn.LocalAddr()).WriteTo(target); err != nil {
++			target.Close()
++			return nil, errors.New("REALITY: failed to send PROXY protocol: " + err.Error())
++		}
++	}
++	return target, nil
++}
++
++func proxyBidirectionalFallback(underlying CloseWriteConn, target net.Conn, initialC2S, initialS2C []byte, config *Config) {
++	if len(initialC2S) > 0 {
++		if _, err := target.Write(initialC2S); err != nil {
++			target.Close()
++			return
++		}
++	}
++	if len(initialS2C) > 0 {
++		if _, err := underlying.Write(initialS2C); err != nil {
++			target.Close()
++			return
++		}
++	}
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		_, err := io.Copy(target, NewRatelimitedConn(underlying, &config.LimitFallbackUpload))
++		if err == nil {
++			if twc, ok := target.(CloseWriteConn); ok {
++				twc.CloseWrite()
++			}
++		} else {
++			target.Close()
++		}
++	}()
++	_, _ = io.Copy(underlying, NewRatelimitedConn(target, &config.LimitFallbackDownload))
++	underlying.CloseWrite()
++	wg.Wait()
++	target.Close()
++}
++
++func formatFailureError(hs *serverHandshakeStateTLS13, conn net.Conn, config *Config, remoteAddr string) error {
++	if remoteAddr == "" {
++		remoteAddr = conn.RemoteAddr().String()
++	}
++	var failureReason string
++	if hs.clientHello == nil {
++		failureReason = "failed to read client hello"
++	} else if hs.c.vers != VersionTLS13 {
++		failureReason = fmt.Sprintf("unsupported TLS version: %x", hs.c.vers)
++	} else if !config.ServerNames[hs.clientHello.serverName] {
++		failureReason = fmt.Sprintf("server name mismatch: %s", hs.clientHello.serverName)
++	} else if hs.c.conn != conn {
++		failureReason = "authentication failed or validation criteria not met"
++	} else if hs.c.out.handshakeLen[0] == 0 {
++		failureReason = "target sent incorrect server hello or handshake incomplete"
++	} else {
++		failureReason = "handshake did not complete successfully"
++	}
++	return fmt.Errorf("REALITY: processed invalid connection from %s: %s", remoteAddr, failureReason)
++}
++
++// serverLoopback handles REALITY handshakes when config.Dest is on loopback
++// (e.g. local Caddy on 127.0.0.1:7777). Authenticated clients reuse a 10-minute
++// cached ServerHello/record-length template with fresh random and ephemeral keys
++// without dialing the local target, while unauthenticated probes are forwarded
++// verbatim to the live local target.
++func serverLoopback(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
++	var remoteAddr string
++	if config.Show {
++		remoteAddr = conn.RemoteAddr().String()
++		fmt.Printf("REALITY remoteAddr: %v\n", remoteAddr)
++	}
++
++	raw := conn
++	if pc, ok := conn.(*proxyproto.Conn); ok {
++		raw = pc.Raw()
++	}
++	underlying := raw.(CloseWriteConn)
++
++	capBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
++	defer realityHandshakeBufPool.Put(capBufPtr)
++
++	capConn := &captureConn{
++		Conn:     conn,
++		captured: capBufPtr[:0],
++	}
++
++	hs := serverHandshakeStateTLS13{
++		c: &Conn{
++			conn:   capConn,
++			config: config,
++		},
++		ctx: context.Background(),
++	}
++
++	var err error
++	hs.clientHello, _, err = hs.c.readClientHello(context.Background())
++	if err == nil {
++		authenticateClientHello(&hs, conn, config, remoteAddr)
++	}
++	if config.Show {
++		fmt.Printf("REALITY remoteAddr: %v\ths.c.conn == conn: %v\n", remoteAddr, hs.c.conn == conn)
++	}
++
++	// Unauthenticated connection (probe, scanner, browser): forward verbatim to live loopback target.
++	if hs.c.conn != conn {
++		if config.Show && hs.clientHello != nil {
++			fmt.Printf("REALITY remoteAddr: %v\tforwarded SNI: %v\n", remoteAddr, hs.clientHello.serverName)
++		}
++		target, dialErr := dialLoopbackTarget(ctx, conn, config)
++		if dialErr != nil {
++			conn.Close()
++			return nil, dialErr
++		}
++		proxyBidirectionalFallback(underlying, target, capConn.captured, nil, config)
++		conn.Close()
++		return nil, formatFailureError(&hs, conn, config, remoteAddr)
++	}
++
++	// Authenticated REALITY client: try cached loopback template first.
++	tplKey := makeLocalTemplateKey(config.Dest, hs.clientHello)
++	if entry, ok := loadLocalTemplate(tplKey, hs.clientHello); ok {
++		rawHello := bytes.Clone(entry.helloRaw)
++		hello := new(serverHelloMsg)
++		if hello.unmarshal(rawHello) && len(hello.random) == 32 && len(hello.sessionId) == len(hs.clientHello.sessionId) {
++			if _, rerr := io.ReadFull(hs.c.config.rand(), hello.random); rerr == nil {
++				copy(hello.sessionId, hs.clientHello.sessionId)
++				hs.hello = hello
++				hs.c.out.handshakeLen = entry.handshakeLen
++				if entry.coalesceHandshake {
++					hs.c.out.handshakeBuf = capBufPtr[:0]
++				}
++				err = hs.handshake()
++				if config.Show {
++					fmt.Printf("REALITY remoteAddr: %v\t[loopback-cache] hs.handshake() err: %v\n", remoteAddr, err)
++				}
++				if err == nil {
++					err = hs.readClientFinished()
++					if config.Show {
++						fmt.Printf("REALITY remoteAddr: %v\t[loopback-cache] hs.readClientFinished() err: %v\n", remoteAddr, err)
++					}
++					if err == nil {
++						sendPostHandshakeRecords(&hs, config, remoteAddr)
++						hs.c.isHandshakeComplete.Store(true)
++						return hs.c, nil
++					}
++				}
++				conn.Close()
++				return nil, formatFailureError(&hs, conn, config, remoteAddr)
++			}
++		}
++	}
++
++	// Cache miss (once per 10 minutes per client profile): dial local target, capture template, complete handshake.
++	target, dialErr := dialLoopbackTarget(ctx, conn, config)
++	if dialErr != nil {
++		conn.Close()
++		return nil, dialErr
++	}
++	if _, werr := target.Write(capConn.captured); werr != nil {
++		target.Close()
++		conn.Close()
++		return nil, errors.New("REALITY: failed to forward client hello to dest: " + werr.Error())
++	}
++
++	s2cBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
++	defer realityHandshakeBufPool.Put(s2cBufPtr)
++	readBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
++	defer realityHandshakeBufPool.Put(readBufPtr)
++
++	s2cSaved := s2cBufPtr[:0]
++	buf := readBufPtr[:]
++	handshakeLen := 0
++	var origHelloRaw []byte
++	var savedHandshakeLen [7]int
++	coalesceHandshake := false
++	parsedOK := false
++
++f:
++	for {
++		n, rerr := target.Read(buf)
++		if n == 0 {
++			if rerr != nil {
++				break
++			}
++			continue
++		}
++		s2cSaved = append(s2cSaved, buf[:n]...)
++		if len(s2cSaved) > size {
++			break
++		}
++		for i, t := range types {
++			if hs.c.out.handshakeLen[i] != 0 {
++				continue
++			}
++			if i == 6 && len(s2cSaved) == 0 {
++				break
++			}
++			if handshakeLen == 0 && len(s2cSaved) > recordHeaderLen {
++				if Value(s2cSaved[1:3]...) != VersionTLS12 ||
++					(i == 0 && (recordType(s2cSaved[0]) != recordTypeHandshake || s2cSaved[5] != typeServerHello)) ||
++					(i == 1 && (recordType(s2cSaved[0]) != recordTypeChangeCipherSpec || s2cSaved[5] != 1)) ||
++					(i > 1 && recordType(s2cSaved[0]) != recordTypeApplicationData) {
++					break f
++				}
++				handshakeLen = recordHeaderLen + Value(s2cSaved[3:5]...)
++			}
++			if config.Show {
++				fmt.Printf("REALITY remoteAddr: %v\tlen(s2cSaved): %v\t%v: %v\n", remoteAddr, len(s2cSaved), t, handshakeLen)
++			}
++			if handshakeLen > size {
++				break f
++			}
++			if i == 1 && handshakeLen > 0 && handshakeLen != 6 {
++				break f
++			}
++			if i == 2 && handshakeLen > 512 {
++				hs.c.out.handshakeLen[i] = handshakeLen
++				hs.c.out.handshakeBuf = capBufPtr[:0]
++				coalesceHandshake = true
++				break
++			}
++			if i == 6 && handshakeLen > 0 {
++				hs.c.out.handshakeLen[i] = handshakeLen
++				break
++			}
++			if handshakeLen == 0 || len(s2cSaved) < handshakeLen {
++				continue f
++			}
++			if i == 0 {
++				hs.hello = new(serverHelloMsg)
++				if !hs.hello.unmarshal(s2cSaved[recordHeaderLen:handshakeLen]) ||
++					hs.hello.vers != VersionTLS12 || hs.hello.supportedVersion != VersionTLS13 ||
++					cipherSuiteTLS13ByID(hs.hello.cipherSuite) == nil ||
++					(!(hs.hello.serverShare.group == X25519 && len(hs.hello.serverShare.data) == 32) &&
++						!(hs.hello.serverShare.group == X25519MLKEM768 && len(hs.hello.serverShare.data) == mlkem.CiphertextSize768+32)) {
++					break f
++				}
++				origHelloRaw = bytes.Clone(s2cSaved[recordHeaderLen:handshakeLen])
++			}
++			hs.c.out.handshakeLen[i] = handshakeLen
++			s2cSaved = s2cSaved[handshakeLen:]
++			handshakeLen = 0
++		}
++		savedHandshakeLen = hs.c.out.handshakeLen
++		parsedOK = true
++		break
++	}
++
++	if !parsedOK {
++		if hs.c.out.handshakeLen[0] == 0 {
++			proxyBidirectionalFallback(underlying, target, nil, s2cSaved, config)
++		} else {
++			target.Close()
++		}
++		conn.Close()
++		return nil, formatFailureError(&hs, conn, config, remoteAddr)
++	}
++
++	// Done with the local target once record lengths + ServerHello are captured.
++	target.Close()
++
++	err = hs.handshake()
++	if config.Show {
++		fmt.Printf("REALITY remoteAddr: %v\ths.handshake() err: %v\n", remoteAddr, err)
++	}
++	if err != nil {
++		conn.Close()
++		return nil, formatFailureError(&hs, conn, config, remoteAddr)
++	}
++
++	err = hs.readClientFinished()
++	if config.Show {
++		fmt.Printf("REALITY remoteAddr: %v\ths.readClientFinished() err: %v\n", remoteAddr, err)
++	}
++	if err != nil {
++		conn.Close()
++		return nil, formatFailureError(&hs, conn, config, remoteAddr)
++	}
++
++	// Cache validated template for subsequent authenticated clients on this loopback target.
++	if len(origHelloRaw) > 0 && savedHandshakeLen[0] != 0 && hs.hello != nil {
++		localTemplateCache.Store(tplKey, &localTemplateEntry{
++			helloRaw:          origHelloRaw,
++			handshakeLen:      savedHandshakeLen,
++			coalesceHandshake: coalesceHandshake,
++			cipherSuite:       hs.hello.cipherSuite,
++			serverGroup:       hs.hello.serverShare.group,
++			sessionIdLen:      len(hs.hello.sessionId),
++			created:           time.Now(),
++		})
++	}
++
++	sendPostHandshakeRecords(&hs, config, remoteAddr)
++	hs.c.isHandshakeComplete.Store(true)
++	return hs.c, nil
++}
+diff --git a/loopback_cache_test.go b/loopback_cache_test.go
+new file mode 100644
+index 0000000..052247a
+--- /dev/null
++++ b/loopback_cache_test.go
+@@ -0,0 +1,254 @@
++package reality
++
++import (
++	"bytes"
++	"context"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/hkdf"
++	"crypto/rand"
++	"crypto/sha256"
++	gotls "crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/binary"
++	"io"
++	"math/big"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++)
++
++func startFakeLoopbackCaddy(t *testing.T, sni string) (string, *atomic.Int64, func()) {
++	t.Helper()
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		Subject:      pkix.Name{CommonName: sni},
++		DNSNames:     []string{sni},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(24 * time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tlsCfg := &gotls.Config{
++		MinVersion: gotls.VersionTLS13,
++		NextProtos: []string{"h2", "http/1.1"},
++		Certificates: []gotls.Certificate{{
++			Certificate: [][]byte{der},
++			PrivateKey:  priv,
++		}},
++	}
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var dialCount atomic.Int64
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			dialCount.Add(1)
++			go func(raw net.Conn) {
++				defer raw.Close()
++				tc := gotls.Server(raw, tlsCfg)
++				if err := tc.Handshake(); err != nil {
++					return
++				}
++				buf := make([]byte, 256)
++				n, _ := tc.Read(buf)
++				if n > 0 {
++					_, _ = tc.Write([]byte("CADDY-OK"))
++				}
++			}(c)
++		}
++	}()
++	return ln.Addr().String(), &dialCount, func() { _ = ln.Close() }
++}
++
++func dialAuthenticatedReality(t *testing.T, addr, sni string, pub *ecdh.PublicKey, shortID [8]byte, fp utls.ClientHelloID) {
++	t.Helper()
++	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
++	if err != nil {
++		t.Fatalf("dial reality: %v", err)
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++
++	uConn := utls.UClient(conn, &utls.Config{
++		ServerName:         sni,
++		InsecureSkipVerify: true,
++		NextProtos:         []string{"h2", "http/1.1"},
++	}, fp)
++	if err := uConn.BuildHandshakeState(); err != nil {
++		t.Fatalf("BuildHandshakeState: %v", err)
++	}
++	hello := uConn.HandshakeState.Hello
++	hello.SessionId = make([]byte, 32)
++	copy(hello.Raw[39:], hello.SessionId)
++	hello.SessionId[0] = 26
++	hello.SessionId[1] = 12
++	hello.SessionId[2] = 22
++	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
++	copy(hello.SessionId[8:], shortID[:])
++
++	ecdhe := uConn.HandshakeState.State13.KeyShareKeys.Ecdhe
++	if ecdhe == nil {
++		ecdhe = uConn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe
++	}
++	shared, err := ecdhe.ECDH(pub)
++	if err != nil {
++		t.Fatalf("ECDH: %v", err)
++	}
++	authKey, err := hkdf.Key(sha256.New, shared, hello.Random[:20], "REALITY", 32)
++	if err != nil {
++		t.Fatalf("HKDF: %v", err)
++	}
++	block, _ := aes.NewCipher(authKey)
++	aeadCipher, _ := cipher.NewGCM(block)
++	aeadCipher.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
++	copy(hello.Raw[39:], hello.SessionId)
++
++	if err := uConn.Handshake(); err != nil {
++		t.Fatalf("REALITY client handshake (%v) failed: %v", fp.Client, err)
++	}
++	const msg = "ping-reality-loopback-cache"
++	if _, err := uConn.Write([]byte(msg)); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	reply := make([]byte, len(msg))
++	if _, err := io.ReadFull(uConn, reply); err != nil {
++		t.Fatalf("read: %v", err)
++	}
++	if string(reply) != msg {
++		t.Fatalf("echo mismatch: got %q, want %q", reply, msg)
++	}
++}
++
++func TestLoopbackTemplateCacheAndFallback(t *testing.T) {
++	const sni = "caddy.local.test"
++	targetAddr, targetDials, stopTarget := startFakeLoopbackCaddy(t, sni)
++	defer stopTarget()
++
++	// Seed GlobalPostHandshakeRecordsLens so Server doesn't wait 5s for background probe.
++	for _, alpn := range []string{"0", "1", "2"} {
++		GlobalPostHandshakeRecordsLens.Store(targetAddr+" "+sni+" "+alpn, []int{})
++	}
++
++	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	shortID := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
++	var dialer net.Dialer
++	cfg := &Config{
++		DialContext:                 dialer.DialContext,
++		Type:                        "tcp",
++		Dest:                        targetAddr,
++		PrivateKey:                  priv,
++		ServerNames:                 map[string]bool{sni: true},
++		ShortIds:                    map[[8]byte]bool{shortID: true},
++		MaxTimeDiff:                 time.Minute,
++		SessionTicketsDisabled:      true,
++		DynamicRecordSizingDisabled: true,
++	}
++
++	rLn, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer rLn.Close()
++
++	go func() {
++		for {
++			c, err := rLn.Accept()
++			if err != nil {
++				return
++			}
++			go func(raw net.Conn) {
++				rc, err := Server(context.Background(), raw, cfg)
++				if err != nil {
++					return
++				}
++				defer rc.Close()
++				buf := make([]byte, 128)
++				n, err := rc.Read(buf)
++				if err == nil && n > 0 {
++					_, _ = rc.Write(buf[:n])
++				}
++			}(c)
++		}
++	}()
++
++	// 1. Modern ML-KEM-768 client (Chrome): 5 sequential + concurrent connections -> only 1 target dial.
++	dialAuthenticatedReality(t, rLn.Addr().String(), sni, priv.PublicKey(), shortID, utls.HelloChrome_Auto)
++	afterFirst := targetDials.Load()
++	if afterFirst != 1 {
++		t.Fatalf("expected 1 target dial on cache miss, got %d", afterFirst)
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 6; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			dialAuthenticatedReality(t, rLn.Addr().String(), sni, priv.PublicKey(), shortID, utls.HelloChrome_Auto)
++		}()
++	}
++	wg.Wait()
++	if got := targetDials.Load(); got != 1 {
++		t.Fatalf("expected loopback cache hits to avoid dialing target (want 1 dial, got %d)", got)
++	}
++
++	// 2. Classic X25519-only client (Karing/sing-box compat): 1 cache miss, then 3 cache hits.
++	dialAuthenticatedReality(t, rLn.Addr().String(), sni, priv.PublicKey(), shortID, utls.HelloChrome_120)
++	afterClassicFirst := targetDials.Load()
++	if afterClassicFirst != 2 {
++		t.Fatalf("expected 2nd target dial for classic X25519 profile, got %d", afterClassicFirst)
++	}
++	for i := 0; i < 3; i++ {
++		dialAuthenticatedReality(t, rLn.Addr().String(), sni, priv.PublicKey(), shortID, utls.HelloChrome_120)
++	}
++	if got := targetDials.Load(); got != 2 {
++		t.Fatalf("expected classic X25519 cache hits to avoid dialing target (want 2 dials, got %d)", got)
++	}
++
++	// 3. Unauthenticated TLS browser/probe MUST fall back cleanly to live Caddy and get real response.
++	probeConn, err := gotls.Dial("tcp", rLn.Addr().String(), &gotls.Config{
++		ServerName:         sni,
++		InsecureSkipVerify: true,
++		MinVersion:         gotls.VersionTLS13,
++	})
++	if err != nil {
++		t.Fatalf("unauthenticated fallback dial failed: %v", err)
++	}
++	defer probeConn.Close()
++	if _, err := probeConn.Write([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
++		t.Fatalf("probe write: %v", err)
++	}
++	resp := make([]byte, 8)
++	if _, err := io.ReadFull(probeConn, resp); err != nil {
++		t.Fatalf("probe read: %v", err)
++	}
++	if !bytes.Equal(resp, []byte("CADDY-OK")) {
++		t.Fatalf("fallback response mismatch: got %q, want CADDY-OK", resp)
++	}
++	if got := targetDials.Load(); got != 3 {
++		t.Fatalf("expected unauthenticated probe to dial live target (want 3 dials, got %d)", got)
++	}
++}
+diff --git a/tls.go b/tls.go
+index 958f138..c524d33 100644
+--- a/tls.go
++++ b/tls.go
+@@ -29,18 +29,12 @@ package reality
+ import (
+ 	"context"
+ 	"crypto"
+-	"crypto/aes"
+-	"crypto/cipher"
+-	"crypto/ecdh"
+ 	"crypto/ecdsa"
+ 	"crypto/ed25519"
+-	"crypto/hkdf"
+ 	"crypto/mldsa"
+ 	"crypto/mlkem"
+ 	"crypto/rsa"
+-	"crypto/sha256"
+ 	"crypto/x509"
+-	"encoding/binary"
+ 	"encoding/pem"
+ 	"errors"
+ 	"fmt"
+@@ -161,8 +155,13 @@ func Value(vals ...byte) (value int) {
+ // You MUST call `DetectPostHandshakeRecordsLens(config)` in advance manually
+ // if you don't use REALITY's listener, e.g., Xray-core's RAW transport.
+ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
+-	remoteAddr := conn.RemoteAddr().String()
++	if isLoopbackTarget(config.Type, config.Dest) {
++		return serverLoopback(ctx, conn, config)
++	}
++
++	var remoteAddr string
+ 	if config.Show {
++		remoteAddr = conn.RemoteAddr().String()
+ 		fmt.Printf("REALITY remoteAddr: %v\n", remoteAddr)
+ 	}
+ 
+@@ -209,75 +208,10 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
+ 		for {
+ 			mutex.Lock()
+ 			hs.clientHello, _, err = hs.c.readClientHello(context.Background()) // TODO: Change some rules in this function.
+-			if copying || err != nil || hs.c.vers != VersionTLS13 || !config.ServerNames[hs.clientHello.serverName] {
+-				break
+-			}
+-			var peerPub, peerPub2 []byte
+-			var invalidKeyShares bool
+-			for _, keyShare := range hs.clientHello.keyShares {
+-				if keyShare.group == X25519MLKEM768 {
+-					if len(keyShare.data) != mlkem.EncapsulationKeySize768+32 || peerPub2 != nil {
+-						invalidKeyShares = true // reject duplicate or malformed X25519MLKEM768 key share
+-						break
+-					}
+-					peerPub2 = keyShare.data[mlkem.EncapsulationKeySize768:]
+-					continue
+-				}
+-				if keyShare.group == X25519 {
+-					if len(keyShare.data) != 32 || peerPub != nil {
+-						invalidKeyShares = true // reject duplicate or malformed X25519 key share
+-						break
+-					}
+-					peerPub = keyShare.data
+-					continue
+-				}
+-			}
+-			if invalidKeyShares {
+-				break
+-			}
+-			if peerPub == nil {
+-				peerPub = peerPub2 // secondary choice: X25519 in X25519MLKEM768
+-			}
+-			for peerPub != nil && config.PrivateKey != nil {
+-				peerKey, err := ecdh.X25519().NewPublicKey(peerPub)
+-				if err != nil {
+-					break
+-				}
+-				if hs.c.AuthKey, err = config.PrivateKey.ECDH(peerKey); err != nil {
+-					break
+-				}
+-				if hs.c.AuthKey, err = hkdf.Key(sha256.New, hs.c.AuthKey, hs.clientHello.random[:20], "REALITY", 32); err != nil {
+-					break
+-				}
+-				block, _ := aes.NewCipher(hs.c.AuthKey)
+-				aead, _ := cipher.NewGCM(block)
+-				if config.Show {
+-					fmt.Printf("REALITY remoteAddr: %v\ths.c.AuthKey[:16]: %v\tAEAD: %T\n", remoteAddr, hs.c.AuthKey[:16], aead)
+-				}
+-				ciphertext := make([]byte, 32)
+-				plainText := make([]byte, 32)
+-				copy(ciphertext, hs.clientHello.sessionId)
+-				copy(hs.clientHello.sessionId, plainText) // hs.clientHello.sessionId points to hs.clientHello.raw[39:]
+-				if _, err = aead.Open(plainText[:0], hs.clientHello.random[20:], ciphertext, hs.clientHello.original); err != nil {
+-					break
+-				}
+-				copy(hs.clientHello.sessionId, ciphertext)
+-				copy(hs.c.ClientVer[:], plainText)
+-				hs.c.ClientTime = time.Unix(int64(binary.BigEndian.Uint32(plainText[4:])), 0)
+-				copy(hs.c.ClientShortId[:], plainText[8:])
+-				if config.Show {
+-					fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientVer: %v\n", remoteAddr, hs.c.ClientVer)
+-					fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientTime: %v\n", remoteAddr, hs.c.ClientTime)
+-					fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientShortId: %v\n", remoteAddr, hs.c.ClientShortId)
+-				}
+-				if (config.MinClientVer == nil || Value(hs.c.ClientVer[:]...) >= Value(config.MinClientVer...)) &&
+-					(config.MaxClientVer == nil || Value(hs.c.ClientVer[:]...) <= Value(config.MaxClientVer...)) &&
+-					(config.MaxTimeDiff == 0 || time.Since(hs.c.ClientTime).Abs() <= config.MaxTimeDiff) &&
+-					(config.ShortIds[hs.c.ClientShortId]) {
+-					hs.c.conn = conn
+-				}
++			if copying || err != nil {
+ 				break
+ 			}
++			authenticateClientHello(&hs, conn, config, remoteAddr)
+ 			if config.Show {
+ 				fmt.Printf("REALITY remoteAddr: %v\ths.c.conn == conn: %v\n", remoteAddr, hs.c.conn == conn)
+ 			}
+@@ -304,7 +238,9 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
+ 	}()
+ 
+ 	go func() {
+-		s2cSaved := make([]byte, 0, size)
++		s2cBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
++		defer realityHandshakeBufPool.Put(s2cBufPtr)
++		s2cSaved := s2cBufPtr[:0]
+ 		buf := make([]byte, size)
+ 		handshakeLen := 0
+ 	f:
+@@ -408,40 +344,7 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
+ 			if err != nil {
+ 				break
+ 			}
+-			for {
+-				key := config.Dest + " " + hs.clientHello.serverName
+-				if len(hs.clientHello.alpnProtocols) == 0 {
+-					key += " 0"
+-				} else if hs.clientHello.alpnProtocols[0] == "h2" {
+-					key += " 2"
+-				} else {
+-					key += " 1"
+-				}
+-				if val, ok := GlobalPostHandshakeRecordsLens.Load(key); ok {
+-					if postHandshakeRecordsLens, ok := val.([]int); ok {
+-						for _, length := range postHandshakeRecordsLens {
+-							plainText := make([]byte, length-16)
+-							plainText[0] = 23
+-							plainText[1] = 3
+-							plainText[2] = 3
+-							plainText[3] = byte((length - 5) >> 8)
+-							plainText[4] = byte((length - 5))
+-							plainText[5] = 23
+-							postHandshakeRecord := hs.c.out.cipher.(aead).Seal(plainText[:5], hs.c.out.seq[:], plainText[5:], plainText[:5])
+-							hs.c.out.incSeq()
+-							hs.c.write(postHandshakeRecord)
+-							if config.Show {
+-								fmt.Printf("REALITY remoteAddr: %v\tlen(postHandshakeRecord): %v\n", remoteAddr, len(postHandshakeRecord))
+-							}
+-						}
+-						break
+-					}
+-				}
+-				time.Sleep(5 * time.Second)
+-				if maxUseless, ok := GlobalMaxCSSMsgCount.Load(key); ok {
+-					hs.c.MaxUselessRecords = maxUseless.(int)
+-				}
+-			}
++			sendPostHandshakeRecords(&hs, config, remoteAddr)
+ 			hs.c.isHandshakeComplete.Store(true)
+ 			break
+ 		}
+@@ -474,21 +377,7 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
+ 	}
+ 
+ 	conn.Close()
+-	var failureReason string
+-	if hs.clientHello == nil {
+-		failureReason = "failed to read client hello"
+-	} else if hs.c.vers != VersionTLS13 {
+-		failureReason = fmt.Sprintf("unsupported TLS version: %x", hs.c.vers)
+-	} else if !config.ServerNames[hs.clientHello.serverName] {
+-		failureReason = fmt.Sprintf("server name mismatch: %s", hs.clientHello.serverName)
+-	} else if hs.c.conn != conn {
+-		failureReason = "authentication failed or validation criteria not met"
+-	} else if hs.c.out.handshakeLen[0] == 0 {
+-		failureReason = "target sent incorrect server hello or handshake incomplete"
+-	} else {
+-		failureReason = "handshake did not complete successfully"
+-	}
+-	return nil, fmt.Errorf("REALITY: processed invalid connection from %s: %s", remoteAddr, failureReason)
++	return nil, formatFailureError(&hs, conn, config, remoteAddr)
+ 
+ 	/*
+ 		c := &Conn{

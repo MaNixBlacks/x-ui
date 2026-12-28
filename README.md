@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.11
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.12
 ```
 
 ### После установки
@@ -59,6 +59,16 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-28 12:20 (UTC+3)` — Релиз [`v3.13.0.12`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.12) — Оптимизация CPU для 4-ядерных / 4 ГБ VPS и нод с локальным Caddy
+- **REALITY (патч `03-reality-loopback-template-cache-and-buffer-pool.patch`, 100% идентичные wire-байты):**
+  - **Кэш шаблона локального loopback-таргета (`127.0.0.1:*` / `[::1]:*`, TTL 10 мин):** для авторизованных VPN-клиентов REALITY больше не открывает повторный loopback-коннект к локальному Caddy (`127.0.0.1:7777`) на каждый хендшейк — используются свежий `random`, свежие эфемерные X25519/ML-KEM-768 ключи и закэшированный шаблон длин записей Caddy (`caddy` CPU падает с `25%` на 4 ядрах / `144%` на 72 ядрах до `~0%`, одновременно уходит loopback `%sys`/`%soft`). Все неавторизованные подключения (сканеры, цензор, браузер) по-прежнему прозрачно проксируются на живой Caddy с передачей исходного `ClientHello`.
+  - **`sync.Pool` для 17 КБ буферов хендшейка + стековые `[32]byte` + ленивый `RemoteAddr().String()`:** убрано ~34 КБ мусора GC на каждый хендшейк (в том числе для внешних target).
+- **Xray-core (патч `14-xray-core-zero-alloc-online-map.patch`):**
+  - `common/net/address.go`, `app/stats/online_map.go`, `app/dispatcher/default.go`: zero-alloc `net.NetipAddr` и хранение `netip.Addr` вместо форматирования строки IP на каждом новом соединении.
+- **X-UI (`gc_env.go`, `xray_perf.go`):**
+  - **Исправлен порог RAM для 4 ГБ VPS (`gc_env.go`):** Linux на 4 ГБ VPS отдаёт `~3.82 GiB < 4 GiB`, из-за чего включался `GOGC=200`. Порог снижен до `3 GiB` и выставлен **`GOGC=400`** при безопасном потолке `GOMEMLIMIT=55%` (и `50%` на `≥8 GiB`) — в ~2 раза меньше циклов Go GC на 4 ядрах без риска OOM.
+  - **Реальный обход `systemd-resolved` при `xrayDnsCacheEnable=true` (`xray_perf.go`):** для `freedom`-аутбаундов с дефолтной стратегией (`AsIs`/пусто) автоматически выставляется `domainStrategy: "UseIPv4v6"` (IPv4 сначала с откатом на IPv6 и системный DNS при ошибке), убирая нагрузку `systemd-resolved` (~15–19% CPU) с сохранением всех пользовательских стратегий.
 
 ### `2026-12-28 01:05 (UTC+3)` — Релиз [`v3.13.0.11`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.11) — Возврат штатного сбора системной статистики и истории графиков
 - **Возвращено штатное поведение системных метрик 3X-UI (`internal/web/controller/server.go`, `web.go`):**

@@ -61,9 +61,15 @@ func defaultXrayGCSettings(memTotalBytes uint64) (gogc string, memLimit string) 
 		mib = 1 << 20
 		gib = 1 << 30
 	)
-	if memTotalBytes >= 4*gib {
-		limitMiB := max(uint64(512), (memTotalBytes/2)/mib)
-		return "300", fmt.Sprintf("%dMiB", limitMiB)
+	if memTotalBytes >= 8*gib {
+		limitMiB := max(uint64(4096), (memTotalBytes/2)/mib)
+		return "400", fmt.Sprintf("%dMiB", limitMiB)
+	}
+	// 4 GB VPS hosts typically report ~3.7-3.85 GiB MemTotal due to kernel reservation;
+	// use 3 GiB threshold so 4 GB nodes get GOGC=400 while GOMEMLIMIT prevents OOM.
+	if memTotalBytes >= 3*gib {
+		limitMiB := max(uint64(1536), (memTotalBytes*55/100)/mib)
+		return "400", fmt.Sprintf("%dMiB", limitMiB)
 	}
 	if memTotalBytes > 0 {
 		limitMiB := max(uint64(384), (memTotalBytes*55/100)/mib)

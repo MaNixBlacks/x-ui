@@ -1,0 +1,350 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index c86de20..22ca219 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -2,6 +2,7 @@ package dispatcher
+ 
+ import (
+ 	"context"
++	"net/netip"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -178,7 +179,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link)
+ 			}
+ 		}
+ 		if om != nil {
+-			trackOnlineIPMap(ctx, om, sessionInbound.Source.Address.String())
++			trackOnlineIPAddr(ctx, om, sessionInbound.Source.Address)
+ 		}
+ 	}
+ 
+@@ -205,7 +206,7 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
+ 			}
+ 		}
+ 		if om != nil {
+-			trackOnlineIPMap(ctx, om, sessionInbound.Source.Address.String())
++			trackOnlineIPAddr(ctx, om, sessionInbound.Source.Address)
+ 		}
+ 	}
+ 
+@@ -217,11 +218,26 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
+ 	return link
+ }
+ 
+-func trackOnlineIPMap(ctx context.Context, om stats.OnlineMap, ip string) {
+-	if om != nil {
+-		om.AddIP(ip)
+-		context.AfterFunc(ctx, func() { om.RemoveIP(ip) })
++type addrOnlineMap interface {
++	AddAddr(netip.Addr) bool
++	RemoveAddr(netip.Addr)
++}
++
++func trackOnlineIPAddr(ctx context.Context, om stats.OnlineMap, addr net.Address) {
++	if om == nil || addr == nil {
++		return
++	}
++	if fast, ok := om.(addrOnlineMap); ok {
++		if ip, ok := net.NetipAddr(addr); ok {
++			if fast.AddAddr(ip) {
++				context.AfterFunc(ctx, func() { fast.RemoveAddr(ip) })
++			}
++			return
++		}
+ 	}
++	ipStr := addr.String()
++	om.AddIP(ipStr)
++	context.AfterFunc(ctx, func() { om.RemoveIP(ipStr) })
+ }
+ 
+ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResult, request session.SniffingRequest, destination net.Destination) bool {
+diff --git a/app/stats/online_map.go b/app/stats/online_map.go
+index 5ab630e..0c32cc4 100644
+--- a/app/stats/online_map.go
++++ b/app/stats/online_map.go
+@@ -1,6 +1,8 @@
+ package stats
+ 
+ import (
++	"net/netip"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -11,25 +13,101 @@ const (
+ 	localhostIPv6 = "[::1]"
+ )
+ 
++var (
++	loopback4 = netip.AddrFrom4([4]byte{127, 0, 0, 1})
++	loopback6 = netip.IPv6Loopback()
++)
++
+ type ipEntry struct {
+ 	refCount int
+ 	lastSeen int64
+ }
+ 
+ // OnlineMap is a refcount-based implementation of stats.OnlineMap.
+-// IPs are tracked by reference counting: AddIP increments, RemoveIP decrements.
+-// An IP is removed from the map when its reference count reaches zero.
++// IPs are tracked by reference counting: AddIP/AddAddr increments,
++// RemoveIP/RemoveAddr decrements. Storing parsed netip.Addr keys eliminates
++// per-connection IP string formatting allocations on hot paths.
+ type onlineMapImpl struct {
+-	entries map[string]ipEntry
+-	access  sync.Mutex
+-	count   atomic.Int64
++	addrs  map[netip.Addr]ipEntry
++	other  map[string]ipEntry // rare fallback for non-IP strings passed via AddIP
++	access sync.Mutex
++	count  atomic.Int64
+ }
+ 
+ // NewOnlineMap creates a new OnlineMap instance.
+ func NewOnlineMap() *onlineMapImpl {
+ 	return &onlineMapImpl{
+-		entries: make(map[string]ipEntry),
++		addrs: make(map[netip.Addr]ipEntry),
++	}
++}
++
++func isIgnoredLoopback(addr netip.Addr) bool {
++	return addr == loopback4 || addr == loopback6
++}
++
++func parseOnlineIPString(ip string) (netip.Addr, bool) {
++	raw := ip
++	if len(raw) >= 2 && raw[0] == '[' && raw[len(raw)-1] == ']' {
++		raw = raw[1 : len(raw)-1]
++	}
++	addr, err := netip.ParseAddr(raw)
++	if err != nil {
++		return netip.Addr{}, false
++	}
++	return addr.Unmap(), true
++}
++
++func formatOnlineAddr(addr netip.Addr) string {
++	if addr.Is6() {
++		return "[" + addr.String() + "]"
+ 	}
++	return addr.String()
++}
++
++// AddAddr increments the refcount for a parsed netip.Addr with zero string allocations.
++// Returns false if addr is invalid or localhost (so callers can skip registering cleanup).
++func (om *onlineMapImpl) AddAddr(addr netip.Addr) bool {
++	if !addr.IsValid() {
++		return false
++	}
++	addr = addr.Unmap()
++	if isIgnoredLoopback(addr) {
++		return false
++	}
++	now := time.Now().Unix()
++	om.access.Lock()
++	if e, ok := om.addrs[addr]; ok {
++		e.refCount++
++		e.lastSeen = now
++		om.addrs[addr] = e
++	} else {
++		om.addrs[addr] = ipEntry{
++			refCount: 1,
++			lastSeen: now,
++		}
++		om.count.Add(1)
++	}
++	om.access.Unlock()
++	return true
++}
++
++// RemoveAddr decrements the refcount for a parsed netip.Addr with zero string allocations.
++func (om *onlineMapImpl) RemoveAddr(addr netip.Addr) {
++	if !addr.IsValid() {
++		return
++	}
++	addr = addr.Unmap()
++	om.access.Lock()
++	if e, ok := om.addrs[addr]; ok {
++		e.refCount--
++		if e.refCount <= 0 {
++			delete(om.addrs, addr)
++			om.count.Add(-1)
++		} else {
++			om.addrs[addr] = e
++		}
++	}
++	om.access.Unlock()
+ }
+ 
+ // AddIP implements stats.OnlineMap.
+@@ -37,37 +115,49 @@ func (om *onlineMapImpl) AddIP(ip string) {
+ 	if ip == localhostIPv4 || ip == localhostIPv6 {
+ 		return
+ 	}
++	if addr, ok := parseOnlineIPString(ip); ok {
++		om.AddAddr(addr)
++		return
++	}
++	if strings.TrimSpace(ip) == "" {
++		return
++	}
+ 	now := time.Now().Unix()
+ 	om.access.Lock()
+-	defer om.access.Unlock()
+-	if e, ok := om.entries[ip]; ok {
++	if om.other == nil {
++		om.other = make(map[string]ipEntry)
++	}
++	if e, ok := om.other[ip]; ok {
+ 		e.refCount++
+ 		e.lastSeen = now
+-		om.entries[ip] = e
++		om.other[ip] = e
+ 	} else {
+-		om.entries[ip] = ipEntry{
++		om.other[ip] = ipEntry{
+ 			refCount: 1,
+ 			lastSeen: now,
+ 		}
+ 		om.count.Add(1)
+ 	}
++	om.access.Unlock()
+ }
+ 
+ // RemoveIP implements stats.OnlineMap.
+ func (om *onlineMapImpl) RemoveIP(ip string) {
+-	om.access.Lock()
+-	defer om.access.Unlock()
+-	e, ok := om.entries[ip]
+-	if !ok {
++	if addr, ok := parseOnlineIPString(ip); ok {
++		om.RemoveAddr(addr)
+ 		return
+ 	}
+-	e.refCount--
+-	if e.refCount <= 0 {
+-		delete(om.entries, ip)
+-		om.count.Add(-1)
+-	} else {
+-		om.entries[ip] = e
++	om.access.Lock()
++	if e, ok := om.other[ip]; ok {
++		e.refCount--
++		if e.refCount <= 0 {
++			delete(om.other, ip)
++			om.count.Add(-1)
++		} else {
++			om.other[ip] = e
++		}
+ 	}
++	om.access.Unlock()
+ }
+ 
+ // Count implements stats.OnlineMap.
+@@ -79,9 +169,14 @@ func (om *onlineMapImpl) Count() int {
+ func (om *onlineMapImpl) ForEach(fn func(string, int64) bool) {
+ 	om.access.Lock()
+ 	defer om.access.Unlock()
+-	for ip, e := range om.entries {
++	for addr, e := range om.addrs {
++		if !fn(formatOnlineAddr(addr), e.lastSeen) {
++			return
++		}
++	}
++	for ip, e := range om.other {
+ 		if !fn(ip, e.lastSeen) {
+-			break
++			return
+ 		}
+ 	}
+ }
+diff --git a/app/stats/online_map_test.go b/app/stats/online_map_test.go
+new file mode 100644
+index 0000000..322781d
+--- /dev/null
++++ b/app/stats/online_map_test.go
+@@ -0,0 +1,50 @@
++package stats_test
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/xtls/xray-core/app/stats"
++)
++
++func TestOnlineMapAddrZeroAllocAndFormat(t *testing.T) {
++	om := stats.NewOnlineMap()
++
++	v4 := netip.MustParseAddr("203.0.113.7")
++	v6 := netip.MustParseAddr("2001:db8::42")
++	lo4 := netip.MustParseAddr("127.0.0.1")
++	lo6 := netip.MustParseAddr("::1")
++
++	if om.AddAddr(lo4) || om.AddAddr(lo6) {
++		t.Fatal("loopback addresses must be ignored")
++	}
++	if !om.AddAddr(v4) || !om.AddAddr(v4) {
++		t.Fatal("expected IPv4 AddAddr to return true")
++	}
++	if !om.AddAddr(v6) {
++		t.Fatal("expected IPv6 AddAddr to return true")
++	}
++	if got := om.Count(); got != 2 {
++		t.Fatalf("Count() = %d, want 2", got)
++	}
++
++	seen := map[string]int64{}
++	om.ForEach(func(ip string, ts int64) bool {
++		seen[ip] = ts
++		return true
++	})
++	if seen["203.0.113.7"] == 0 || seen["[2001:db8::42]"] == 0 {
++		t.Fatalf("unexpected ForEach formatting: %+v", seen)
++	}
++
++	// Refcount decrement: first RemoveAddr keeps v4 online, second removes it.
++	om.RemoveAddr(v4)
++	if got := om.Count(); got != 2 {
++		t.Fatalf("Count() after first RemoveAddr = %d, want 2", got)
++	}
++	om.RemoveIP("203.0.113.7")
++	om.RemoveIP("[2001:db8::42]")
++	if got := om.Count(); got != 0 {
++		t.Fatalf("Count() after all removed = %d, want 0", got)
++	}
++}
+diff --git a/common/net/address.go b/common/net/address.go
+index 1567e4d..c6b3f4a 100644
+--- a/common/net/address.go
++++ b/common/net/address.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"net"
++	"net/netip"
+ 	"strings"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -97,6 +98,18 @@ func ParseAddress(addr string) Address {
+ 
+ var bytes0 = []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+ 
++// NetipAddr converts an IP Address to netip.Addr without heap allocations.
++func NetipAddr(a Address) (netip.Addr, bool) {
++	switch v := a.(type) {
++	case ipv4Address:
++		return netip.AddrFrom4([4]byte(v)), true
++	case ipv6Address:
++		return netip.AddrFrom16([16]byte(v)), true
++	default:
++		return netip.Addr{}, false
++	}
++}
++
+ // IPAddress creates an Address with given IP.
+ func IPAddress(ip []byte) Address {
+ 	switch len(ip) {

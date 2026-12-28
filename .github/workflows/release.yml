@@ -62,6 +62,8 @@ jobs:
           git -C "$WORK/REALITY" apply "$PATCH_DIR/01-reality-allow-classic-x25519-karing-compat.patch"
           git -C "$WORK/REALITY" apply --check "$PATCH_DIR/02-reality-remove-servername-ack-padding-fix.patch"
           git -C "$WORK/REALITY" apply "$PATCH_DIR/02-reality-remove-servername-ack-padding-fix.patch"
+          git -C "$WORK/REALITY" apply --check "$PATCH_DIR/03-reality-loopback-template-cache-and-buffer-pool.patch"
+          git -C "$WORK/REALITY" apply "$PATCH_DIR/03-reality-loopback-template-cache-and-buffer-pool.patch"
 
           git clone --depth 1 --branch v26.12.22 https://github.com/XTLS/Xray-core.git "$WORK/Xray-core"
           for p in \
@@ -74,7 +76,8 @@ jobs:
             10-xray-core-lockfree-log-and-hotpath-cpu.patch \
             11-xray-core-lockfree-router-balancer-observatory-quic.patch \
             12-xray-core-hotpath-copy-router-pipe-dns.patch \
-            13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch; do
+            13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch \
+            14-xray-core-zero-alloc-online-map.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -83,7 +86,8 @@ jobs:
           cd "$WORK/Xray-core"
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
-            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/protocol ./common/protocol/quic/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/stat/... ./transport/internet/tls/...
+            (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run TestLoopbackTemplateCacheAndFallback .)
+            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/quic/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/stat/... ./transport/internet/tls/...
             CGO_ENABLED=0 go test -run 'TestIPMatcher' -skip 'TestIPMatcher4CN|TestIPMatcher6RU' ./common/geodata
             CGO_ENABLED=0 go test -skip 'TestChinaSites' ./app/router/...
           fi

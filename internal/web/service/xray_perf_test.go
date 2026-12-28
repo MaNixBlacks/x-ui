@@ -25,9 +25,11 @@ func TestXrayPerfSettings(t *testing.T) {
 
 	origLog := `{"loglevel":"warning","access":"/var/log/access.log"}`
 	origSniff := `{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":false}`
+	origOutbounds := `[{"protocol":"freedom","tag":"direct","settings":{}},{"protocol":"freedom","tag":"v4only","settings":{"domainStrategy":"UseIPv4"}},{"protocol":"blackhole","tag":"blocked"}]`
 	cfg := &xray.Config{
-		LogConfig: json_util.RawMessage(origLog),
-		DNSConfig: json_util.RawMessage(`{}`),
+		LogConfig:       json_util.RawMessage(origLog),
+		DNSConfig:       json_util.RawMessage(`{}`),
+		OutboundConfigs: json_util.RawMessage(origOutbounds),
 		InboundConfigs: []xray.InboundConfig{
 			{Tag: "api"},
 			{Tag: "inbound-443", Sniffing: json_util.RawMessage(origSniff)},
@@ -40,6 +42,24 @@ func TestXrayPerfSettings(t *testing.T) {
 	}
 	if string(cfg.InboundConfigs[1].Sniffing) != origSniff {
 		t.Fatalf("Sniffing must remain untouched, got %s", string(cfg.InboundConfigs[1].Sniffing))
+	}
+
+	var outbounds []struct {
+		Tag      string            `json:"tag"`
+		Protocol string            `json:"protocol"`
+		Settings map[string]string `json:"settings"`
+	}
+	if err := json.Unmarshal(cfg.OutboundConfigs, &outbounds); err != nil {
+		t.Fatalf("unmarshal outbounds: %v", err)
+	}
+	if outbounds[0].Settings["domainStrategy"] != "UseIPv4v6" {
+		t.Fatalf("direct freedom domainStrategy = %q, want UseIPv4v6", outbounds[0].Settings["domainStrategy"])
+	}
+	if outbounds[1].Settings["domainStrategy"] != "UseIPv4" {
+		t.Fatalf("explicit freedom domainStrategy overwritten: %q", outbounds[1].Settings["domainStrategy"])
+	}
+	if outbounds[2].Protocol != "blackhole" || len(outbounds[2].Settings) != 0 {
+		t.Fatalf("non-freedom outbound modified: %+v", outbounds[2])
 	}
 
 	var dnsObj struct {
@@ -62,14 +82,18 @@ func TestXrayPerfSettings(t *testing.T) {
 		t.Fatalf("custom DNS servers were overwritten: %s", string(customCfg.DNSConfig))
 	}
 
-	// Disabling xrayDnsCacheEnable leaves DNSConfig untouched.
+	// Disabling xrayDnsCacheEnable leaves DNSConfig and OutboundConfigs untouched.
 	_ = ss.setBool("xrayDnsCacheEnable", false)
 	offCfg := &xray.Config{
-		DNSConfig: json_util.RawMessage(`{}`),
+		DNSConfig:       json_util.RawMessage(`{}`),
+		OutboundConfigs: json_util.RawMessage(origOutbounds),
 	}
 	applyXrayPerformanceSettings(db, offCfg)
 	if string(offCfg.DNSConfig) != `{}` {
 		t.Fatalf("dns cache disabled still modified DNSConfig: %s", string(offCfg.DNSConfig))
+	}
+	if string(offCfg.OutboundConfigs) != origOutbounds {
+		t.Fatalf("dns cache disabled still modified OutboundConfigs: %s", string(offCfg.OutboundConfigs))
 	}
 }
 
