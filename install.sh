@@ -1486,10 +1486,23 @@ install_postgres_local() {
         "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
         | tr -d '[:space:]')
     if [[ -n "${existing_enc}" && "${existing_enc}" != "UTF8" ]]; then
-        local existing_rows=""
-        existing_rows=$(sudo -u postgres psql -p "${pg_port}" -d "${pg_db}" -tAc \
-            "SELECT (CASE WHEN to_regclass('public.inbounds') IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM public.inbounds) END) + (CASE WHEN to_regclass('public.users') IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM public.users) END)" \
-            2> /dev/null | tr -d '[:space:]')
+        local existing_rows="" tbl cnt
+        if sudo -u postgres psql -p "${pg_port}" -d "${pg_db}" -tAc "SELECT 1" > /dev/null 2>&1; then
+            existing_rows=0
+            for tbl in inbounds users; do
+                if sudo -u postgres psql -p "${pg_port}" -d "${pg_db}" -tAc \
+                    "SELECT 1 FROM pg_tables WHERE schemaname='public' AND tablename='${tbl}'" 2> /dev/null | grep -q 1; then
+                    cnt=$(sudo -u postgres psql -p "${pg_port}" -d "${pg_db}" -tAc \
+                        "SELECT COUNT(*) FROM public.\"${tbl}\"" 2> /dev/null | tr -d '[:space:]')
+                    if [[ "$cnt" =~ ^[0-9]+$ ]]; then
+                        existing_rows=$((existing_rows + cnt))
+                    else
+                        existing_rows="unknown"
+                        break
+                    fi
+                fi
+            done
+        fi
         if [[ "${existing_rows}" == "0" ]]; then
             echo -e "${yellow}Existing PostgreSQL database \"${pg_db}\" uses ${existing_enc} encoding (empty); recreating with UTF8...${plain}" >&2
             sudo -u postgres psql -p "${pg_port}" -c \
@@ -1497,7 +1510,7 @@ install_postgres_local() {
                 > /dev/null 2>&1 || true
             sudo -u postgres psql -p "${pg_port}" -c "DROP DATABASE IF EXISTS \"${pg_db}\";" >&2 || return 1
         else
-            echo -e "${red}ERROR: Existing PostgreSQL database \"${pg_db}\" uses ${existing_enc} encoding (must be UTF8) and is not empty.${plain}" >&2
+            echo -e "${red}ERROR: Existing PostgreSQL database \"${pg_db}\" uses ${existing_enc} encoding (must be UTF8) and is not empty (rows=${existing_rows:-unknown}).${plain}" >&2
             return 1
         fi
     fi
