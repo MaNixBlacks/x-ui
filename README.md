@@ -34,7 +34,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Что установщик делает сам:
 - **На чистом сервере:** скачивает последний релиз с проверкой SHA-256, устанавливает и тюнит локальный PostgreSQL (`/etc/postgresql/*/main/conf.d/99-xui-tuning.conf`, либо подключается к внешнему по `XUI_DB_DSN`) и настраивает панель.
 - **На существующем сервере с SQLite:** делает резервные копии `/etc/x-ui/x-ui.db` и `/etc/default/x-ui`, ставит и тюнит PostgreSQL, переносит базу через `x-ui migrate-db` (при ошибке откатывается обратно на SQLite), переключает панель на PostgreSQL, сохраняя все настройки/ключи, и запускает `x-ui migrate`.
-- **На существующем сервере с PostgreSQL:** обновляет бинарники, применяет `99-xui-tuning.conf` и запускает `x-ui migrate` (индексы + очистка старого JSON-блоба `settings.clients`).
+- **На существующем сервере с PostgreSQL:** обновляет бинарники, применяет `99-xui-tuning.conf`, включает автотюнинг сетевых очередей RPS/RFS (`/usr/local/bin/x-ui-tune-rps.sh` + `x-ui-rps.service`) и запускает `x-ui migrate` (индексы + очистка старого JSON-блоба `settings.clients`).
 - **Если GitHub недоступен напрямую:** автоматически поочерёдно пробует исходящие `socks`/`http` прокси из `/usr/local/x-ui/bin/config.json`.
 
 Установка конкретной версии (опционально):

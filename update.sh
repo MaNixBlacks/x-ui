@@ -1236,6 +1236,219 @@ setup_fail2ban() {
     return 0
 }
 
+# Automatically tune Linux NIC RPS/RFS queues for any server size (2..256+ CPUs,
+# single- or multi-NUMA, single-queue KVM VPS or high-core bare metal). Persists
+# across reboots via systemd/OpenRC and never fails installation in containers.
+setup_network_rps() {
+    local rps_script="/usr/local/bin/x-ui-tune-rps.sh"
+    local rps_tmp="${rps_script}.tmp.$$"
+
+    cat > "$rps_tmp" << 'XUI_RPS_SCRIPT'
+#!/usr/bin/env bash
+# Managed by MaNixBlacks/x-ui — adaptive Linux RPS/RFS network queue tuning.
+set -u
+shopt -s nullglob
+
+NCPU=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+[[ "$NCPU" =~ ^[0-9]+$ ]] && (( NCPU > 1 )) || exit 0
+
+MEM_MB=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 2048)
+[[ "$MEM_MB" =~ ^[0-9]+$ && "$MEM_MB" -gt 0 ]] || MEM_MB=2048
+
+# Format exact Linux bitmap_parse 32-bit comma-separated hex cpumask for any CPU count (2..1024+).
+build_cpumask() {
+    local n="$1"
+    local full_words=$((n / 32))
+    local rem=$((n % 32))
+    local out="" i
+    if (( rem == 31 )); then
+        out="7fffffff"
+    elif (( rem > 0 )); then
+        out=$(printf '%x' $(( (1 << rem) - 1 )))
+    fi
+    for ((i = 0; i < full_words; i++)); do
+        if [[ -n "$out" ]]; then
+            out="${out},ffffffff"
+        else
+            out="ffffffff"
+        fi
+    done
+    printf '%s\n' "${out:-0}"
+}
+
+count_mask_bits() {
+    local hex="${1//,/}"
+    hex="${hex//[[:space:]]/}"
+    local i ch cnt=0
+    for ((i = 0; i < ${#hex}; i++)); do
+        ch="${hex:i:1}"
+        case "${ch,,}" in
+            0) ;;
+            1|2|4|8) cnt=$((cnt + 1)) ;;
+            3|5|6|9|a|c) cnt=$((cnt + 2)) ;;
+            7|b|d|e) cnt=$((cnt + 3)) ;;
+            f) cnt=$((cnt + 4)) ;;
+        esac
+    done
+    printf '%d\n' "$cnt"
+}
+
+expand_lower_ifaces() {
+    local dev="$1" depth="${2:-0}" lower target found=0
+    if (( depth < 4 )); then
+        for lower in "/sys/class/net/${dev}"/lower_*; do
+            [[ -L "$lower" ]] || continue
+            target=$(basename "$(readlink -f "$lower" 2>/dev/null)" 2>/dev/null || true)
+            if [[ -n "$target" && "$target" != "lo" && "$target" != "$dev" ]]; then
+                expand_lower_ifaces "$target" $((depth + 1))
+                found=1
+            fi
+        done
+    fi
+    if (( found == 0 )) && [[ -n "$dev" && "$dev" != "lo" ]]; then
+        printf '%s\n' "$dev"
+    fi
+}
+
+collect_wan_ifaces() {
+    local raw_devs=() dev resolved seen=" "
+    if command -v ip >/dev/null 2>&1; then
+        while IFS= read -r dev; do
+            [[ -n "$dev" ]] && raw_devs+=("$dev")
+        done < <(
+            {
+                ip -o -4 route show default 2>/dev/null || true
+                ip -o -6 route show default 2>/dev/null || true
+            } | awk '{for (i=1; i<=NF; i++) if ($i=="dev" && i+1<=NF) print $(i+1)}' | sort -u
+        )
+    fi
+    if (( ${#raw_devs[@]} == 0 )) && [[ -r /proc/net/route ]]; then
+        while IFS= read -r dev; do
+            [[ -n "$dev" ]] && raw_devs+=("$dev")
+        done < <(awk 'NR>1 && $2=="00000000" {print $1}' /proc/net/route 2>/dev/null | sort -u)
+    fi
+    for dev in "${raw_devs[@]}"; do
+        while IFS= read -r resolved; do
+            if [[ -n "$resolved" && "$resolved" != "lo" && "$seen" != *" ${resolved} "* ]]; then
+                seen="${seen}${resolved} "
+                printf '%s\n' "$resolved"
+            fi
+        done < <(expand_lower_ifaces "$dev" 0)
+    done
+}
+
+# Scale global RFS table up to 262,144 flows (only ~1-3 MB total kernel RAM even on 128-core nodes).
+RFS_GLOBAL=32768
+if (( MEM_MB >= 32768 || NCPU >= 32 )); then
+    RFS_GLOBAL=262144
+elif (( MEM_MB >= 8192 || NCPU >= 8 )); then
+    RFS_GLOBAL=131072
+elif (( MEM_MB >= 2560 || NCPU >= 4 )); then
+    RFS_GLOBAL=65536
+fi
+
+IS_MULTI_NUMA=0
+[[ -d /sys/devices/system/node/node1 ]] && IS_MULTI_NUMA=1
+
+FULL_MASK=$(build_cpumask "$NCPU")
+GLOBAL_SET=0
+
+while IFS= read -r iface; do
+    [[ -n "$iface" && -d "/sys/class/net/${iface}/queues" ]] || continue
+    rx_queues=("/sys/class/net/${iface}/queues"/rx-*)
+    num_rx=${#rx_queues[@]}
+    (( num_rx > 0 )) || continue
+
+    target_mask="$FULL_MASK"
+    target_cpus="$NCPU"
+    if (( IS_MULTI_NUMA == 1 )) && [[ -r "/sys/class/net/${iface}/device/local_cpus" ]]; then
+        local_mask=$(tr -d '[:space:]' < "/sys/class/net/${iface}/device/local_cpus" 2>/dev/null || true)
+        local_cnt=$(count_mask_bits "$local_mask")
+        if (( local_cnt > 1 )); then
+            target_mask="$local_mask"
+            target_cpus="$local_cnt"
+        fi
+    fi
+
+    # Skip software RPS when hardware RSS already provides >= 1 RX queue per local CPU.
+    if (( num_rx >= target_cpus )); then
+        echo "Network RPS skipped on ${iface}: ${num_rx} hardware RX queues already cover ${target_cpus} local CPUs."
+        continue
+    fi
+
+    # Set global rps_sock_flow_entries (never lower an existing larger value) before per-queue counts.
+    if (( GLOBAL_SET == 0 )) && [[ -w /proc/sys/net/core/rps_sock_flow_entries ]]; then
+        cur_global=$(cat /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || echo 0)
+        if [[ "$cur_global" =~ ^[0-9]+$ ]] && (( cur_global < RFS_GLOBAL )); then
+            echo "$RFS_GLOBAL" > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+        fi
+        GLOBAL_SET=1
+    fi
+
+    per_q=4096
+    while (( per_q < 65536 && per_q * num_rx < RFS_GLOBAL )); do
+        per_q=$((per_q * 2))
+    done
+
+    applied=0
+    for q in "${rx_queues[@]}"; do
+        if [[ -w "${q}/rps_cpus" ]]; then
+            echo "$target_mask" > "${q}/rps_cpus" 2>/dev/null && applied=$((applied + 1)) || true
+        fi
+        if [[ -w "${q}/rps_flow_cnt" ]]; then
+            cur_flow=$(cat "${q}/rps_flow_cnt" 2>/dev/null || echo 0)
+            if [[ "$cur_flow" =~ ^[0-9]+$ ]] && (( cur_flow < per_q )); then
+                echo "$per_q" > "${q}/rps_flow_cnt" 2>/dev/null || true
+            fi
+        fi
+    done
+
+    if (( applied > 0 )); then
+        echo "Network RPS/RFS tuned on ${iface}: ${applied}/${num_rx} RX queue(s) -> ${target_cpus} CPUs (mask=${target_mask}, rfs=${RFS_GLOBAL}/${per_q})."
+    fi
+done < <(collect_wan_ifaces)
+
+exit 0
+XUI_RPS_SCRIPT
+
+    if ! mv -f "$rps_tmp" "$rps_script" 2> /dev/null; then
+        rm -f "$rps_tmp" 2> /dev/null || true
+        return 0
+    fi
+    chmod 0755 "$rps_script" 2> /dev/null || true
+
+    if [[ "${release:-}" == "alpine" ]]; then
+        mkdir -p /etc/local.d 2> /dev/null || true
+        cat > /etc/local.d/x-ui-rps.start << 'XUI_RPS_ALPINE' 2> /dev/null || true
+#!/bin/sh
+/usr/local/bin/x-ui-tune-rps.sh >/dev/null 2>&1 || true
+XUI_RPS_ALPINE
+        chmod 0755 /etc/local.d/x-ui-rps.start 2> /dev/null || true
+        command -v rc-update > /dev/null 2>&1 && rc-update add local default > /dev/null 2>&1 || true
+    elif command -v systemctl > /dev/null 2>&1 && [[ -d /etc/systemd/system ]]; then
+        cat > /etc/systemd/system/x-ui-rps.service << 'XUI_RPS_UNIT' 2> /dev/null || true
+[Unit]
+Description=X-UI Adaptive Network RPS/RFS Queue Tuning
+After=network-online.target network.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/x-ui-tune-rps.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+XUI_RPS_UNIT
+        chmod 0644 /etc/systemd/system/x-ui-rps.service 2> /dev/null || true
+        systemctl daemon-reload > /dev/null 2>&1 || true
+        systemctl enable x-ui-rps.service > /dev/null 2>&1 || true
+    fi
+
+    "$rps_script" || true
+    return 0
+}
+
 # The hardened unit makes /usr, /boot, /efi and /etc read-only. The panel's own
 # updater is expected to escape that sandbox by running this script through a
 # transient systemd-run unit; when systemd-run is unavailable it starts this
@@ -1708,6 +1921,7 @@ update_x-ui() {
         _fail "ERROR: Database migration failed; x-ui was not started. Fix the migration error and rerun the update."
     fi
     setup_fail2ban
+    setup_network_rps
 
     if [[ $release == "alpine" ]]; then
         echo -e "${green}Installing startup unit x-ui.rc...${plain}"

@@ -4,6 +4,16 @@
 
 ---
 
+## `2026-12-28 12:55 (UTC+3)` — `main` (`install.sh` / `update.sh`) — Автотюнинг сетевых очередей RPS/RFS под любой сервер (2..256+ ядер)
+
+- **`install.sh`, `update.sh` (`setup_network_rps`):**
+  - Устанавливает и сразу запускает `/usr/local/bin/x-ui-tune-rps.sh` с автозапуском после перезагрузки (`x-ui-rps.service` на systemd / `/etc/local.d/x-ui-rps.start` на Alpine).
+  - Корректно собирает Linux 32-битную hex-маску `bitmap_parse` с запятыми для любого числа ядер (`4` → `f`, `64` → `ffffffff,ffffffff`, `72` → `ff,ffffffff,ffffffff`, `128` → `ffffffff,ffffffff,ffffffff,ffffffff`) без 64-битного переполнения bash.
+  - На многосокетных NUMA-серверах (например, 72/128 ядер) ограничивает RPS локальной NUMA-нодой сетевой карты (`/sys/class/net/<dev>/device/local_cpus`, без кросс-сокетных IPI), а если аппаратный RSS уже даёт `>= 1` RX-очереди на локальное ядро — не мешает ему.
+  - Автоматически разворачивает `lower_*` для VLAN/bond/bridge и масштабирует RFS (`rps_sock_flow_entries` / `rps_flow_cnt`) до `262144` / `65536` (не уменьшая уже заданные большие значения и безопасно пропуская read-only контейнеры).
+
+---
+
 ## `2026-12-28 12:20 (UTC+3)` — `v3.13.0.12` — Оптимизация CPU для 4-ядерных / 4 ГБ VPS и нод с локальным Caddy (`03` + `14` + `gc_env` + `xray_perf`)
 
 - **`xray-patches/03-reality-loopback-template-cache-and-buffer-pool.patch` (`REALITY`):**
