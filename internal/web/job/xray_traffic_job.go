@@ -21,16 +21,18 @@ import (
 
 // XrayTrafficJob collects and processes traffic statistics from Xray, updating the database and optionally informing external APIs.
 type XrayTrafficJob struct {
-	settingService  service.SettingService
-	xrayService     service.XrayService
-	inboundService  service.InboundService
-	outboundService outbound.OutboundService
-	runMu           sync.Mutex
-	pending         *xrayTrafficSample
-	externalInform  externalTrafficInform
-	clockFn         func() time.Time
-	presenceDiag    xrayPresenceDiag
-	lastIdleBump    map[string]time.Time
+	settingService      service.SettingService
+	xrayService         service.XrayService
+	inboundService      service.InboundService
+	outboundService     outbound.OutboundService
+	torrentBlockService service.TorrentBlockService
+	runMu               sync.Mutex
+	pending             *xrayTrafficSample
+	externalInform      externalTrafficInform
+	clockFn             func() time.Time
+	presenceDiag        xrayPresenceDiag
+	lastIdleBump        map[string]time.Time
+	lastTorrentSync     time.Time
 }
 
 var idleLastOnlineBumpTimeout = 2 * time.Second
@@ -367,6 +369,13 @@ func (j *XrayTrafficJob) Run() {
 	// Live online statistics require a running core. The committed sample does not.
 	if !j.xrayService.IsXrayRunning() {
 		return
+	}
+
+	// Periodically persist in-memory BitTorrent block events from Xray into PostgreSQL
+	// (1 lightweight loopback RPC every 15s only when the blocker is active).
+	if j.lastTorrentSync.IsZero() || polledAt.Sub(j.lastTorrentSync) >= 15*time.Second {
+		j.lastTorrentSync = polledAt
+		j.torrentBlockService.SyncIfEnabled()
 	}
 
 	// Derive local online signals from this poll's deltas rather than the shared

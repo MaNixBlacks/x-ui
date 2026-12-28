@@ -4,6 +4,22 @@
 
 ---
 
+## `2026-12-28 20:25 (UTC+3)` — `v3.13.0.14` — Автоблокировка торрентов (BitTorrent) в Xray-core (`16`) + журнал, JSON API и UI
+
+- **`xray-patches/16-xray-core-torrent-blocker-and-sniffers.patch` (`Xray-core`):**
+  - `common/protocol/bittorrent/{bittorrent,dht,udp_tracker,bittorrent_test}.go`: 5 строгих протокольных снифферов (BEP 3 TCP handshake, BEP 3/48 HTTP tracker announce/scrape, BEP 5 Mainline DHT KRPC bencode, BEP 15 UDP tracker `0x41727101980`, BEP 29 hardened uTP `ST_SYN` с фильтрами TURN/DNS + `ST_DATA` BT handshake, BEP 14 LSD).
+  - `common/torrentblocker/{blocker,blocker_test}.go`: 64-шардовый fail-safe in-memory бан-лист (`email → blockedUntilUnix`, fast-path из 2 atomic load), автоматическое снятие по времени (300с по умолчанию), пороги 1 hit / 2 hits за 30с для uTP `ST_SYN`, опциональный MSE/PE fanout-детектор (выкл. по умолчанию), кольцевой буфер на 200 событий и фоновый очиститель раз в 30с.
+  - `proxy/vless/{validator,validator_test}.go`, `proxy/vless/inbound/inbound.go`: `MemoryValidator.KickUser(email)` (мгновенная отмена `UserContext` без удаления пользователя) + мгновенный отказ заблокированным пользователям сразу после аутентификации.
+  - `app/dispatcher/{sniffer,default}.go`, `app/stats/command/command.go`: перехват BitTorrent-трафика с привязкой к `email` + loopback RPC `torrent_blocker>>>list[:N]`, `torrent_blocker>>>unblock>>><email>`, `torrent_blocker>>>clear` в `StatsService`.
+- **X-UI бэкенд (`internal/database`, `internal/xray`, `internal/web`):**
+  - `model.TorrentBlock` + `allModels()`/`migrationModels()`, `xray.Config.ExtraEnv` (с проверкой в `Equals` и `ComputeHotDiff`), `buildXrayChildEnv(extra...)`, `applyTorrentBlockerSettings` в `xray_perf.go` (режимы `auto`/`on`/`off`, гарантия `sniffing` при активности).
+  - `internal/xray/api.go`, `internal/web/service/{xray,torrent_blocker,setting}.go`, `internal/web/job/xray_traffic_job.go`: gRPC-клиент, периодическая синхронизация в PostgreSQL (автоподчистка до 500 записей, дедупликация, сверка с живым Xray), JSON API `/panel/api/server/torrentBlocks`, `/unblock`, `/clear` и allowlist для `monitor`/`node-sync`/`node-admin` токенов.
+- **X-UI фронтенд и переводы:**
+  - `frontend/src/pages/index/{TorrentBlockModal.tsx,OverviewActionBar.tsx,IndexPage.tsx}`: кнопка «Торрент-блокировки» рядом с «Логи доступа» и модальное окно журнала с живым обратным отсчётом, фильтрацией, разблокировкой и экспортом JSON.
+  - `frontend/src/{models,schemas}/setting.ts`, `frontend/src/pages/settings/GeneralTab.tsx`, `internal/web/translation/{en-US,ru-RU}.json`: настройки `torrentBlockerMode`, `torrentBlockerDuration`, `torrentBlockerFanoutEnable`, `torrentBlockerWhitelist`.
+
+---
+
 ## `2026-12-28 16:40 (UTC+3)` — `v3.13.0.13` — Фикс накопления сокетов/RAM/CPU на VLESS gRPC (`15` + `03` + `gc_env`)
 
 - **`xray-patches/15-xray-core-grpc-server-keepalive-and-readbuf.patch` (`Xray-core`):**

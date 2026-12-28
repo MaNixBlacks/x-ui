@@ -116,6 +116,7 @@ var monitorScopeAllow = map[string]struct{}{
 	"/server/xrayObservatoryHistory/:tag/:bucket": {},
 	"/server/getXrayVersion":                      {},
 	"/server/getPanelUpdateInfo":                  {},
+	"/server/torrentBlocks":                       {},
 	"/nodes/history/:id/:metric/:bucket":          {},
 }
 
@@ -152,15 +153,18 @@ var nodeSyncScopeAllow = map[string]map[string]struct{}{
 	"/clients/activeInbounds":      {http.MethodPost: {}},
 	"/inbounds/pushClientTraffics": {http.MethodPost: {}},
 	"/server/clientIps":            {http.MethodGet: {}, http.MethodPost: {}},
+	"/server/torrentBlocks":        {http.MethodGet: {}, http.MethodPost: {}},
 	"/clients/clientIpsByGuid":     {http.MethodPost: {}},
 	"/hosts/list":                  {http.MethodGet: {}},
 }
 
 var nodeAdminScopeAllow = map[string]map[string]struct{}{
-	"/inbounds/summary":     {http.MethodGet: {}},
-	"/server/updatePanel":   {http.MethodPost: {}},
-	"/setting/restartPanel": {http.MethodPost: {}},
-	"/xray/masterRouting":   {http.MethodPost: {}},
+	"/inbounds/summary":             {http.MethodGet: {}},
+	"/server/updatePanel":           {http.MethodPost: {}},
+	"/server/torrentBlocks/unblock": {http.MethodPost: {}},
+	"/server/torrentBlocks/clear":   {http.MethodPost: {}},
+	"/setting/restartPanel":         {http.MethodPost: {}},
+	"/xray/masterRouting":           {http.MethodPost: {}},
 }
 
 func scopeAllows(allow map[string]map[string]struct{}, path, method string) bool {

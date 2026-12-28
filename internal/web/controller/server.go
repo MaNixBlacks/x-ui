@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -40,10 +41,11 @@ var filenameRegex = regexp.MustCompile(`^[a-zA-Z0-9_\-.]+$`)
 type ServerController struct {
 	BaseController
 
-	serverService      service.ServerService
-	settingService     service.SettingService
-	panelService       panel.PanelService
-	xrayMetricsService service.XrayMetricsService
+	serverService       service.ServerService
+	settingService      service.SettingService
+	panelService        panel.PanelService
+	xrayMetricsService  service.XrayMetricsService
+	torrentBlockService service.TorrentBlockService
 }
 
 // NewServerController creates a new ServerController, initializes routes, and starts background tasks.
@@ -81,6 +83,7 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 	g.GET("/clientIps", a.getClientIps)
 	g.GET("/fail2banStatus", a.getFail2banStatus)
 	g.GET("/networkInterfaces", a.getNetworkInterfaces)
+	g.GET("/torrentBlocks", a.getTorrentBlocks)
 
 	g.POST("/stopXrayService", a.stopXrayService)
 	g.POST("/restartXrayService", a.restartXrayService)
@@ -100,6 +103,9 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 	g.POST("/scanRealityTarget", a.scanRealityTarget)
 	g.POST("/scanRealityTargets", a.scanRealityTargets)
 	g.POST("/clientIps", a.setClientIps)
+	g.POST("/torrentBlocks", a.getTorrentBlocks)
+	g.POST("/torrentBlocks/unblock", a.unblockTorrentUser)
+	g.POST("/torrentBlocks/clear", a.clearTorrentBlocks)
 }
 
 // startTask registers the @2s ticker that refreshes server status, samples
@@ -829,4 +835,60 @@ func (a *ServerController) setClientIps(c *gin.Context) {
 	}
 	err := (&service.InboundService{}).MergeInboundClientIps(ips)
 	jsonMsg(c, "Client IPs merged", err)
+}
+
+// getTorrentBlocks returns the latest automatic BitTorrent temporary bans as JSON
+// (default last 50, configurable via ?limit=1..200 and ?filter=... or POST form/JSON).
+func (a *ServerController) getTorrentBlocks(c *gin.Context) {
+	limit := 50
+	filter := c.Query("filter")
+	if rawLimit := c.Query("limit"); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if c.Request.Method == http.MethodPost {
+		var body struct {
+			Limit  int    `json:"limit" form:"limit"`
+			Filter string `json:"filter" form:"filter"`
+		}
+		if err := c.ShouldBind(&body); err == nil {
+			if body.Limit > 0 {
+				limit = body.Limit
+			}
+			if body.Filter != "" {
+				filter = body.Filter
+			}
+		}
+	}
+	res, err := a.torrentBlockService.ListBlocks(limit, filter)
+	jsonObj(c, res, err)
+}
+
+// unblockTorrentUser immediately lifts an active temporary BitTorrent ban for an email.
+func (a *ServerController) unblockTorrentUser(c *gin.Context) {
+	var body struct {
+		Email string `json:"email" form:"email"`
+	}
+	_ = c.ShouldBind(&body)
+	email := strings.TrimSpace(body.Email)
+	if email == "" {
+		email = strings.TrimSpace(c.Query("email"))
+	}
+	if email == "" {
+		jsonMsg(c, "Torrent unblock", errors.New("email is required"))
+		return
+	}
+	removed, err := a.torrentBlockService.UnblockUser(email)
+	if err != nil {
+		jsonMsg(c, "Torrent unblock", err)
+		return
+	}
+	jsonObj(c, gin.H{"email": email, "unblocked": removed}, nil)
+}
+
+// clearTorrentBlocks clears the stored BitTorrent block journal.
+func (a *ServerController) clearTorrentBlocks(c *gin.Context) {
+	err := a.torrentBlockService.ClearBlocks()
+	jsonMsg(c, "Torrent block log cleared", err)
 }

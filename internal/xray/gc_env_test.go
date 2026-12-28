@@ -56,3 +56,34 @@ func TestDefaultXrayGCSettings(t *testing.T) {
 		t.Fatalf("unknown RAM => (%q, %q), want (200, '')", gogc, lim)
 	}
 }
+
+func TestBuildXrayChildEnvExtraOverrides(t *testing.T) {
+	t.Setenv("XRAY_TORRENT_BLOCKER", "0")
+	env := buildXrayChildEnv(
+		"XRAY_TORRENT_BLOCKER=1",
+		"XRAY_TORRENT_BLOCKER_DURATION=300",
+	)
+	seen := 0
+	for _, kv := range env {
+		if kv == "XRAY_TORRENT_BLOCKER=0" {
+			t.Fatalf("inherited XRAY_TORRENT_BLOCKER=0 should have been overridden")
+		}
+		if kv == "XRAY_TORRENT_BLOCKER=1" || kv == "XRAY_TORRENT_BLOCKER_DURATION=300" {
+			seen++
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("expected 2 torrent blocker extra env entries, saw %d", seen)
+	}
+}
+
+func TestConfigEqualsAndHotDiffExtraEnv(t *testing.T) {
+	a := &Config{ExtraEnv: []string{"XRAY_TORRENT_BLOCKER=0"}}
+	b := &Config{ExtraEnv: []string{"XRAY_TORRENT_BLOCKER=1"}}
+	if a.Equals(b) {
+		t.Fatal("configs with different ExtraEnv must not be Equal")
+	}
+	if _, ok := ComputeHotDiff(a, b); ok {
+		t.Fatal("ExtraEnv change must require full Xray restart, not hot diff")
+	}
+}

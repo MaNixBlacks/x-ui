@@ -89,6 +89,10 @@ var defaultValueMap = map[string]string{
 	"ipLimitAllowlist":            "",
 	"clientIpTrackingEnable":      "false",
 	"xrayDnsCacheEnable":          "true",
+	"torrentBlockerMode":          "auto",
+	"torrentBlockerDuration":      "300",
+	"torrentBlockerFanoutEnable":  "false",
+	"torrentBlockerWhitelist":     "",
 	"pageSize":                    "25",
 	"expireDiff":                  "0",
 	"trafficDiff":                 "0",
@@ -1595,6 +1599,47 @@ func (s *SettingService) GetXrayDnsCacheEnable() (bool, error) {
 	return s.getBool("xrayDnsCacheEnable")
 }
 
+func (s *SettingService) GetTorrentBlockerMode() (string, error) {
+	mode, err := s.getString("torrentBlockerMode")
+	if err != nil {
+		return "auto", err
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "on":
+		return "on", nil
+	case "off":
+		return "off", nil
+	default:
+		return "auto", nil
+	}
+}
+
+func (s *SettingService) GetTorrentBlockerDuration() (int, error) {
+	dur, err := s.getInt("torrentBlockerDuration")
+	if err != nil {
+		return 300, err
+	}
+	if dur < 30 {
+		return 30, nil
+	}
+	if dur > 86400 {
+		return 86400, nil
+	}
+	return dur, nil
+}
+
+func (s *SettingService) GetTorrentBlockerFanoutEnable() (bool, error) {
+	return s.getBool("torrentBlockerFanoutEnable")
+}
+
+func (s *SettingService) GetTorrentBlockerWhitelist() (string, error) {
+	wl, err := s.getString("torrentBlockerWhitelist")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(wl), nil
+}
+
 // GetIpLimitEnable reports whether the IP-limit feature is available. Always
 // true since the panel enforces limits via the core's online-stats API; on an
 // older core the job falls back to access-log parsing and warns there when the
@@ -1922,6 +1967,23 @@ type SecretClears struct {
 
 func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears SecretClears) error {
 	preserveTrafficSelection := allSetting.NetworkTrafficMode == ""
+	preserveTorrentBlocker := allSetting.TorrentBlockerMode == "" && allSetting.TorrentBlockerDuration == 0
+	if !preserveTorrentBlocker {
+		switch strings.ToLower(strings.TrimSpace(allSetting.TorrentBlockerMode)) {
+		case "":
+			allSetting.TorrentBlockerMode = "auto"
+		case "auto", "on", "off":
+			allSetting.TorrentBlockerMode = strings.ToLower(strings.TrimSpace(allSetting.TorrentBlockerMode))
+		default:
+			return errors.New("torrent blocker mode must be auto, on, or off")
+		}
+		if allSetting.TorrentBlockerDuration == 0 {
+			allSetting.TorrentBlockerDuration = 300
+		} else if allSetting.TorrentBlockerDuration < 30 || allSetting.TorrentBlockerDuration > 86400 {
+			return errors.New("torrent blocker duration must be between 30 and 86400 seconds")
+		}
+		allSetting.TorrentBlockerWhitelist = strings.TrimSpace(allSetting.TorrentBlockerWhitelist)
+	}
 	if seconds := allSetting.TrafficInformInterval; seconds != 0 && !validExternalTrafficInformInterval(seconds) {
 		return errors.New("external traffic inform interval must be between 5 and 3600 seconds")
 	}
@@ -2022,6 +2084,9 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 			// Older clients omit this pair; skipping its writes also preserves
 			// explicit selections committed concurrently with an unrelated save.
 			if preserveTrafficSelection && (key == "networkTrafficMode" || key == "networkTrafficInterface") {
+				continue
+			}
+			if preserveTorrentBlocker && (key == "torrentBlockerMode" || key == "torrentBlockerDuration" || key == "torrentBlockerFanoutEnable" || key == "torrentBlockerWhitelist") {
 				continue
 			}
 			if (key == externalTrafficInformIntervalKey && allSetting.TrafficInformInterval == 0) ||
@@ -2325,24 +2390,25 @@ func (s *SettingService) GetPanelSubscriptionLinks(host string) (PanelSubscripti
 func (s *SettingService) GetDefaultSettings(host string) (any, error) {
 	type settingFunc func() (any, error)
 	settings := map[string]settingFunc{
-		"expireDiff":       func() (any, error) { return s.GetExpireDiff() },
-		"trafficDiff":      func() (any, error) { return s.GetTrafficDiff() },
-		"pageSize":         func() (any, error) { return s.GetPageSize() },
-		"defaultCert":      func() (any, error) { return s.GetCertFile() },
-		"defaultKey":       func() (any, error) { return s.GetKeyFile() },
-		"tgBotEnable":      func() (any, error) { return s.GetTgbotEnabled() },
-		"subThemeDir":      func() (any, error) { return s.GetSubThemeDir() },
-		"happLinkEnable":   func() (any, error) { return s.GetHappLinkEnable() },
-		"subClashEnable":   func() (any, error) { return s.GetSubClashEnable() },
-		"subTitle":         func() (any, error) { return s.GetSubTitle() },
-		"subClashURI":      func() (any, error) { return s.GetSubClashURI() },
-		"datepicker":       func() (any, error) { return s.GetDatepicker() },
-		"ipLimitEnable":    func() (any, error) { return s.GetIpLimitEnable() },
-		"accessLogEnable":  func() (any, error) { return s.GetAccessLogEnable() },
-		"webDomain":        func() (any, error) { return s.GetWebDomain() },
-		"subDomain":        func() (any, error) { return s.GetSubDomain() },
-		"devChannelEnable": func() (any, error) { return s.GetDevChannelEnable() },
-		"isDevBuild":       func() (any, error) { return config.IsDevBuild(), nil },
+		"expireDiff":         func() (any, error) { return s.GetExpireDiff() },
+		"trafficDiff":        func() (any, error) { return s.GetTrafficDiff() },
+		"pageSize":           func() (any, error) { return s.GetPageSize() },
+		"defaultCert":        func() (any, error) { return s.GetCertFile() },
+		"defaultKey":         func() (any, error) { return s.GetKeyFile() },
+		"tgBotEnable":        func() (any, error) { return s.GetTgbotEnabled() },
+		"subThemeDir":        func() (any, error) { return s.GetSubThemeDir() },
+		"happLinkEnable":     func() (any, error) { return s.GetHappLinkEnable() },
+		"subClashEnable":     func() (any, error) { return s.GetSubClashEnable() },
+		"subTitle":           func() (any, error) { return s.GetSubTitle() },
+		"subClashURI":        func() (any, error) { return s.GetSubClashURI() },
+		"datepicker":         func() (any, error) { return s.GetDatepicker() },
+		"ipLimitEnable":      func() (any, error) { return s.GetIpLimitEnable() },
+		"accessLogEnable":    func() (any, error) { return s.GetAccessLogEnable() },
+		"torrentBlockerMode": func() (any, error) { return s.GetTorrentBlockerMode() },
+		"webDomain":          func() (any, error) { return s.GetWebDomain() },
+		"subDomain":          func() (any, error) { return s.GetSubDomain() },
+		"devChannelEnable":   func() (any, error) { return s.GetDevChannelEnable() },
+		"isDevBuild":         func() (any, error) { return config.IsDevBuild(), nil },
 	}
 
 	result := make(map[string]any)

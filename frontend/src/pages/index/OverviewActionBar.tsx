@@ -14,6 +14,7 @@ import {
   PlayCircleOutlined,
   PoweroffOutlined,
   ReloadOutlined,
+  StopOutlined,
 } from '@ant-design/icons';
 
 import { formatPanelVersion } from '@/lib/panel-version';
@@ -34,6 +35,7 @@ interface OverviewActionBarProps {
   onRestartXray: () => void;
   onOpenLogs: () => void;
   onOpenXrayLogs: () => void;
+  onOpenTorrentBlocks: () => void;
   onOpenAmneziaWGLogs: () => void;
   onOpenConfig: () => void;
   onOpenBackup: () => void;
@@ -73,6 +75,7 @@ export default function OverviewActionBar({
   onRestartXray,
   onOpenLogs,
   onOpenXrayLogs,
+  onOpenTorrentBlocks,
   onOpenAmneziaWGLogs,
   onOpenConfig,
   onOpenBackup,
@@ -133,6 +136,12 @@ export default function OverviewActionBar({
             },
           ]
         : []),
+      {
+        key: 'torrentBlocks',
+        icon: <StopOutlined aria-hidden />,
+        text: t('pages.index.torrentBlocks'),
+        onClick: onOpenTorrentBlocks,
+      },
       ...(status.amneziawg.configured
         ? [
             {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
@@ -167,6 +168,11 @@ func ComputeHotDiff(oldCfg, newCfg *Config) (*HotDiff, bool) {
 			logger.Debug("hot diff: section [", section.name, "] changed and has no reload API")
 			return nil, false
 		}
+	}
+
+	if !slices.Equal(oldCfg.ExtraEnv, newCfg.ExtraEnv) {
+		logger.Debug("hot diff: child process environment changed and requires restart")
+		return nil, false
 	}
 
 	diff := &HotDiff{}

@@ -1329,7 +1329,11 @@ func (p *process) StartFenced(fence func(launch func() error) error) (err error)
 			}
 		}
 		cmd := exec.CommandContext(context.Background(), GetBinaryPath(), "-c", argument)
-		cmd.Env = buildXrayChildEnv()
+		var extraEnv []string
+		if cfg != nil {
+			extraEnv = cfg.ExtraEnv
+		}
+		cmd.Env = buildXrayChildEnv(extraEnv...)
 		if argument == "stdin:" {
 			cmd.Stdin = bytes.NewReader(data)
 		}

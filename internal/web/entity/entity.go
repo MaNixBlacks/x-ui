@@ -37,18 +37,22 @@ type AllSetting struct {
 	WebBasePath   string `json:"webBasePath" form:"webBasePath"`
 	SessionMaxAge int    `json:"sessionMaxAge" form:"sessionMaxAge" validate:"gte=1,lte=525600"`
 	// 0 stops refreshing the detected public IP after the first success.
-	PublicIpRefreshMinutes  int    `json:"publicIpRefreshMinutes" form:"publicIpRefreshMinutes" validate:"gte=0,lte=10080"`
-	PublicIpv6Detect        bool   `json:"publicIpv6Detect" form:"publicIpv6Detect"`
-	PublicIpv4Override      string `json:"publicIpv4Override" form:"publicIpv4Override"`
-	PublicIpv6Override      string `json:"publicIpv6Override" form:"publicIpv6Override"`
-	TrustedProxyCIDRs       string `json:"trustedProxyCIDRs" form:"trustedProxyCIDRs"`
-	RealityScanCandidates   string `json:"realityScanCandidates" form:"realityScanCandidates"`
-	IpLimitAllowlist        string `json:"ipLimitAllowlist" form:"ipLimitAllowlist"`
-	ClientIpTrackingEnable  bool   `json:"clientIpTrackingEnable" form:"clientIpTrackingEnable"`
-	XrayDnsCacheEnable      bool   `json:"xrayDnsCacheEnable" form:"xrayDnsCacheEnable"`
-	PanelOutbound           string `json:"panelOutbound" form:"panelOutbound"`
-	NetworkTrafficMode      string `json:"networkTrafficMode" form:"networkTrafficMode" validate:"omitempty,oneof=legacy auto manual" example:"legacy"`
-	NetworkTrafficInterface string `json:"networkTrafficInterface" form:"networkTrafficInterface" example:"eth0"`
+	PublicIpRefreshMinutes     int    `json:"publicIpRefreshMinutes" form:"publicIpRefreshMinutes" validate:"gte=0,lte=10080"`
+	PublicIpv6Detect           bool   `json:"publicIpv6Detect" form:"publicIpv6Detect"`
+	PublicIpv4Override         string `json:"publicIpv4Override" form:"publicIpv4Override"`
+	PublicIpv6Override         string `json:"publicIpv6Override" form:"publicIpv6Override"`
+	TrustedProxyCIDRs          string `json:"trustedProxyCIDRs" form:"trustedProxyCIDRs"`
+	RealityScanCandidates      string `json:"realityScanCandidates" form:"realityScanCandidates"`
+	IpLimitAllowlist           string `json:"ipLimitAllowlist" form:"ipLimitAllowlist"`
+	ClientIpTrackingEnable     bool   `json:"clientIpTrackingEnable" form:"clientIpTrackingEnable"`
+	XrayDnsCacheEnable         bool   `json:"xrayDnsCacheEnable" form:"xrayDnsCacheEnable"`
+	TorrentBlockerMode         string `json:"torrentBlockerMode" form:"torrentBlockerMode" validate:"omitempty,oneof=auto on off" example:"auto"`
+	TorrentBlockerDuration     int    `json:"torrentBlockerDuration" form:"torrentBlockerDuration" validate:"gte=0,lte=86400" example:"300"`
+	TorrentBlockerFanoutEnable bool   `json:"torrentBlockerFanoutEnable" form:"torrentBlockerFanoutEnable"`
+	TorrentBlockerWhitelist    string `json:"torrentBlockerWhitelist" form:"torrentBlockerWhitelist"`
+	PanelOutbound              string `json:"panelOutbound" form:"panelOutbound"`
+	NetworkTrafficMode         string `json:"networkTrafficMode" form:"networkTrafficMode" validate:"omitempty,oneof=legacy auto manual" example:"legacy"`
+	NetworkTrafficInterface    string `json:"networkTrafficInterface" form:"networkTrafficInterface" example:"eth0"`
 
 	PageSize                   int    `json:"pageSize" form:"pageSize" validate:"gte=0,lte=1000"`
 	ExpireDiff                 int    `json:"expireDiff" form:"expireDiff" validate:"gte=0"`

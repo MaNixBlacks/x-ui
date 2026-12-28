@@ -138,6 +138,10 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 	oldTwoFactor, twoFactorErr := a.settingService.GetTwoFactorEnable()
 	oldPanelOutbound, _ := a.settingService.GetPanelOutbound()
 	oldXrayDnsCache, _ := a.settingService.GetXrayDnsCacheEnable()
+	oldTorrentMode, _ := a.settingService.GetTorrentBlockerMode()
+	oldTorrentDur, _ := a.settingService.GetTorrentBlockerDuration()
+	oldTorrentFanout, _ := a.settingService.GetTorrentBlockerFanoutEnable()
+	oldTorrentWhitelist, _ := a.settingService.GetTorrentBlockerWhitelist()
 	oldTgEnable, _ := a.settingService.GetTgbotEnabled()
 	oldTgToken, _ := a.settingService.GetTgBotToken()
 	oldTgChatId, _ := a.settingService.GetTgBotChatId()
@@ -171,7 +175,15 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 			err = bumpErr
 		}
 	}
-	xrayPerfChanged := form.XrayDnsCacheEnable != oldXrayDnsCache
+	newTorrentMode, _ := a.settingService.GetTorrentBlockerMode()
+	newTorrentDur, _ := a.settingService.GetTorrentBlockerDuration()
+	newTorrentFanout, _ := a.settingService.GetTorrentBlockerFanoutEnable()
+	newTorrentWhitelist, _ := a.settingService.GetTorrentBlockerWhitelist()
+	xrayPerfChanged := form.XrayDnsCacheEnable != oldXrayDnsCache ||
+		newTorrentMode != oldTorrentMode ||
+		newTorrentDur != oldTorrentDur ||
+		newTorrentFanout != oldTorrentFanout ||
+		newTorrentWhitelist != oldTorrentWhitelist
 	if err == nil && (form.PanelOutbound != oldPanelOutbound || xrayPerfChanged) {
 		// Reconcile the running core when panel egress or Xray performance settings change.
 		if applyErr := a.xrayService.RestartXray(false); applyErr != nil {

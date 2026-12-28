@@ -27,6 +27,7 @@ describe('OverviewActionBar update tag', () => {
         onRestartXray={noop}
         onOpenLogs={noop}
         onOpenXrayLogs={noop}
+        onOpenTorrentBlocks={noop}
         onOpenAmneziaWGLogs={noop}
         onOpenConfig={noop}
         onOpenBackup={noop}

@@ -97,6 +97,80 @@ func TestXrayPerfSettings(t *testing.T) {
 	}
 }
 
+func TestTorrentBlockerPerfSettings(t *testing.T) {
+	dir := t.TempDir()
+	dbtest.InitDB(t, filepath.Join(dir, "tb_perf.db"))
+	db := database.GetDB()
+	ss := &SettingService{}
+
+	// Default mode is "auto": enabled ONLY when log.access is non-empty and != "none".
+	cfgWithAccess := &xray.Config{
+		LogConfig: json_util.RawMessage(`{"access":"/var/log/xray-access.log","loglevel":"warning"}`),
+		InboundConfigs: []xray.InboundConfig{
+			{Tag: "api"},
+			{Tag: "in-enabled", Sniffing: json_util.RawMessage(`{"enabled":true,"destOverride":["http","tls"]}`)},
+			{Tag: "in-disabled", Sniffing: json_util.RawMessage(`{"enabled":false}`)},
+		},
+	}
+	applyXrayPerformanceSettings(db, cfgWithAccess)
+	if !slices.Contains(cfgWithAccess.ExtraEnv, "XRAY_TORRENT_BLOCKER=1") {
+		t.Fatalf("auto + access log should enable torrent blocker, got env=%v", cfgWithAccess.ExtraEnv)
+	}
+	if string(cfgWithAccess.InboundConfigs[1].Sniffing) != `{"enabled":true,"destOverride":["http","tls"]}` {
+		t.Fatalf("already-enabled sniffing must not be modified: %s", string(cfgWithAccess.InboundConfigs[1].Sniffing))
+	}
+	if string(cfgWithAccess.InboundConfigs[2].Sniffing) != `{"enabled":true,"destOverride":["bittorrent"],"routeOnly":true}` {
+		t.Fatalf("disabled inbound should gain bittorrent routeOnly sniffing, got %s", string(cfgWithAccess.InboundConfigs[2].Sniffing))
+	}
+	if len(cfgWithAccess.InboundConfigs[0].Sniffing) != 0 {
+		t.Fatalf("api inbound must never get sniffing")
+	}
+
+	// auto + access="none" => disabled and sniffing untouched.
+	cfgNoAccess := &xray.Config{
+		LogConfig: json_util.RawMessage(`{"access":"none","loglevel":"warning"}`),
+		InboundConfigs: []xray.InboundConfig{
+			{Tag: "in-disabled", Sniffing: json_util.RawMessage(`{"enabled":false}`)},
+		},
+	}
+	applyXrayPerformanceSettings(db, cfgNoAccess)
+	if !slices.Contains(cfgNoAccess.ExtraEnv, "XRAY_TORRENT_BLOCKER=0") {
+		t.Fatalf("auto + access=none should disable torrent blocker, got env=%v", cfgNoAccess.ExtraEnv)
+	}
+	if string(cfgNoAccess.InboundConfigs[0].Sniffing) != `{"enabled":false}` {
+		t.Fatalf("disabled blocker must not modify sniffing, got %s", string(cfgNoAccess.InboundConfigs[0].Sniffing))
+	}
+
+	// mode="on" overrides access="none" and passes custom duration/fanout/whitelist.
+	_ = ss.setString("torrentBlockerMode", "on")
+	_ = ss.setInt("torrentBlockerDuration", 600)
+	_ = ss.setBool("torrentBlockerFanoutEnable", true)
+	_ = ss.setString("torrentBlockerWhitelist", "vip@example.com")
+	cfgForcedOn := &xray.Config{
+		LogConfig: json_util.RawMessage(`{"access":"none"}`),
+	}
+	applyXrayPerformanceSettings(db, cfgForcedOn)
+	wantEnv := []string{
+		"XRAY_TORRENT_BLOCKER=1",
+		"XRAY_TORRENT_BLOCKER_DURATION=600",
+		"XRAY_TORRENT_BLOCKER_FANOUT=1",
+		"XRAY_TORRENT_BLOCKER_WHITELIST=vip@example.com",
+	}
+	if !slices.Equal(cfgForcedOn.ExtraEnv, wantEnv) {
+		t.Fatalf("forced on ExtraEnv = %v, want %v", cfgForcedOn.ExtraEnv, wantEnv)
+	}
+
+	// mode="off" overrides active access log.
+	_ = ss.setString("torrentBlockerMode", "off")
+	cfgForcedOff := &xray.Config{
+		LogConfig: json_util.RawMessage(`{"access":"/var/log/xray-access.log"}`),
+	}
+	applyXrayPerformanceSettings(db, cfgForcedOff)
+	if !slices.Contains(cfgForcedOff.ExtraEnv, "XRAY_TORRENT_BLOCKER=0") {
+		t.Fatalf("forced off should disable torrent blocker, got env=%v", cfgForcedOff.ExtraEnv)
+	}
+}
+
 func TestCpuSupportsAMD64v3(t *testing.T) {
 	v3Intel := "processor\t: 0\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid aperfmperf pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand avx2 smep bmi1 bmi2 abm\n"
 	if !parseCPUInfoSupportsAMD64v3(v3Intel) {

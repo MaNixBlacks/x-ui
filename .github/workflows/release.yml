@@ -78,7 +78,8 @@ jobs:
             12-xray-core-hotpath-copy-router-pipe-dns.patch \
             13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch \
             14-xray-core-zero-alloc-online-map.patch \
-            15-xray-core-grpc-server-keepalive-and-readbuf.patch; do
+            15-xray-core-grpc-server-keepalive-and-readbuf.patch \
+            16-xray-core-torrent-blocker-and-sniffers.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -88,7 +89,7 @@ jobs:
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
             (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run 'TestLoopbackTemplateCacheAndFallback|TestLoopbackHandshakeTimeoutOnStalledClient' .)
-            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/quic/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/grpc ./transport/internet/stat/... ./transport/internet/tls/...
+            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/bittorrent/... ./common/protocol/quic/... ./common/torrentblocker/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/grpc ./transport/internet/stat/... ./transport/internet/tls/...
             CGO_ENABLED=0 go test -run 'TestIPMatcher' -skip 'TestIPMatcher4CN|TestIPMatcher6RU' ./common/geodata
             CGO_ENABLED=0 go test -skip 'TestChinaSites' ./app/router/...
           fi
@@ -256,9 +257,10 @@ jobs:
           XUI_TEST_PG_DSN: "postgres://xui:xuipass@127.0.0.1:5432/xui_test?sslmode=disable"
         run: |
           go test -v ./internal/util/version ./internal/util/sys ./internal/logger
-          go test -v ./internal/xray -run 'TestGetTraffic|TestDefaultXrayGCSettings|TestParse.*TrafficStat|TestEmbeddedXrayWarningsCoalescedInPanelLogger|TestLibraryLogHandler'
+          go test -v ./internal/database -run 'TestMigrationModelsMatchPanelModels'
+          go test -v ./internal/xray -run 'TestGetTraffic|TestDefaultXrayGCSettings|TestBuildXrayChildEnvExtraOverrides|TestConfigEqualsAndHotDiffExtraEnv|TestParse.*TrafficStat|TestEmbeddedXrayWarningsCoalescedInPanelLogger|TestLibraryLogHandler'
           go test -v ./internal/web/service -run '^TestBloblessMigrateOnNilPublishedDB$'
-          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseGeofileDigest|TestParseXrayDigest|TestGetXrayVersionsCatalogAndResolution|TestUpdateXray|TestParseProxyOutboundsJSON|TestDoGitHubRequest|TestXrayPerfSettings|TestCpuSupportsAMD64v3|TestGetInboundsSlim|TestPresenceCache|TestGetClientsLastOnlineNonZero|TestCanonicalizeClientTraffic|TestLoadAllClientInboundAggregated'
+          go test -v -timeout 10m ./internal/web/service -run 'TestBlobless|TestStandardGeodataSources|TestParseGeofileDigest|TestParseXrayDigest|TestGetXrayVersionsCatalogAndResolution|TestUpdateXray|TestParseProxyOutboundsJSON|TestDoGitHubRequest|TestXrayPerfSettings|TestTorrentBlockerPerfSettings|TestTorrentBlockService|TestCpuSupportsAMD64v3|TestGetInboundsSlim|TestPresenceCache|TestGetClientsLastOnlineNonZero|TestCanonicalizeClientTraffic|TestLoadAllClientInboundAggregated'
           go test -v ./internal/web/job -run 'TestRun_SkipsWhenClientIpTrackingDisabled|TestRun_RecordsIpsWhenFail2banDisabled|TestTuicJob_TrafficAccounting|TestBackgroundNodeJobs_SkipNodeDashboardStatQueries|TestNodeTrafficSyncDropsOnlineClientsOfUnsyncedNodes'
           go test -v ./internal/web -run 'TestJobCadences|TestStartXrayTraffic|TestRoutesContract'
 

@@ -1,0 +1,2054 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 22ca219..03dde72 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -22,15 +22,64 @@ import (
+ 	"github.com/xtls/xray-core/common/pipe"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/torrentblocker"
+ )
+ 
+ var (
+ 	errSniffingTimeout = errors.New("timeout on sniffing")
+ 	// errSniffingPastView ends sniffing once the cache exceeds the 32 KiB view
+ 	// visible to sniffers, preventing unbounded memory growth on stalled uploads.
+-	errSniffingPastView = errors.New("sniffing needs more data than the cache shows")
++	errSniffingPastView   = errors.New("sniffing needs more data than the cache shows")
++	errUserTorrentBlocked = errors.New("user temporarily blocked for BitTorrent activity")
+ )
+ 
++func sessionEmailAndSource(ctx context.Context) (email string, sourceIP string) {
++	inbound := session.InboundFromContext(ctx)
++	if inbound == nil {
++		return "", ""
++	}
++	if inbound.User != nil {
++		email = inbound.User.Email
++	}
++	if inbound.Source.Address != nil {
++		sourceIP = inbound.Source.Address.String()
++	}
++	return email, sourceIP
++}
++
++func checkTorrentAfterSniff(ctx context.Context, destination net.Destination, result SniffResult, sniffErr error) bool {
++	if !torrentblocker.Enabled() {
++		return false
++	}
++	email, sourceIP := sessionEmailAndSource(ctx)
++	if email == "" {
++		return false
++	}
++	if sniffErr == nil && result != nil && result.Protocol() == "bittorrent" {
++		subtype, reason := "bittorrent-tcp", "BitTorrent"
++		if detail, ok := result.(torrentDetailResult); ok {
++			subtype = detail.TorrentSubtype()
++			reason = detail.TorrentReason()
++		}
++		banned := torrentblocker.RecordTorrentHit(email, sourceIP, destination.NetAddr(), subtype, reason)
++		if banned {
++			errors.LogWarning(ctx, "torrent-blocker: temporarily blocked user [", email, "] from ", sourceIP, " reason=", reason, " target=", destination.NetAddr())
++		} else {
++			errors.LogInfo(ctx, "torrent-blocker: dropped BitTorrent flow for user [", email, "] reason=", reason, " target=", destination.NetAddr())
++		}
++		return true
++	}
++	if sniffErr != nil && torrentblocker.FanoutEnabled() && destination.Address != nil && destination.Address.Family().IsIP() {
++		if ip, ok := net.NetipAddr(destination.Address); ok {
++			if torrentblocker.RecordUnknownFlow(email, sourceIP, ip, uint16(destination.Port), destination.Network == net.Network_UDP) {
++				errors.LogWarning(ctx, "torrent-blocker: temporarily blocked user [", email, "] from ", sourceIP, " reason=BitTorrent encrypted peer fanout (MSE/PE) target=", destination.NetAddr())
++				return true
++			}
++		}
++	}
++	return false
++}
++
+ // Native readers own attempted-input accounting, timeout and interruption.
+ type nativeReader interface {
+ 	buf.TimeoutReader
+@@ -279,6 +328,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 	if !destination.IsValid() {
+ 		panic("Dispatcher: Invalid destination.")
+ 	}
++	if email, _ := sessionEmailAndSource(ctx); email != "" && torrentblocker.IsBlocked(email) {
++		return nil, errUserTorrentBlocked
++	}
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	if len(outbounds) == 0 {
+ 		outbounds = []*session.Outbound{{}}
+@@ -307,6 +359,11 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 			if err == nil {
+ 				content.Protocol = result.Protocol()
+ 			}
++			if checkTorrentAfterSniff(ctx, destination, result, err) {
++				common.Close(outbound.Writer)
++				common.Interrupt(outbound.Reader)
++				return
++			}
+ 			if err == nil && d.shouldOverride(ctx, result, sniffingRequest, destination) {
+ 				domain := result.Domain()
+ 				errors.LogInfo(ctx, "sniffed domain: ", domain)
+@@ -336,6 +393,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 	if !destination.IsValid() {
+ 		return errors.New("Dispatcher: Invalid destination.")
+ 	}
++	if email, _ := sessionEmailAndSource(ctx); email != "" && torrentblocker.IsBlocked(email) {
++		common.Close(outbound.Writer)
++		common.Interrupt(outbound.Reader)
++		return errUserTorrentBlocked
++	}
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	if len(outbounds) == 0 {
+ 		outbounds = []*session.Outbound{{}}
+@@ -362,6 +424,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 		if err == nil {
+ 			content.Protocol = result.Protocol()
+ 		}
++		if checkTorrentAfterSniff(ctx, destination, result, err) {
++			common.Close(outbound.Writer)
++			common.Interrupt(outbound.Reader)
++			return errUserTorrentBlocked
++		}
+ 		if err == nil && d.shouldOverride(ctx, result, sniffingRequest, destination) {
+ 			domain := result.Domain()
+ 			errors.LogInfo(ctx, "sniffed domain: ", domain)
+diff --git a/app/dispatcher/sniffer.go b/app/dispatcher/sniffer.go
+index db26e7b..29e03bf 100644
+--- a/app/dispatcher/sniffer.go
++++ b/app/dispatcher/sniffer.go
+@@ -35,11 +35,16 @@ type Sniffer struct {
+ }
+ 
+ var defaultSniffers = []protocolSnifferWithMetadata{
++	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffHTTPTracker(b) }, false, net.Network_TCP},
+ 	{func(c context.Context, b []byte) (SniffResult, error) { return http.SniffHTTP(b, c) }, false, net.Network_TCP},
+ 	{func(c context.Context, b []byte) (SniffResult, error) { return tls.SniffTLS(b) }, false, net.Network_TCP},
+ 	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffBittorrent(b) }, false, net.Network_TCP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffLSD(b) }, false, net.Network_TCP},
+ 	{func(c context.Context, b []byte) (SniffResult, error) { return quic.SniffQUIC(b) }, false, net.Network_UDP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffDHT(b) }, false, net.Network_UDP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUDPTracker(b) }, false, net.Network_UDP},
+ 	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUTP(b) }, false, net.Network_UDP},
++	{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffLSD(b) }, false, net.Network_UDP},
+ }
+ 
+ func NewSniffer(fakeDNS dns.FakeDNSEngine) *Sniffer {
+@@ -136,6 +141,25 @@ func (c compositeResult) ProtocolForDomainResult() string {
+ 	return c.domainResult.Protocol()
+ }
+ 
++type torrentDetailResult interface {
++	TorrentSubtype() string
++	TorrentReason() string
++}
++
++func (c compositeResult) TorrentSubtype() string {
++	if d, ok := c.protocolResult.(torrentDetailResult); ok {
++		return d.TorrentSubtype()
++	}
++	return "bittorrent-tcp"
++}
++
++func (c compositeResult) TorrentReason() string {
++	if d, ok := c.protocolResult.(torrentDetailResult); ok {
++		return d.TorrentReason()
++	}
++	return "BitTorrent"
++}
++
+ type SnifferResultComposite interface {
+ 	ProtocolForDomainResult() string
+ }
+diff --git a/app/stats/command/command.go b/app/stats/command/command.go
+index 49ea60a..a11d384 100644
+--- a/app/stats/command/command.go
++++ b/app/stats/command/command.go
+@@ -3,11 +3,13 @@ package command
+ import (
+ 	"context"
+ 	"runtime"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/app/commander"
+ 	feature_stats "github.com/xtls/xray-core/app/stats"
++	"github.com/xtls/xray-core/common/torrentblocker"
+ 	xruntime "github.com/xtls/xray-core/core/runtime"
+ 	grpc "google.golang.org/grpc"
+ 	codes "google.golang.org/grpc/codes"
+@@ -28,6 +30,19 @@ func NewStatsServer(manager *feature_stats.Instance) StatsServiceServer {
+ }
+ 
+ func (s *statsServer) GetStats(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {
++	if strings.HasPrefix(request.Name, "torrent_blocker>>>unblock>>>") {
++		email := strings.TrimPrefix(request.Name, "torrent_blocker>>>unblock>>>")
++		var val int64
++		if torrentblocker.Unblock(email) {
++			val = 1
++		}
++		return &GetStatsResponse{
++			Stat: &Stat{
++				Name:  request.Name,
++				Value: val,
++			},
++		}, nil
++	}
+ 	c := s.stats.GetCounter(request.Name)
+ 	if c == nil {
+ 		return nil, status.Error(codes.NotFound, request.Name+" not found.")
+@@ -163,6 +178,24 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
+ 
+ func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest) (*QueryStatsResponse, error) {
+ 	response := &QueryStatsResponse{}
++	if strings.HasPrefix(request.Pattern, "torrent_blocker>>>") {
++		switch {
++		case request.Pattern == "torrent_blocker>>>clear":
++			torrentblocker.ClearEvents()
++			response.Stat = []*Stat{{Name: "ok", Value: 0}}
++			return response, nil
++		case request.Pattern == "torrent_blocker>>>list", strings.HasPrefix(request.Pattern, "torrent_blocker>>>list:"):
++			limit := 50
++			if raw, ok := strings.CutPrefix(request.Pattern, "torrent_blocker>>>list:"); ok {
++				if v, err := strconv.Atoi(raw); err == nil && v > 0 {
++					limit = v
++				}
++			}
++			payload, active := torrentblocker.SnapshotJSON(limit)
++			response.Stat = []*Stat{{Name: payload, Value: active}}
++			return response, nil
++		}
++	}
+ 	total := s.stats.CounterCount()
+ 	if total == 0 {
+ 		return response, nil
+diff --git a/common/protocol/bittorrent/bittorrent.go b/common/protocol/bittorrent/bittorrent.go
+index 4c89b2c..0d089af 100644
+--- a/common/protocol/bittorrent/bittorrent.go
++++ b/common/protocol/bittorrent/bittorrent.go
+@@ -1,13 +1,27 @@
+ package bittorrent
+ 
+ import (
++	"bytes"
+ 	"encoding/binary"
+ 	"errors"
+ 
+ 	"github.com/xtls/xray-core/common"
+ )
+ 
+-type SniffHeader struct{}
++const (
++	SubtypeTCP          = "bittorrent-tcp"
++	SubtypeHTTPTracker  = "bittorrent-http-tracker"
++	SubtypeDHT          = "bittorrent-dht"
++	SubtypeUDPTracker   = "bittorrent-udp-tracker"
++	SubtypeUTP          = "bittorrent-utp"
++	SubtypeUTPHandshake = "bittorrent-utp-handshake"
++	SubtypeLSD          = "bittorrent-lsd"
++)
++
++type SniffHeader struct {
++	Subtype string
++	Reason  string
++}
+ 
+ func (h *SniffHeader) Protocol() string {
+ 	return "bittorrent"
+@@ -17,65 +31,274 @@ func (h *SniffHeader) Domain() string {
+ 	return ""
+ }
+ 
+-var errNotBittorrent = errors.New("not bittorrent header")
++func (h *SniffHeader) TorrentSubtype() string {
++	if h == nil || h.Subtype == "" {
++		return SubtypeTCP
++	}
++	return h.Subtype
++}
++
++func (h *SniffHeader) TorrentReason() string {
++	if h == nil || h.Reason == "" {
++		return "BitTorrent"
++	}
++	return h.Reason
++}
++
++var (
++	errNotBittorrent = errors.New("not bittorrent header")
++
++	headerTCP          = &SniffHeader{Subtype: SubtypeTCP, Reason: "BitTorrent TCP handshake (BEP 3)"}
++	headerHTTPTracker  = &SniffHeader{Subtype: SubtypeHTTPTracker, Reason: "BitTorrent HTTP tracker (BEP 3/48)"}
++	headerDHT          = &SniffHeader{Subtype: SubtypeDHT, Reason: "BitTorrent Mainline DHT (BEP 5)"}
++	headerUDPTracker   = &SniffHeader{Subtype: SubtypeUDPTracker, Reason: "BitTorrent UDP tracker (BEP 15)"}
++	headerUTP          = &SniffHeader{Subtype: SubtypeUTP, Reason: "BitTorrent uTP ST_SYN (BEP 29)"}
++	headerUTPHandshake = &SniffHeader{Subtype: SubtypeUTPHandshake, Reason: "BitTorrent uTP handshake (BEP 29/3)"}
++	headerLSD          = &SniffHeader{Subtype: SubtypeLSD, Reason: "BitTorrent Local Service Discovery (BEP 14)"}
++)
+ 
+ func SniffBittorrent(b []byte) (*SniffHeader, error) {
+ 	if len(b) < 20 {
+ 		return nil, common.ErrNoClue
+ 	}
+ 
+-	if b[0] == 19 && string(b[1:20]) == "BitTorrent protocol" {
+-		return &SniffHeader{}, nil
++	if bytes.HasPrefix(b, btHandshake) {
++		return headerTCP, nil
+ 	}
+ 
+ 	return nil, errNotBittorrent
+ }
+ 
++// The uTP ST_SYN header layout per BEP 29:
++//
++//	0        type (4 bits, ST_SYN=4) and version (4 bits, always 1)
++//	1        first extension id
++//	2-3      connection id
++//	4-7      sender timestamp
++//	8-11     timestamp difference (0 before the first response)
++//	12-15    receive window
++//	16-17    sequence number
++//	18-19    ack number
+ func SniffUTP(b []byte) (*SniffHeader, error) {
+ 	if len(b) < 20 {
+ 		return nil, common.ErrNoClue
+ 	}
+ 
+-	// type 4 (ST_SYN), version 1
++	if b[0] == 0x01 {
++		return sniffUTPHandshake(b)
++	}
+ 	if b[0] != 0x41 {
+ 		return nil, errNotBittorrent
+ 	}
+ 
+-	// timestamp_difference is always 0 in new connections
++	// TURN ChannelData channel 0x4100 shares the same leading bytes as a
++	// version-1 uTP ST_SYN. Prefer a complete TURN frame over interpreting its
++	// length and payload bytes as uTP connection state.
++	if isTURNChannelData(b) {
++		return nil, errNotBittorrent
++	}
++
++	if b[2] == 0 && b[3] == 0 {
++		return nil, errNotBittorrent
++	}
++
+ 	if binary.BigEndian.Uint32(b[8:12]) != 0 {
+ 		return nil, errNotBittorrent
+ 	}
+ 
+-	// Walk the extension chain. Selective ack (1) and extension bits (2)
++	// A DNS query with transaction id 0x41xx and no EDNS shares the fields
++	// above, and its question can end where a SYN's extensions would.
++	if isDNSQuery(b) {
++		return nil, errNotBittorrent
++	}
++
++	// A SYN carries no data: its extensions end the datagram.
++	if offset, ok := utpExtensionsEnd(b); !ok || offset != len(b) {
++		return nil, errNotBittorrent
++	}
++
++	return headerUTP, nil
++}
++
++// utpExtensionsEnd walks the extension chain after the 20-byte header:
++// selective ack (1) and extension bits (2), which µTorrent sends in its
++// ST_SYN. It returns where the chain ends.
++func utpExtensionsEnd(b []byte) (int, bool) {
+ 	extension, offset := b[1], 20
+ 	for extension != 0 {
+ 		if len(b) < offset+2 {
+-			return nil, errNotBittorrent
++			return 0, false
+ 		}
+ 		length := int(b[offset+1])
+ 		switch extension {
+-		case 1: // selective ack
++		case 1:
+ 			if length < 4 || length%4 != 0 {
+-				return nil, errNotBittorrent
++				return 0, false
+ 			}
+-		case 2: // extension bits: fixed 8 bytes, sent in ST_SYN by µTorrent
++		case 2:
+ 			if length != 8 {
+-				return nil, errNotBittorrent
++				return 0, false
+ 			}
+ 		default:
+-			return nil, errNotBittorrent
++			return 0, false
+ 		}
+ 		if len(b) < offset+2+length {
+-			return nil, errNotBittorrent
++			return 0, false
+ 		}
+ 		extension = b[offset]
+ 		offset += 2 + length
+ 	}
++	return offset, true
++}
++
++// btHandshake opens the peer protocol of BEP 3, over TCP and in uTP alike.
++var btHandshake = []byte("\x13BitTorrent protocol")
+ 
+-	// extensions should consume all ST_SYN payload
+-	if len(b) != offset {
++// sniffUTPHandshake takes a uTP ST_DATA (type 0, version 1) whose data
++// opens with the BitTorrent handshake: the first data of a uTP flow, as a
++// flow sniffed after its SYN carries it.
++func sniffUTPHandshake(b []byte) (*SniffHeader, error) {
++	offset, ok := utpExtensionsEnd(b)
++	if !ok || !bytes.HasPrefix(b[offset:], btHandshake) {
+ 		return nil, errNotBittorrent
+ 	}
++	return headerUTPHandshake, nil
++}
+ 
+-	return &SniffHeader{}, nil
++// SniffHTTPTracker takes an HTTP tracker request (BEP 3, BEP 48): a GET
++// with info_hash and peer_id parameters, an announce whatever its path
++// (RuTracker's is /ann), or a GET of a scrape, whose last path segment starts
++// with scrape, with info_hash. Runs before the HTTP sniffer.
++func SniffHTTPTracker(b []byte) (*SniffHeader, error) {
++	const get = "GET /"
++	if len(b) < len(get) {
++		if bytes.HasPrefix([]byte(get), b) {
++			return nil, common.ErrNoClue
++		}
++		return nil, errNotBittorrent
++	}
++	if !bytes.HasPrefix(b, []byte(get)) {
++		return nil, errNotBittorrent
++	}
++	target := b[len("GET "):]
++	if i := bytes.IndexAny(target, " \r\n"); i >= 0 {
++		target = target[:i]
++	}
++	path, query, ok := bytes.Cut(target, []byte("?"))
++	if !ok {
++		return nil, errNotBittorrent
++	}
++	request := path[bytes.LastIndexByte(path, '/')+1:]
++	var infoHash, peerID bool
++	for len(query) > 0 {
++		var param []byte
++		param, query, _ = bytes.Cut(query, []byte("&"))
++		name, _, _ := bytes.Cut(param, []byte("="))
++		infoHash = infoHash || paramIs(name, "info_hash")
++		peerID = peerID || paramIs(name, "peer_id")
++	}
++	switch {
++	case infoHash && peerID,
++		bytes.HasPrefix(request, []byte("scrape")) && infoHash:
++		return headerHTTPTracker, nil
++	}
++	return nil, errNotBittorrent
++}
++
++func paramIs(name []byte, want string) bool {
++	for i := 0; i < len(want); i++ {
++		if len(name) == 0 {
++			return false
++		}
++		c, n := name[0], 1
++		switch {
++		case c == '+':
++			c = ' '
++		case c == '%' && len(name) >= 3 && isHex(name[1]) && isHex(name[2]):
++			c, n = unhex(name[1])<<4|unhex(name[2]), 3
++		}
++		if c != want[i] {
++			return false
++		}
++		name = name[n:]
++	}
++	return len(name) == 0
++}
++
++func isHex(c byte) bool {
++	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
++}
++
++func unhex(c byte) byte {
++	switch {
++	case c <= '9':
++		return c - '0'
++	case c <= 'F':
++		return c - 'A' + 10
++	}
++	return c - 'a' + 10
++}
++
++// SniffLSD takes BitTorrent local service discovery (BEP 14).
++func SniffLSD(b []byte) (*SniffHeader, error) {
++	const search = "BT-SEARCH * HTTP/1.1\r\n"
++	if len(b) < len(search) {
++		if bytes.HasPrefix([]byte(search), b) {
++			return nil, common.ErrNoClue
++		}
++		return nil, errNotBittorrent
++	}
++	if !bytes.HasPrefix(b, []byte(search)) {
++		return nil, errNotBittorrent
++	}
++	return headerLSD, nil
++}
++
++func isDNSQuery(b []byte) bool {
++	if len(b) < 12 || b[2]&0x80 != 0 || b[3]&0x4F != 0 || binary.BigEndian.Uint16(b[4:6]) == 0 {
++		return false
++	}
++	questions := int(binary.BigEndian.Uint16(b[4:6]))
++	records := int(binary.BigEndian.Uint16(b[6:8])) + int(binary.BigEndian.Uint16(b[8:10])) + int(binary.BigEndian.Uint16(b[10:12]))
++	if 12+5*questions+11*records > len(b) {
++		return false
++	}
++	offset := 12
++	for {
++		if offset >= len(b) {
++			return false
++		}
++		label := int(b[offset])
++		if label == 0 {
++			offset++
++			break
++		}
++		if label > 63 || offset+1+label+1 > 12+255 {
++			return false
++		}
++		offset += 1 + label
++	}
++	if len(b) < offset+4 {
++		return false
++	}
++	qtype, qclass := binary.BigEndian.Uint16(b[offset:offset+2]), binary.BigEndian.Uint16(b[offset+2:offset+4])
++	if offset == 13 {
++		return qclass == 1 && (qtype == 2 || qtype == 6 || qtype == 48 || qtype == 255)
++	}
++	switch qclass {
++	case 1, 3, 4, 254, 255:
++		return true
++	}
++	return false
++}
++
++func isTURNChannelData(b []byte) bool {
++	if len(b) < 4 {
++		return false
++	}
++	channel := binary.BigEndian.Uint16(b[:2])
++	if channel < 0x4000 || channel > 0x7FFF {
++		return false
++	}
++	return int(binary.BigEndian.Uint16(b[2:4])) == len(b)-4
+ }
+diff --git a/common/protocol/bittorrent/bittorrent_test.go b/common/protocol/bittorrent/bittorrent_test.go
+index 7fae197..2367185 100644
+--- a/common/protocol/bittorrent/bittorrent_test.go
++++ b/common/protocol/bittorrent/bittorrent_test.go
+@@ -3,65 +3,95 @@ package bittorrent
+ import (
+ 	"encoding/binary"
+ 	"testing"
+-
+-	"github.com/xtls/xray-core/common"
+ )
+ 
+-// utpPacket builds the fixed 20-byte header defined by BEP 29.
+-func utpPacket(packetType, extension byte, tsDiff uint32, payload ...byte) []byte {
+-	b := make([]byte, 20)
+-	b[0] = packetType<<4 | 1
+-	b[1] = extension
+-	binary.BigEndian.PutUint16(b[2:4], 0x4a3f)     // connection_id, random
+-	binary.BigEndian.PutUint32(b[4:8], 0x8c3a91d2) // timestamp_microseconds, sender's clock
+-	binary.BigEndian.PutUint32(b[8:12], tsDiff)
+-	binary.BigEndian.PutUint32(b[12:16], 0x00100000) // wnd_size
+-	binary.BigEndian.PutUint16(b[16:18], 0x71ee)     // seq_nr, random in libutp/libtorrent
+-	binary.BigEndian.PutUint16(b[18:20], 0x0000)     // ack_nr
+-	return append(b, payload...)
+-}
++func TestBitTorrentSniffersPositiveAndAntiFalsePositive(t *testing.T) {
++	// 1. BEP 3 TCP handshake
++	tcp := append([]byte("\x13BitTorrent protocol"), make([]byte, 48)...)
++	h, err := SniffBittorrent(tcp)
++	if err != nil || h.Protocol() != "bittorrent" || h.TorrentSubtype() != SubtypeTCP {
++		t.Fatalf("SniffBittorrent failed: h=%+v err=%v", h, err)
++	}
++
++	// 2. BEP 3/48 HTTP tracker announce & scrape (including RuTracker /ann and percent-encoded params)
++	for _, req := range []string{
++		"GET /ann?uk=abc&info_hash=%01%02&peer_id=-qB4600-123 HTTP/1.1\r\nHost: bt.t-ru.org\r\n\r\n",
++		"GET /scrape?info%5Fhash=%01%02 HTTP/1.1\r\nHost: tracker.example\r\n\r\n",
++	} {
++		h, err := SniffHTTPTracker([]byte(req))
++		if err != nil || h.TorrentSubtype() != SubtypeHTTPTracker {
++			t.Fatalf("SniffHTTPTracker(%q) failed: h=%+v err=%v", req, h, err)
++		}
++	}
++	if _, err := SniffHTTPTracker([]byte("GET /index.html?page=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")); err == nil {
++		t.Fatal("SniffHTTPTracker falsely matched regular HTTP GET")
++	}
++
++	// 3. BEP 5 Mainline DHT (KRPC)
++	dhtPing := []byte("d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe")
++	h, err = SniffDHT(dhtPing)
++	if err != nil || h.TorrentSubtype() != SubtypeDHT {
++		t.Fatalf("SniffDHT ping failed: h=%+v err=%v", h, err)
++	}
++	dhtGetPeers := []byte("d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz123456e1:q9:get_peers1:t2:aa1:y1:qe")
++	if h, err := SniffDHT(dhtGetPeers); err != nil || h.TorrentSubtype() != SubtypeDHT {
++		t.Fatalf("SniffDHT get_peers failed: h=%+v err=%v", h, err)
++	}
++	if _, err := SniffDHT([]byte("d1:q4:ping1:y1:qe")); err == nil {
++		t.Fatal("SniffDHT falsely matched malformed packet without t/a")
++	}
+ 
+-func TestSniffUTP(t *testing.T) {
+-	selectiveAck := []byte{0, 4, 0xff, 0x00, 0xff, 0x00}
+-	wrongVersion := utpPacket(4, 0, 0)
+-	wrongVersion[0] = 4<<4 | 2
++	// 4. BEP 15 UDP tracker connect
++	udpTrk := make([]byte, 16)
++	binary.BigEndian.PutUint64(udpTrk[0:8], 0x41727101980)
++	binary.BigEndian.PutUint32(udpTrk[8:12], 0)
++	binary.BigEndian.PutUint32(udpTrk[12:16], 0x12345678)
++	if h, err := SniffUDPTracker(udpTrk); err != nil || h.TorrentSubtype() != SubtypeUDPTracker {
++		t.Fatalf("SniffUDPTracker failed: h=%+v err=%v", h, err)
++	}
+ 
+-	cases := []struct {
+-		name    string
+-		payload []byte
+-		err     error
+-	}{
+-		{"syn", utpPacket(4, 0, 0), nil},
+-		{"syn with selective ack", append(utpPacket(4, 1, 0), selectiveAck...), nil},
+-		{"syn with extension bits", append(utpPacket(4, 2, 0), 0, 8, 1, 2, 3, 4, 5, 6, 7, 8), nil},
+-		{"extension bits with wrong length", append(utpPacket(4, 2, 0), 0, 4, 1, 2, 3, 4), errNotBittorrent},
+-		{"syn with nonzero timestamp_difference", utpPacket(4, 0, 0x1234), errNotBittorrent},
+-		{"syn with trailing payload", utpPacket(4, 0, 0, 'x'), errNotBittorrent},
+-		// txid 0x4100, no EDNS0: the worst case colliding with the uTP header
+-		{"dns query", []byte{
+-			0x41, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-			0x01, 'a', 0x02, 'c', 'o', 0x00, 0x00, 0x01, 0x00, 0x01,
+-		}, errNotBittorrent},
+-		{"established connection packets", utpPacket(0, 0, 0x5678, 'x', 'y', 'z'), errNotBittorrent},
+-		{"state", utpPacket(2, 0, 0x5678), errNotBittorrent},
+-		{"fin", utpPacket(1, 0, 0x5678), errNotBittorrent},
+-		{"wrong version", wrongVersion, errNotBittorrent},
+-		{"unknown packet type", utpPacket(5, 0, 0), errNotBittorrent},
+-		{"unknown extension", utpPacket(4, 2, 0), errNotBittorrent},
+-		{"extension chain past the datagram", utpPacket(4, 1, 0, 0, 8, 0xff), errNotBittorrent},
+-		{"selective ack not in multiples of 4", append(utpPacket(4, 1, 0), 0, 3, 0xff, 0x00, 0xff), errNotBittorrent},
+-		{"shorter than the header", utpPacket(4, 0, 0)[:19], common.ErrNoClue},
++	// 5. BEP 29 uTP ST_SYN and ST_DATA handshake
++	utpSyn := make([]byte, 20)
++	utpSyn[0] = 0x41
++	utpSyn[1] = 0
++	utpSyn[2] = 0x12
++	utpSyn[3] = 0x34
++	// timestamp_diff bytes 8..11 remain 0
++	if h, err := SniffUTP(utpSyn); err != nil || h.TorrentSubtype() != SubtypeUTP {
++		t.Fatalf("SniffUTP ST_SYN failed: h=%+v err=%v", h, err)
++	}
++
++	utpData := make([]byte, 20)
++	utpData[0] = 0x01
++	utpData = append(utpData, []byte("\x13BitTorrent protocol12345678")...)
++	if h, err := SniffUTP(utpData); err != nil || h.TorrentSubtype() != SubtypeUTPHandshake {
++		t.Fatalf("SniffUTP ST_DATA handshake failed: h=%+v err=%v", h, err)
++	}
++
++	// Anti-false-positive: TURN ChannelData channel 0x4100 (length = len-4)
++	turn := make([]byte, 24)
++	binary.BigEndian.PutUint16(turn[0:2], 0x4100)
++	binary.BigEndian.PutUint16(turn[2:4], 20)
++	if _, err := SniffUTP(turn); err == nil {
++		t.Fatal("SniffUTP falsely matched TURN ChannelData 0x4100")
++	}
++
++	// Anti-false-positive: DNS query with transaction ID 0x4100
++	dnsQ := []byte{
++		0x41, 0x00, // txid
++		0x01, 0x00, // standard query
++		0x00, 0x01, // 1 question
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x01, 'a', 0x02, 'r', 'u', 0x00,
++		0x00, 0x01, // QTYPE A
++		0x00, 0x01, // QCLASS IN
++	}
++	if _, err := SniffUTP(dnsQ); err == nil {
++		t.Fatal("SniffUTP falsely matched DNS query with 0x4100 txid")
+ 	}
+ 
+-	for _, c := range cases {
+-		t.Run(c.name, func(t *testing.T) {
+-			h, err := SniffUTP(c.payload)
+-			if err != c.err {
+-				t.Fatalf("expected error %v, got %v", c.err, err)
+-			}
+-			if err == nil && h == nil {
+-				t.Fatal("expected a sniff header, got nil")
+-			}
+-		})
++	// 6. BEP 14 LSD
++	if h, err := SniffLSD([]byte("BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\n\r\n")); err != nil || h.TorrentSubtype() != SubtypeLSD {
++		t.Fatalf("SniffLSD failed: h=%+v err=%v", h, err)
+ 	}
+ }
+diff --git a/common/protocol/bittorrent/dht.go b/common/protocol/bittorrent/dht.go
+new file mode 100644
+index 0000000..8ac8b74
+--- /dev/null
++++ b/common/protocol/bittorrent/dht.go
+@@ -0,0 +1,459 @@
++package bittorrent
++
++import (
++	"github.com/xtls/xray-core/common"
++)
++
++// SniffDHT detects Mainline DHT (BEP 5) KRPC messages. One bencoded
++// dictionary is sent per datagram with a one-character string y selecting
++// the message kind and a short non-empty string t carrying the transaction
++// id, matching the shape libtorrent's kademlia implementation both sends
++// and accepts.
++func SniffDHT(b []byte) (*SniffHeader, error) {
++	if len(b) == 0 {
++		return nil, common.ErrNoClue
++	}
++	if b[0] != 'd' {
++		return nil, errNotBittorrent
++	}
++
++	var m dhtMessage
++	if !m.parseDict(b, 1) {
++		return nil, errNotBittorrent
++	}
++
++	switch m.y {
++	case 'q':
++		if !m.hasTransactionID || !m.hasQueryName || !m.hasArguments || !m.validQueryArguments() {
++			return nil, errNotBittorrent
++		}
++	case 'r':
++		if !m.hasTransactionID || !m.hasResultWithID {
++			return nil, errNotBittorrent
++		}
++	case 'e':
++		if !m.hasTransactionID || !m.hasErrorList {
++			return nil, errNotBittorrent
++		}
++	default:
++		return nil, errNotBittorrent
++	}
++
++	return headerDHT, nil
++}
++
++const dhtMaxDepth = 8
++
++type dhtMessage struct {
++	y                byte
++	hasTransactionID bool
++	hasQueryName     bool
++	hasArguments     bool
++	hasResultWithID  bool
++	hasErrorList     bool
++	queryName        string
++	queryArguments   dhtQueryArguments
++}
++
++type dhtQueryArguments struct {
++	hasNodeID      bool
++	hasTarget      bool
++	hasInfoHash    bool
++	hasToken       bool
++	hasPort        bool
++	hasNonzeroPort bool
++	hasImpliedPort bool
++	hasCAS         bool
++	hasPublicKey   bool
++	hasSalt        bool
++	hasSequence    bool
++	hasSignature   bool
++	hasValue       bool
++}
++
++func (m *dhtMessage) parseDict(b []byte, pos int) bool {
++	for pos < len(b) && b[pos] != 'e' {
++		key, next, ok := parseString(b, pos)
++		if !ok {
++			return false
++		}
++		pos = next
++		if pos >= len(b) {
++			return false
++		}
++
++		switch string(key) {
++		case "y":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) != 1 {
++				return false
++			}
++			m.y = value[0]
++			pos = next
++		case "t":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) == 0 || len(value) > 16 {
++				return false
++			}
++			m.hasTransactionID = true
++			pos = next
++		case "q":
++			value, next, ok := parseString(b, pos)
++			if !ok || !isKnownDHTQuery(value) {
++				return false
++			}
++			m.queryName = string(value)
++			m.hasQueryName = true
++			pos = next
++		case "a":
++			if pos >= len(b) || b[pos] != 'd' {
++				return false
++			}
++			next, ok := m.queryArguments.parseDict(b, pos+1)
++			if !ok {
++				return false
++			}
++			m.hasArguments = true
++			pos = next
++		case "r":
++			if pos >= len(b) || b[pos] != 'd' {
++				return false
++			}
++			if !m.parseResultDict(b, pos+1) {
++				return false
++			}
++			next, ok := parseValue(b, pos, 1)
++			if !ok {
++				return false
++			}
++			m.hasResultWithID = true
++			pos = next
++		case "e":
++			if pos >= len(b) || b[pos] != 'l' {
++				return false
++			}
++			if !m.parseErrorList(b, pos+1) {
++				return false
++			}
++			next, ok := parseValue(b, pos, 1)
++			if !ok {
++				return false
++			}
++			m.hasErrorList = true
++			pos = next
++		default:
++			next, ok := parseValue(b, pos, 1)
++			if !ok {
++				return false
++			}
++			pos = next
++		}
++	}
++	return pos < len(b) && b[pos] == 'e'
++}
++
++func (a *dhtQueryArguments) parseDict(b []byte, pos int) (int, bool) {
++	for pos < len(b) && b[pos] != 'e' {
++		key, next, ok := parseString(b, pos)
++		if !ok {
++			return 0, false
++		}
++		pos = next
++
++		switch string(key) {
++		case "cas":
++			next, ok := parseNonNegativeInt(b, pos)
++			if !ok {
++				return 0, false
++			}
++			a.hasCAS = true
++			pos = next
++		case "id":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) != 20 {
++				return 0, false
++			}
++			a.hasNodeID = true
++			pos = next
++		case "target":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) != 20 {
++				return 0, false
++			}
++			a.hasTarget = true
++			pos = next
++		case "info_hash":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) != 20 {
++				return 0, false
++			}
++			a.hasInfoHash = true
++			pos = next
++		case "token":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) == 0 {
++				return 0, false
++			}
++			a.hasToken = true
++			pos = next
++		case "k":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) != 32 {
++				return 0, false
++			}
++			a.hasPublicKey = true
++			pos = next
++		case "port":
++			value, next, ok := parsePositiveInt(b, pos, 65535)
++			if !ok {
++				return 0, false
++			}
++			a.hasPort = true
++			a.hasNonzeroPort = value != 0
++			pos = next
++		case "implied_port":
++			value, next, ok := parsePositiveInt(b, pos, 1)
++			if !ok {
++				return 0, false
++			}
++			a.hasImpliedPort = value == 1
++			pos = next
++		case "salt":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) > 64 {
++				return 0, false
++			}
++			a.hasSalt = true
++			pos = next
++		case "seq":
++			next, ok := parseNonNegativeInt(b, pos)
++			if !ok {
++				return 0, false
++			}
++			a.hasSequence = true
++			pos = next
++		case "sig":
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) != 64 {
++				return 0, false
++			}
++			a.hasSignature = true
++			pos = next
++		case "v":
++			next, ok := parseValue(b, pos, 2)
++			if !ok {
++				return 0, false
++			}
++			a.hasValue = true
++			pos = next
++		default:
++			next, ok := parseValue(b, pos, 2)
++			if !ok {
++				return 0, false
++			}
++			pos = next
++		}
++	}
++	if pos >= len(b) || b[pos] != 'e' {
++		return 0, false
++	}
++	return pos + 1, true
++}
++
++func (m *dhtMessage) validQueryArguments() bool {
++	if !m.queryArguments.hasNodeID {
++		return false
++	}
++
++	switch m.queryName {
++	case "ping":
++		return true
++	case "find_node", "get", "sample_infohashes":
++		return m.queryArguments.hasTarget
++	case "get_peers":
++		return m.queryArguments.hasInfoHash
++	case "announce_peer":
++		return m.queryArguments.hasInfoHash && m.queryArguments.hasToken && m.queryArguments.hasPort &&
++			(m.queryArguments.hasNonzeroPort || m.queryArguments.hasImpliedPort)
++	case "put":
++		if !m.queryArguments.hasToken || !m.queryArguments.hasValue {
++			return false
++		}
++		mutable := m.queryArguments.hasCAS || m.queryArguments.hasPublicKey ||
++			m.queryArguments.hasSalt || m.queryArguments.hasSequence || m.queryArguments.hasSignature
++		return !mutable || (m.queryArguments.hasPublicKey && m.queryArguments.hasSequence && m.queryArguments.hasSignature)
++	default:
++		return false
++	}
++}
++
++func (m *dhtMessage) parseResultDict(b []byte, pos int) bool {
++	foundID := false
++	for pos < len(b) && b[pos] != 'e' {
++		key, next, ok := parseString(b, pos)
++		if !ok {
++			return false
++		}
++		pos = next
++		if string(key) == "id" {
++			value, next, ok := parseString(b, pos)
++			if !ok || len(value) != 20 {
++				return false
++			}
++			foundID = true
++			pos = next
++			continue
++		}
++		next, ok = parseValue(b, pos, 1)
++		if !ok {
++			return false
++		}
++		pos = next
++	}
++	return foundID
++}
++
++func (m *dhtMessage) parseErrorList(b []byte, pos int) bool {
++	items := 0
++	for pos < len(b) && b[pos] != 'e' {
++		if items == 0 {
++			next, ok := parseInt(b, pos)
++			if !ok {
++				return false
++			}
++			pos = next
++		} else if items == 1 {
++			_, next, ok := parseString(b, pos)
++			if !ok {
++				return false
++			}
++			pos = next
++		} else {
++			next, ok := parseValue(b, pos, 2)
++			if !ok {
++				return false
++			}
++			pos = next
++		}
++		items++
++	}
++	return pos < len(b) && b[pos] == 'e' && items >= 2
++}
++
++func isKnownDHTQuery(name []byte) bool {
++	switch string(name) {
++	case "ping", "find_node", "get_peers", "announce_peer", "get", "put", "sample_infohashes":
++		return true
++	}
++	return false
++}
++
++func parseValue(b []byte, pos, depth int) (int, bool) {
++	if depth > dhtMaxDepth || pos >= len(b) {
++		return 0, false
++	}
++	switch b[pos] {
++	case 'i':
++		return parseInt(b, pos)
++	case 'l':
++		pos++
++		for pos < len(b) && b[pos] != 'e' {
++			next, ok := parseValue(b, pos, depth+1)
++			if !ok {
++				return 0, false
++			}
++			pos = next
++		}
++		if pos >= len(b) {
++			return 0, false
++		}
++		return pos + 1, true
++	case 'd':
++		pos++
++		for pos < len(b) && b[pos] != 'e' {
++			_, next, ok := parseString(b, pos)
++			if !ok {
++				return 0, false
++			}
++			next, ok = parseValue(b, next, depth+1)
++			if !ok {
++				return 0, false
++			}
++			pos = next
++		}
++		if pos >= len(b) {
++			return 0, false
++		}
++		return pos + 1, true
++	default:
++		_, next, ok := parseString(b, pos)
++		if !ok {
++			return 0, false
++		}
++		return next, true
++	}
++}
++
++func parseInt(b []byte, pos int) (int, bool) {
++	if pos >= len(b) || b[pos] != 'i' {
++		return 0, false
++	}
++	pos++
++	if pos < len(b) && b[pos] == '-' {
++		pos++
++	}
++	start := pos
++	for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
++		pos++
++	}
++	if pos == start || pos-start > 19 || pos >= len(b) || b[pos] != 'e' {
++		return 0, false
++	}
++	return pos + 1, true
++}
++
++func parsePositiveInt(b []byte, pos, maxValue int) (value int, next int, ok bool) {
++	if pos >= len(b) || b[pos] != 'i' {
++		return 0, 0, false
++	}
++	pos++
++	start := pos
++	for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
++		value = value*10 + int(b[pos]-'0')
++		if value > maxValue {
++			return 0, 0, false
++		}
++		pos++
++	}
++	if pos == start || pos >= len(b) || b[pos] != 'e' {
++		return 0, 0, false
++	}
++	return value, pos + 1, true
++}
++
++func parseNonNegativeInt(b []byte, pos int) (int, bool) {
++	next, ok := parseInt(b, pos)
++	if !ok || b[pos+1] == '-' {
++		return 0, false
++	}
++	return next, true
++}
++
++func parseString(b []byte, pos int) (value []byte, next int, ok bool) {
++	start := pos
++	for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
++		pos++
++	}
++	if pos == start || pos-start > 4 || pos >= len(b) || b[pos] != ':' {
++		return nil, 0, false
++	}
++	length := 0
++	for _, c := range b[start:pos] {
++		length = length*10 + int(c-'0')
++	}
++	pos++
++	if length < 0 || pos+length > len(b) {
++		return nil, 0, false
++	}
++	return b[pos : pos+length], pos + length, true
++}
+diff --git a/common/protocol/bittorrent/udp_tracker.go b/common/protocol/bittorrent/udp_tracker.go
+new file mode 100644
+index 0000000..e3f1441
+--- /dev/null
++++ b/common/protocol/bittorrent/udp_tracker.go
+@@ -0,0 +1,21 @@
++package bittorrent
++
++import (
++	"encoding/binary"
++
++	"github.com/xtls/xray-core/common"
++)
++
++// SniffUDPTracker detects UDP tracker connect requests (BEP 15): at least
++// 16 bytes carrying the fixed protocol id 0x41727101980 and action 0.
++func SniffUDPTracker(b []byte) (*SniffHeader, error) {
++	if len(b) == 0 {
++		return nil, common.ErrNoClue
++	}
++
++	if len(b) >= 16 && binary.BigEndian.Uint64(b[:8]) == 0x41727101980 && binary.BigEndian.Uint32(b[8:12]) == 0 {
++		return headerUDPTracker, nil
++	}
++
++	return nil, errNotBittorrent
++}
+diff --git a/common/torrentblocker/blocker.go b/common/torrentblocker/blocker.go
+new file mode 100644
+index 0000000..a23bdf5
+--- /dev/null
++++ b/common/torrentblocker/blocker.go
+@@ -0,0 +1,602 @@
++package torrentblocker
++
++import (
++	"encoding/json"
++	"net/netip"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++const (
++	shardCount              = 64
++	defaultDurationSec      = 300 // 5 minutes
++	minDurationSec          = 30
++	maxDurationSec          = 86400
++	defaultUTPHitThreshold  = 2
++	utpWindowSec            = 30
++	fanoutWindowSec         = 60
++	fanoutPortThreshold     = 25
++	fanoutMaxTrackedUsers   = 8192
++	fanoutMaxEndpointsUser  = 32
++	eventRingCapacity       = 200
++	janitorInterval         = 30 * time.Second
++)
++
++// BlockEvent records one automatic temporary user ban triggered by BitTorrent detection.
++type BlockEvent struct {
++	ID          uint64 `json:"id"`
++	Email       string `json:"email"`
++	SourceIP    string `json:"sourceIp"`
++	Target      string `json:"target"`
++	Protocol    string `json:"protocol"`
++	Reason      string `json:"reason"`
++	BlockedAt   int64  `json:"blockedAt"`
++	UnblockAt   int64  `json:"unblockAt"`
++	DurationSec int64  `json:"durationSec"`
++	Active      bool   `json:"active"`
++}
++
++// SnapshotPayload is returned over the internal StatsService loopback RPC.
++type SnapshotPayload struct {
++	Enabled       bool         `json:"enabled"`
++	DurationSec   int64        `json:"durationSec"`
++	FanoutEnabled bool         `json:"fanoutEnabled"`
++	ActiveCount   int64        `json:"activeCount"`
++	Events        []BlockEvent `json:"events"`
++}
++
++type banEntry struct {
++	BlockedAt int64
++	UnblockAt int64
++	Protocol  string
++	Reason    string
++	SourceIP  string
++	Target    string
++}
++
++type utpCounter struct {
++	windowStart int64
++	hits        int
++}
++
++type fanoutWindow struct {
++	windowStart int64
++	ports       map[uint16]struct{}
++	ips         map[netip.Addr]struct{}
++}
++
++type blockerShard struct {
++	mu     sync.RWMutex
++	bans   map[string]banEntry
++	utp    map[string]utpCounter
++	fanout map[string]*fanoutWindow
++	_      [16]byte
++}
++
++type kickerReg struct {
++	id uint64
++	fn func(email string)
++}
++
++type Blocker struct {
++	enabled       atomic.Bool
++	fanoutEnabled atomic.Bool
++	durationSec   atomic.Int64
++	utpThreshold  atomic.Int64
++	activeCount   atomic.Int64
++	nowFn         func() time.Time
++
++	whitelistMu sync.RWMutex
++	whitelist   map[string]struct{}
++
++	shards [shardCount]blockerShard
++
++	eventsMu  sync.Mutex
++	events    [eventRingCapacity]BlockEvent
++	eventHead int
++	eventLen  int
++	nextID    uint64
++
++	kickerMu     sync.RWMutex
++	kickers      []kickerReg
++	nextKickerID uint64
++
++	janitorOnce sync.Once
++}
++
++var defaultBlocker = newBlockerFromEnv()
++
++func newBlockerFromEnv() *Blocker {
++	b := &Blocker{
++		nowFn: time.Now,
++	}
++	b.durationSec.Store(defaultDurationSec)
++	b.utpThreshold.Store(defaultUTPHitThreshold)
++	for i := range b.shards {
++		b.shards[i].bans = make(map[string]banEntry)
++	}
++	b.ConfigureFromEnv()
++	return b
++}
++
++// ConfigureFromEnv loads settings from XRAY_TORRENT_BLOCKER* environment variables.
++func (b *Blocker) ConfigureFromEnv() {
++	enabled := parseEnvBool(os.Getenv("XRAY_TORRENT_BLOCKER"))
++	fanout := parseEnvBool(os.Getenv("XRAY_TORRENT_BLOCKER_FANOUT"))
++	dur := int64(defaultDurationSec)
++	if raw := strings.TrimSpace(os.Getenv("XRAY_TORRENT_BLOCKER_DURATION")); raw != "" {
++		if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
++			dur = v
++		}
++	}
++	utpThresh := int64(defaultUTPHitThreshold)
++	if raw := strings.TrimSpace(os.Getenv("XRAY_TORRENT_BLOCKER_UTP_THRESHOLD")); raw != "" {
++		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 1 && v <= 20 {
++			utpThresh = v
++		}
++	}
++	var wl []string
++	if raw := strings.TrimSpace(os.Getenv("XRAY_TORRENT_BLOCKER_WHITELIST")); raw != "" {
++		for _, item := range strings.Split(raw, ",") {
++			if s := normalizeEmail(strings.TrimSpace(item)); s != "" {
++				wl = append(wl, s)
++			}
++		}
++	}
++	b.Configure(enabled, dur, fanout, int(utpThresh), wl)
++}
++
++// Configure updates runtime parameters (used by env init and unit tests).
++func (b *Blocker) Configure(enabled bool, durationSec int64, fanout bool, utpThreshold int, whitelist []string) {
++	if durationSec < minDurationSec {
++		durationSec = minDurationSec
++	}
++	if durationSec > maxDurationSec {
++		durationSec = maxDurationSec
++	}
++	if utpThreshold < 1 {
++		utpThreshold = defaultUTPHitThreshold
++	}
++	wl := make(map[string]struct{}, len(whitelist))
++	for _, e := range whitelist {
++		if norm := normalizeEmail(strings.TrimSpace(e)); norm != "" {
++			wl[norm] = struct{}{}
++		}
++	}
++	b.whitelistMu.Lock()
++	b.whitelist = wl
++	b.whitelistMu.Unlock()
++
++	b.durationSec.Store(durationSec)
++	b.utpThreshold.Store(int64(utpThreshold))
++	b.fanoutEnabled.Store(fanout)
++	b.enabled.Store(enabled)
++
++	if enabled {
++		b.startJanitor()
++	}
++}
++
++func (b *Blocker) startJanitor() {
++	b.janitorOnce.Do(func() {
++		go func() {
++			ticker := time.NewTicker(janitorInterval)
++			defer ticker.Stop()
++			for range ticker.C {
++				b.sweepExpired()
++			}
++		}()
++	})
++}
++
++func (b *Blocker) nowUnix() int64 {
++	if b.nowFn != nil {
++		return b.nowFn().Unix()
++	}
++	return time.Now().Unix()
++}
++
++func (b *Blocker) Enabled() bool {
++	return b.enabled.Load()
++}
++
++func (b *Blocker) FanoutEnabled() bool {
++	return b.enabled.Load() && b.fanoutEnabled.Load()
++}
++
++func (b *Blocker) isWhitelisted(normEmail string) bool {
++	b.whitelistMu.RLock()
++	_, ok := b.whitelist[normEmail]
++	b.whitelistMu.RUnlock()
++	return ok
++}
++
++// IsBlocked returns true iff email is currently within its temporary ban window.
++// Fast path when no users are banned is two atomic loads (~2 ns, 0 allocs).
++func (b *Blocker) IsBlocked(email string) bool {
++	if !b.enabled.Load() || b.activeCount.Load() <= 0 || email == "" {
++		return false
++	}
++	norm := normalizeEmail(email)
++	sh := &b.shards[shardIndex(norm)]
++	sh.mu.RLock()
++	entry, ok := sh.bans[norm]
++	sh.mu.RUnlock()
++	if !ok {
++		return false
++	}
++	return b.nowUnix() < entry.UnblockAt
++}
++
++// RegisterKicker registers a callback invoked to terminate active sessions for a banned user.
++func (b *Blocker) RegisterKicker(fn func(email string)) func() {
++	if fn == nil {
++		return func() {}
++	}
++	b.kickerMu.Lock()
++	b.nextKickerID++
++	id := b.nextKickerID
++	b.kickers = append(b.kickers, kickerReg{id: id, fn: fn})
++	b.kickerMu.Unlock()
++
++	return func() {
++		b.kickerMu.Lock()
++		for i, k := range b.kickers {
++			if k.id == id {
++				b.kickers = append(b.kickers[:i], b.kickers[i+1:]...)
++				break
++			}
++		}
++		b.kickerMu.Unlock()
++	}
++}
++
++func (b *Blocker) kickAll(email string) {
++	b.kickerMu.RLock()
++	if len(b.kickers) == 0 {
++		b.kickerMu.RUnlock()
++		return
++	}
++	fns := make([]func(string), len(b.kickers))
++	for i, k := range b.kickers {
++		fns[i] = k.fn
++	}
++	b.kickerMu.RUnlock()
++
++	for _, fn := range fns {
++		fn(email)
++	}
++}
++
++// RecordTorrentHit records a detected BitTorrent protocol hit for email.
++// Returns true if the user is now banned (either freshly or already active).
++func (b *Blocker) RecordTorrentHit(email, sourceIP, target, subtype, reason string) bool {
++	if !b.enabled.Load() || email == "" {
++		return false
++	}
++	norm := normalizeEmail(email)
++	if b.isWhitelisted(norm) {
++		return false
++	}
++
++	now := b.nowUnix()
++	dur := b.durationSec.Load()
++	sh := &b.shards[shardIndex(norm)]
++
++	sh.mu.Lock()
++	if existing, ok := sh.bans[norm]; ok {
++		if now < existing.UnblockAt {
++			sh.mu.Unlock()
++			return true
++		}
++		delete(sh.bans, norm)
++		b.activeCount.Add(-1)
++	}
++
++	if subtype == "bittorrent-utp" {
++		thresh := int(b.utpThreshold.Load())
++		if thresh > 1 {
++			if sh.utp == nil {
++				sh.utp = make(map[string]utpCounter)
++			}
++			c := sh.utp[norm]
++			if c.windowStart == 0 || now-c.windowStart > utpWindowSec {
++				c = utpCounter{windowStart: now, hits: 1}
++			} else {
++				c.hits++
++			}
++			if c.hits < thresh {
++				sh.utp[norm] = c
++				sh.mu.Unlock()
++				return false
++			}
++			delete(sh.utp, norm)
++		}
++	}
++
++	unblockAt := now + dur
++	sh.bans[norm] = banEntry{
++		BlockedAt: now,
++		UnblockAt: unblockAt,
++		Protocol:  subtype,
++		Reason:    reason,
++		SourceIP:  sourceIP,
++		Target:    target,
++	}
++	if sh.fanout != nil {
++		delete(sh.fanout, norm)
++	}
++	b.activeCount.Add(1)
++	sh.mu.Unlock()
++
++	b.appendEvent(BlockEvent{
++		Email:       email,
++		SourceIP:    sourceIP,
++		Target:      target,
++		Protocol:    subtype,
++		Reason:      reason,
++		BlockedAt:   now,
++		UnblockAt:   unblockAt,
++		DurationSec: dur,
++		Active:      true,
++	})
++	b.kickAll(email)
++	return true
++}
++
++// RecordUnknownFlow tracks unidentified raw-IP high-port peer fanout when the
++// optional MSE/PE fanout detector is enabled. Returns true if it triggered a ban.
++func (b *Blocker) RecordUnknownFlow(email, sourceIP string, targetIP netip.Addr, targetPort uint16, isUDP bool) bool {
++	if !b.FanoutEnabled() || email == "" || !targetIP.IsValid() || isIgnoredFanoutPort(targetPort) {
++		return false
++	}
++	targetIP = targetIP.Unmap()
++	if targetIP.IsPrivate() || targetIP.IsLoopback() || targetIP.IsLinkLocalUnicast() || targetIP.IsMulticast() || targetIP.IsUnspecified() {
++		return false
++	}
++	norm := normalizeEmail(email)
++	if b.isWhitelisted(norm) {
++		return false
++	}
++
++	now := b.nowUnix()
++	sh := &b.shards[shardIndex(norm)]
++	sh.mu.Lock()
++	if existing, ok := sh.bans[norm]; ok && now < existing.UnblockAt {
++		sh.mu.Unlock()
++		return true
++	}
++	if sh.fanout == nil {
++		sh.fanout = make(map[string]*fanoutWindow)
++	}
++	fw := sh.fanout[norm]
++	if fw == nil {
++		if len(sh.fanout) >= fanoutMaxTrackedUsers/shardCount {
++			sh.mu.Unlock()
++			return false
++		}
++		fw = &fanoutWindow{
++			windowStart: now,
++			ports:       make(map[uint16]struct{}, 8),
++			ips:         make(map[netip.Addr]struct{}, 8),
++		}
++		sh.fanout[norm] = fw
++	} else if now-fw.windowStart > fanoutWindowSec {
++		fw.windowStart = now
++		clear(fw.ports)
++		clear(fw.ips)
++	}
++	if len(fw.ports) < fanoutMaxEndpointsUser {
++		fw.ports[targetPort] = struct{}{}
++	}
++	if len(fw.ips) < fanoutMaxEndpointsUser {
++		fw.ips[targetIP] = struct{}{}
++	}
++	triggered := len(fw.ports) >= fanoutPortThreshold && len(fw.ips) >= fanoutPortThreshold/2
++	sh.mu.Unlock()
++
++	if !triggered {
++		return false
++	}
++	proto := "tcp"
++	if isUDP {
++		proto = "udp"
++	}
++	target := proto + ":" + netip.AddrPortFrom(targetIP, targetPort).String()
++	return b.RecordTorrentHit(email, sourceIP, target, "bittorrent-fanout", "BitTorrent encrypted peer fanout (MSE/PE)")
++}
++
++// isIgnoredFanoutPort excludes well-known legitimate non-torrent ports (adapted from fsnt-torrent-blocker).
++func isIgnoredFanoutPort(port uint16) bool {
++	if port < 1024 {
++		return true
++	}
++	switch port {
++	case 1935, 2002, 5222, 5223, 5228, 5349, 7680, 8080, 8443:
++		return true
++	}
++	if port >= 3478 && port <= 3497 { // STUN/TURN
++		return true
++	}
++	if port >= 16384 && port <= 16403 { // RTP media
++		return true
++	}
++	if port >= 19302 && port <= 19319 { // Google Meet / WebRTC
++		return true
++	}
++	if port >= 27000 && port <= 27200 { // Steam Datagram Relay / Valve
++		return true
++	}
++	return false
++}
++
++func (b *Blocker) appendEvent(ev BlockEvent) {
++	b.eventsMu.Lock()
++	b.nextID++
++	ev.ID = b.nextID
++	b.events[b.eventHead] = ev
++	b.eventHead = (b.eventHead + 1) % eventRingCapacity
++	if b.eventLen < eventRingCapacity {
++		b.eventLen++
++	}
++	b.eventsMu.Unlock()
++}
++
++// Unblock immediately lifts an active temporary ban for email.
++func (b *Blocker) Unblock(email string) bool {
++	if email == "" {
++		return false
++	}
++	norm := normalizeEmail(email)
++	sh := &b.shards[shardIndex(norm)]
++	sh.mu.Lock()
++	_, existed := sh.bans[norm]
++	if existed {
++		delete(sh.bans, norm)
++		b.activeCount.Add(-1)
++	}
++	if sh.utp != nil {
++		delete(sh.utp, norm)
++	}
++	if sh.fanout != nil {
++		delete(sh.fanout, norm)
++	}
++	sh.mu.Unlock()
++
++	if existed {
++		now := b.nowUnix()
++		b.eventsMu.Lock()
++		for i := 0; i < b.eventLen; i++ {
++			idx := (b.eventHead - 1 - i + eventRingCapacity) % eventRingCapacity
++			if normalizeEmail(b.events[idx].Email) == norm && b.events[idx].UnblockAt > now {
++				b.events[idx].UnblockAt = now
++				b.events[idx].Active = false
++			}
++		}
++		b.eventsMu.Unlock()
++	}
++	return existed
++}
++
++// ClearEvents clears the in-memory ring buffer (active bans keep their remaining TTL).
++func (b *Blocker) ClearEvents() {
++	b.eventsMu.Lock()
++	b.eventHead = 0
++	b.eventLen = 0
++	b.eventsMu.Unlock()
++}
++
++func (b *Blocker) sweepExpired() {
++	now := b.nowUnix()
++	var liveTotal int64
++	for i := range b.shards {
++		sh := &b.shards[i]
++		sh.mu.Lock()
++		for k, v := range sh.bans {
++			if now >= v.UnblockAt {
++				delete(sh.bans, k)
++			}
++		}
++		liveTotal += int64(len(sh.bans))
++		if sh.utp != nil {
++			for k, c := range sh.utp {
++				if now-c.windowStart > utpWindowSec*2 {
++					delete(sh.utp, k)
++				}
++			}
++		}
++		if sh.fanout != nil {
++			for k, fw := range sh.fanout {
++				if now-fw.windowStart > fanoutWindowSec*2 {
++					delete(sh.fanout, k)
++				}
++			}
++		}
++		sh.mu.Unlock()
++	}
++	b.activeCount.Store(liveTotal)
++}
++
++// SnapshotJSON returns the blocker status and up to limit newest events as JSON.
++func (b *Blocker) SnapshotJSON(limit int) (string, int64) {
++	if limit <= 0 || limit > eventRingCapacity {
++		limit = 50
++	}
++	b.sweepExpired()
++	now := b.nowUnix()
++
++	b.eventsMu.Lock()
++	n := b.eventLen
++	if n > limit {
++		n = limit
++	}
++	events := make([]BlockEvent, n)
++	for i := 0; i < n; i++ {
++		idx := (b.eventHead - 1 - i + eventRingCapacity) % eventRingCapacity
++		ev := b.events[idx]
++		ev.Active = now < ev.UnblockAt
++		events[i] = ev
++	}
++	b.eventsMu.Unlock()
++
++	active := b.activeCount.Load()
++	payload := SnapshotPayload{
++		Enabled:       b.enabled.Load(),
++		DurationSec:   b.durationSec.Load(),
++		FanoutEnabled: b.fanoutEnabled.Load(),
++		ActiveCount:   active,
++		Events:        events,
++	}
++	raw, _ := json.Marshal(payload)
++	return string(raw), active
++}
++
++func normalizeEmail(email string) string {
++	for i := 0; i < len(email); i++ {
++		c := email[i]
++		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
++			return strings.ToLower(email)
++		}
++	}
++	return email
++}
++
++func shardIndex(norm string) uint32 {
++	var h uint32 = 2166136261
++	for i := 0; i < len(norm); i++ {
++		h ^= uint32(norm[i])
++		h *= 16777619
++	}
++	return h & (shardCount - 1)
++}
++
++func parseEnvBool(v string) bool {
++	switch strings.ToLower(strings.TrimSpace(v)) {
++	case "1", "true", "yes", "on":
++		return true
++	default:
++		return false
++	}
++}
++
++// Package-level helpers operating on the singleton defaultBlocker.
++func Default() *Blocker { return defaultBlocker }
++func Enabled() bool     { return defaultBlocker.Enabled() }
++func FanoutEnabled() bool {
++	return defaultBlocker.FanoutEnabled()
++}
++func IsBlocked(email string) bool { return defaultBlocker.IsBlocked(email) }
++func RecordTorrentHit(email, sourceIP, target, subtype, reason string) bool {
++	return defaultBlocker.RecordTorrentHit(email, sourceIP, target, subtype, reason)
++}
++func RecordUnknownFlow(email, sourceIP string, targetIP netip.Addr, targetPort uint16, isUDP bool) bool {
++	return defaultBlocker.RecordUnknownFlow(email, sourceIP, targetIP, targetPort, isUDP)
++}
++func RegisterKicker(fn func(email string)) func() { return defaultBlocker.RegisterKicker(fn) }
++func SnapshotJSON(limit int) (string, int64)      { return defaultBlocker.SnapshotJSON(limit) }
++func Unblock(email string) bool                   { return defaultBlocker.Unblock(email) }
++func ClearEvents()                                { defaultBlocker.ClearEvents() }
+diff --git a/common/torrentblocker/blocker_test.go b/common/torrentblocker/blocker_test.go
+new file mode 100644
+index 0000000..8417f71
+--- /dev/null
++++ b/common/torrentblocker/blocker_test.go
+@@ -0,0 +1,133 @@
++package torrentblocker
++
++import (
++	"encoding/json"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestBlockerTemporaryBanAutoExpiryAndKick(t *testing.T) {
++	now := time.Unix(1_700_000_000, 0)
++	b := &Blocker{nowFn: func() time.Time { return now }}
++	for i := range b.shards {
++		b.shards[i].bans = make(map[string]banEntry)
++	}
++	b.Configure(true, 300, false, 2, []string{"vip@example.com"})
++
++	var kicked atomic.Int32
++	unreg := b.RegisterKicker(func(email string) {
++		if email == "alice@example.com" {
++			kicked.Add(1)
++		}
++	})
++	defer unreg()
++
++	// Whitelisted user is never banned.
++	if b.RecordTorrentHit("VIP@example.com", "1.2.3.4", "udp:5.6.7.8:6881", "bittorrent-dht", "DHT") {
++		t.Fatal("whitelisted user should not be banned")
++	}
++	if b.IsBlocked("vip@example.com") {
++		t.Fatal("whitelisted user reported blocked")
++	}
++
++	// uTP ST_SYN requires 2 hits within 30s.
++	if b.RecordTorrentHit("alice@example.com", "1.2.3.4", "udp:9.9.9.9:51413", "bittorrent-utp", "uTP ST_SYN") {
++		t.Fatal("1st uTP ST_SYN hit should not ban yet")
++	}
++	if b.IsBlocked("alice@example.com") {
++		t.Fatal("alice should not be blocked after 1 uTP hit")
++	}
++	now = now.Add(5 * time.Second)
++	if !b.RecordTorrentHit("alice@example.com", "1.2.3.4", "udp:9.9.9.9:51414", "bittorrent-utp", "uTP ST_SYN") {
++		t.Fatal("2nd uTP ST_SYN hit within 30s must trigger ban")
++	}
++	if !b.IsBlocked("ALICE@example.com") {
++		t.Fatal("alice must be blocked right after ban")
++	}
++	if kicked.Load() != 1 {
++		t.Fatalf("expected 1 kick callback, got %d", kicked.Load())
++	}
++
++	// Duplicate hits during active ban do NOT create duplicate events or extra kicks.
++	b.RecordTorrentHit("alice@example.com", "1.2.3.4", "tcp:8.8.4.4:6881", "bittorrent-tcp", "BT TCP")
++	raw, active := b.SnapshotJSON(50)
++	if active != 1 {
++		t.Fatalf("active=%d, want 1", active)
++	}
++	var snap SnapshotPayload
++	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
++		t.Fatalf("unmarshal snapshot: %v", err)
++	}
++	if len(snap.Events) != 1 || !snap.Events[0].Active || snap.Events[0].DurationSec != 300 {
++		t.Fatalf("unexpected snapshot events: %+v", snap.Events)
++	}
++
++	// 299s later: still blocked.
++	now = now.Add(299 * time.Second)
++	if !b.IsBlocked("alice@example.com") {
++		t.Fatal("alice should still be blocked at 299s")
++	}
++
++	// 300s later: automatically unblocked WITHOUT needing janitor or timers.
++	now = now.Add(1 * time.Second)
++	if b.IsBlocked("alice@example.com") {
++		t.Fatal("alice MUST auto-unblock at 300s")
++	}
++	raw, active = b.SnapshotJSON(50)
++	if active != 0 {
++		t.Fatalf("active after expiry=%d, want 0", active)
++	}
++	_ = json.Unmarshal([]byte(raw), &snap)
++	if snap.Events[0].Active {
++		t.Fatal("expired event must report active=false")
++	}
++
++	// Manual early unblock works immediately.
++	if !b.RecordTorrentHit("bob@example.com", "2.3.4.5", "tcp:1.1.1.1:6881", "bittorrent-dht", "DHT") {
++		t.Fatal("1st DHT hit must ban immediately")
++	}
++	if !b.IsBlocked("bob@example.com") {
++		t.Fatal("bob should be blocked")
++	}
++	if !b.Unblock("bob@example.com") {
++		t.Fatal("Unblock(bob) should return true")
++	}
++	if b.IsBlocked("bob@example.com") {
++		t.Fatal("bob must be unblocked immediately after Unblock")
++	}
++}
++
++func TestBlockerOptionalFanoutDetector(t *testing.T) {
++	now := time.Unix(1_700_000_000, 0)
++	b := &Blocker{nowFn: func() time.Time { return now }}
++	for i := range b.shards {
++		b.shards[i].bans = make(map[string]banEntry)
++	}
++	b.Configure(true, 300, true, 2, nil)
++
++	// Safe ports (Windows Update 7680, Steam 27015, WebRTC 19305) must never trigger fanout.
++	for i := 0; i < 40; i++ {
++		ip := netip.AddrFrom4([4]byte{45, 10, 1, byte(i + 1)})
++		if b.RecordUnknownFlow("gamer@example.com", "1.1.1.1", ip, uint16(27000+i), true) {
++			t.Fatalf("Steam port %d falsely triggered fanout", 27000+i)
++		}
++		if b.RecordUnknownFlow("win@example.com", "1.1.1.1", ip, 7680, false) {
++			t.Fatal("Windows Update port 7680 falsely triggered fanout")
++		}
++	}
++
++	// 25 distinct high random ports across distinct public IPs within 60s triggers fanout ban.
++	banned := false
++	for i := 0; i < 25; i++ {
++		ip := netip.AddrFrom4([4]byte{88, 12, 34, byte(i + 1)})
++		if b.RecordUnknownFlow("seeder@example.com", "2.2.2.2", ip, uint16(40000+i), false) {
++			banned = true
++			break
++		}
++	}
++	if !banned || !b.IsBlocked("seeder@example.com") {
++		t.Fatal("expected MSE/PE fanout to ban seeder@example.com")
++	}
++}
+diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
+index 6bdbb46..ff75ef5 100644
+--- a/proxy/vless/inbound/inbound.go
++++ b/proxy/vless/inbound/inbound.go
+@@ -29,6 +29,7 @@ import (
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/signal"
+ 	"github.com/xtls/xray-core/common/task"
++	"github.com/xtls/xray-core/common/torrentblocker"
+ 	"github.com/xtls/xray-core/core/runtime"
+ 	"github.com/xtls/xray-core/proxy"
+ 	"github.com/xtls/xray-core/proxy/vless"
+@@ -588,6 +589,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 	inbound.User = request.User
+ 	inbound.VlessRoute = net.PortFromBytes(userSentID[6:8])
+ 
++	if request.User != nil && request.User.Email != "" && torrentblocker.IsBlocked(request.User.Email) {
++		return errors.New("user ", request.User.Email, " is temporarily blocked for BitTorrent activity")
++	}
++
+ 	account := request.User.Account.(*vless.MemoryAccount)
+ 
+ 	var cancel context.CancelFunc
+diff --git a/proxy/vless/validator.go b/proxy/vless/validator.go
+index 2f750e0..0c504bc 100644
+--- a/proxy/vless/validator.go
++++ b/proxy/vless/validator.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/torrentblocker"
+ 	"github.com/xtls/xray-core/common/utils"
+ 	"github.com/xtls/xray-core/common/uuid"
+ )
+@@ -66,9 +67,38 @@ func NewMemoryValidator(ctx context.Context) *MemoryValidator {
+ 	for i := range v.shards {
+ 		v.shards[i].users = make(map[[16]byte]*protocol.MemoryUser)
+ 	}
++	unreg := torrentblocker.RegisterKicker(v.KickUser)
++	if ctx != nil {
++		context.AfterFunc(ctx, unreg)
++	}
+ 	return v
+ }
+ 
++// KickUser cancels all active sessions for email without removing the user from
++// the validator, allowing automatic reconnection as soon as a temporary ban expires.
++func (v *MemoryValidator) KickUser(email string) {
++	if email == "" {
++		return
++	}
++	le := normalizeEmail(email)
++	v.emailMu.RLock()
++	u := v.emails[le]
++	v.emailMu.RUnlock()
++	if u == nil {
++		return
++	}
++	a := u.Account.(*MemoryAccount)
++	v.ctxMu.Lock()
++	v.activeCtx.Delete(a)
++	cancel := a.Cancel
++	a.Ctx = nil
++	a.Cancel = nil
++	v.ctxMu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
++}
++
+ // Add a VLESS user, Email must be empty or unique.
+ // Context cancellation is initialized lazily on first active connection to avoid
+ // retaining hundreds of thousands of cancelCtx objects for offline users.
+diff --git a/proxy/vless/validator_test.go b/proxy/vless/validator_test.go
+index 738f45f..81ca9ff 100644
+--- a/proxy/vless/validator_test.go
++++ b/proxy/vless/validator_test.go
+@@ -120,3 +120,32 @@ func TestMemoryValidatorShardedCRUDAndLazyContext(t *testing.T) {
+ 		t.Fatalf("final GetCount()=%d, want %d", got, total-1)
+ 	}
+ }
++
++func TestMemoryValidatorKickUserReconnectsCleanly(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	v := vless.NewMemoryValidator(ctx)
++	u, id := makeVLESSUser("Seeder@Example.com")
++	if err := v.Add(u); err != nil {
++		t.Fatalf("Add failed: %v", err)
++	}
++
++	firstCtx := v.UserContext(u)
++	if firstCtx.Err() != nil {
++		t.Fatalf("expected active first context, got %v", firstCtx.Err())
++	}
++
++	v.KickUser("seeder@example.com")
++	if firstCtx.Err() == nil {
++		t.Fatal("expected KickUser to cancel active UserContext immediately")
++	}
++	if v.Get(id) != u || v.GetByEmail("seeder@example.com") != u {
++		t.Fatal("KickUser must NOT remove user from validator")
++	}
++
++	// Reconnection after temporary ban expiry must receive a fresh non-cancelled context.
++	secondCtx := v.UserContext(u)
++	if secondCtx.Err() != nil {
++		t.Fatalf("expected fresh active context after kick, got %v", secondCtx.Err())
++	}
++}

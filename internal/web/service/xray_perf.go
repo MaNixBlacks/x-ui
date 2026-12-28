@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
@@ -28,6 +29,42 @@ func getBoolSettingOrDefault(db *gorm.DB, key string, fallback bool) bool {
 	}
 }
 
+func getStringSettingOrDefault(db *gorm.DB, key string, fallback string) string {
+	if db == nil {
+		return fallback
+	}
+	raw, err := getStringSetting(db, key)
+	if err != nil {
+		return fallback
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	return trimmed
+}
+
+func getIntSettingOrDefault(db *gorm.DB, key string, fallback, minVal, maxVal int) int {
+	if db == nil {
+		return fallback
+	}
+	raw, err := getStringSetting(db, key)
+	if err != nil {
+		return fallback
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return fallback
+	}
+	if n < minVal {
+		return minVal
+	}
+	if n > maxVal {
+		return maxVal
+	}
+	return n
+}
+
 func applyXrayPerformanceSettings(db *gorm.DB, cfg *xray.Config) {
 	if cfg == nil {
 		return
@@ -35,6 +72,88 @@ func applyXrayPerformanceSettings(db *gorm.DB, cfg *xray.Config) {
 	if getBoolSettingOrDefault(db, "xrayDnsCacheEnable", true) {
 		cfg.DNSConfig = applyDefaultCachedDNS(cfg.DNSConfig)
 		cfg.OutboundConfigs = applyFreedomCachedDNS(cfg.OutboundConfigs)
+	}
+	applyTorrentBlockerSettings(db, cfg)
+}
+
+func isAccessLogEnabledInRaw(logCfg json_util.RawMessage) bool {
+	if len(logCfg) == 0 {
+		return false
+	}
+	var parsed struct {
+		Access string `json:"access"`
+	}
+	if err := json.Unmarshal(logCfg, &parsed); err != nil {
+		return false
+	}
+	access := strings.TrimSpace(parsed.Access)
+	return access != "" && !strings.EqualFold(access, "none")
+}
+
+func isTorrentBlockerActive(mode string, accessLogEnabled bool) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "on":
+		return true
+	case "off":
+		return false
+	default: // "auto"
+		return accessLogEnabled
+	}
+}
+
+func applyTorrentBlockerSettings(db *gorm.DB, cfg *xray.Config) {
+	mode := strings.ToLower(getStringSettingOrDefault(db, "torrentBlockerMode", "auto"))
+	duration := getIntSettingOrDefault(db, "torrentBlockerDuration", 300, 30, 86400)
+	fanout := getBoolSettingOrDefault(db, "torrentBlockerFanoutEnable", false)
+	whitelist := ""
+	if db != nil {
+		if raw, err := getStringSetting(db, "torrentBlockerWhitelist"); err == nil {
+			whitelist = strings.TrimSpace(raw)
+		}
+	}
+
+	active := isTorrentBlockerActive(mode, isAccessLogEnabledInRaw(cfg.LogConfig))
+	enabledVal := "0"
+	if active {
+		enabledVal = "1"
+	}
+	fanoutVal := "0"
+	if fanout {
+		fanoutVal = "1"
+	}
+
+	cfg.ExtraEnv = []string{
+		"XRAY_TORRENT_BLOCKER=" + enabledVal,
+		"XRAY_TORRENT_BLOCKER_DURATION=" + strconv.Itoa(duration),
+		"XRAY_TORRENT_BLOCKER_FANOUT=" + fanoutVal,
+		"XRAY_TORRENT_BLOCKER_WHITELIST=" + whitelist,
+	}
+
+	if active {
+		ensureTorrentSniffingOnInbounds(cfg.InboundConfigs)
+	}
+}
+
+// ensureTorrentSniffingOnInbounds makes sure every user-facing inbound has sniffing
+// enabled when the torrent blocker is active. Inbounds that already have sniffing
+// enabled are left completely untouched; inbounds with sniffing disabled get
+// routeOnly=true + destOverride=["bittorrent"] so normal HTTP/TLS routing is unaffected.
+func ensureTorrentSniffingOnInbounds(inbounds []xray.InboundConfig) {
+	defaultBitTorrentSniff := json_util.RawMessage(`{"enabled":true,"destOverride":["bittorrent"],"routeOnly":true}`)
+	for i := range inbounds {
+		ib := &inbounds[i]
+		if ib.Tag == "api" || ib.TuicRelay {
+			continue
+		}
+		if len(ib.Sniffing) > 0 {
+			var parsed struct {
+				Enabled bool `json:"enabled"`
+			}
+			if json.Unmarshal(ib.Sniffing, &parsed) == nil && parsed.Enabled {
+				continue
+			}
+		}
+		ib.Sniffing = defaultBitTorrentSniff
 	}
 }
 

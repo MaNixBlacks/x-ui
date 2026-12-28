@@ -108,6 +108,7 @@ func allModels() []any {
 		&model.InboundMoveParticipantAction{},
 		&model.InboundMovePeer{},
 		&model.MasterRouting{},
+		&model.TorrentBlock{},
 	}
 }
 

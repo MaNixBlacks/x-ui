@@ -127,6 +127,22 @@ type InboundClientIps struct {
 	Ips         string `json:"ips" form:"ips"`
 }
 
+// TorrentBlock records an automatic temporary BitTorrent ban triggered by Xray-core.
+// Bans themselves live strictly in Xray's sharded in-memory map with wall-clock expiry
+// so a panel crash, restart, or DB outage can never leave a user permanently disabled.
+type TorrentBlock struct {
+	Id             int    `json:"id" gorm:"primaryKey;autoIncrement"`
+	Email          string `json:"email" gorm:"index:idx_torrent_blocks_email;not null"`
+	SourceIP       string `json:"sourceIp" gorm:"column:source_ip"`
+	Target         string `json:"target"`
+	Protocol       string `json:"protocol"`
+	Reason         string `json:"reason"`
+	BlockedAt      int64  `json:"blockedAt" gorm:"index:idx_torrent_blocks_blocked_at;not null"`
+	UnblockAt      int64  `json:"unblockAt" gorm:"not null"`
+	DurationSec    int64  `json:"durationSec" gorm:"not null"`
+	UnblockedEarly bool   `json:"unblockedEarly" gorm:"default:false"`
+}
+
 // MarshalJSON emits the Ips column as a real JSON array instead of an escaped
 // JSON-text string. Empty or unparseable storage renders as null so API
 // consumers don't have to special-case the legacy double-encoded shape.

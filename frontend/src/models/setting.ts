@@ -4,6 +4,7 @@ import type {
   SubHostSortMode,
   InboundListOrder,
   NetworkTrafficMode,
+  TorrentBlockerMode,
   WechatMode,
 } from '@/schemas/setting';
 
@@ -25,6 +26,10 @@ export class AllSetting {
   ipLimitAllowlist = '';
   clientIpTrackingEnable = false;
   xrayDnsCacheEnable = true;
+  torrentBlockerMode: TorrentBlockerMode = 'auto';
+  torrentBlockerDuration = 300;
+  torrentBlockerFanoutEnable = false;
+  torrentBlockerWhitelist = '';
   panelOutbound = '';
   networkTrafficMode: NetworkTrafficMode = 'legacy';
   networkTrafficInterface = '';

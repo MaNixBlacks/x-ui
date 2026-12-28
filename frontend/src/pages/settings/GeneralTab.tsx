@@ -12,7 +12,7 @@ import {
 import { selectTagRender } from '@/components/form';
 import type { AllSetting } from '@/models/setting';
 import { isOutboundProtocol } from '@/schemas/primitives';
-import type { InboundListOrder } from '@/schemas/setting';
+import type { InboundListOrder, TorrentBlockerMode } from '@/schemas/setting';
 import { HttpUtil, LanguageManager } from '@/utils';
 import { onNumber } from '@/utils/onNumber';
 import { DefaultSettingTag, SettingListItem } from '@/components/ui';
@@ -390,6 +390,82 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
                   onChange={(v) => updateSetting({ xrayDnsCacheEnable: v })}
                 />
               </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.torrentBlockerMode')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="torrentBlockerMode"
+                    value={allSetting.torrentBlockerMode}
+                  />
+                }
+                description={t('pages.settings.torrentBlockerModeDesc')}
+              >
+                <Select
+                  style={{ width: '100%' }}
+                  value={allSetting.torrentBlockerMode || 'auto'}
+                  onChange={(v) => updateSetting({ torrentBlockerMode: v as TorrentBlockerMode })}
+                  options={[
+                    { value: 'auto', label: t('pages.settings.torrentBlockerModeAuto') },
+                    { value: 'on', label: t('pages.settings.torrentBlockerModeOn') },
+                    { value: 'off', label: t('pages.settings.torrentBlockerModeOff') },
+                  ]}
+                />
+              </SettingListItem>
+
+              {allSetting.torrentBlockerMode !== 'off' && (
+                <>
+                  <SettingListItem
+                    paddings="small"
+                    title={t('pages.settings.torrentBlockerDuration')}
+                    badge={
+                      <DefaultSettingTag
+                        settingKey="torrentBlockerDuration"
+                        value={allSetting.torrentBlockerDuration}
+                      />
+                    }
+                    description={t('pages.settings.torrentBlockerDurationDesc')}
+                  >
+                    <InputNumber
+                      value={allSetting.torrentBlockerDuration}
+                      min={30}
+                      max={86400}
+                      style={{ width: '100%' }}
+                      onChange={onNumber((v) => updateSetting({ torrentBlockerDuration: v }))}
+                    />
+                  </SettingListItem>
+
+                  <SettingListItem
+                    paddings="small"
+                    title={t('pages.settings.torrentBlockerFanoutEnable')}
+                    badge={
+                      <DefaultSettingTag
+                        settingKey="torrentBlockerFanoutEnable"
+                        value={allSetting.torrentBlockerFanoutEnable}
+                      />
+                    }
+                    description={t('pages.settings.torrentBlockerFanoutEnableDesc')}
+                  >
+                    <Switch
+                      checked={allSetting.torrentBlockerFanoutEnable}
+                      onChange={(v) => updateSetting({ torrentBlockerFanoutEnable: v })}
+                    />
+                  </SettingListItem>
+
+                  <SettingListItem
+                    paddings="small"
+                    title={t('pages.settings.torrentBlockerWhitelist')}
+                    description={t('pages.settings.torrentBlockerWhitelistDesc')}
+                  >
+                    <Input
+                      value={allSetting.torrentBlockerWhitelist}
+                      placeholder="admin@example.com,vip_user"
+                      onChange={(e) => updateSetting({ torrentBlockerWhitelist: e.target.value })}
+                    />
+                  </SettingListItem>
+                </>
+              )}
 
               <SettingListItem
                 paddings="small"

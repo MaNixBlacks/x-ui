@@ -11,16 +11,27 @@ import (
 // buildXrayChildEnv prepares the environment for the managed xray child process
 // with RAM-aware Go GC defaults (GOGC + GOMEMLIMIT) to avoid frequent mark-sweep
 // storms over 100k-200k live client structs while staying memory-safe on small VPSs.
-// Explicit XRAY_GOGC / XRAY_GOMEMLIMIT overrides always win.
-func buildXrayChildEnv() []string {
+// Explicit XRAY_GOGC / XRAY_GOMEMLIMIT overrides always win. Any extra KEY=VALUE
+// pairs override inherited entries of the same key.
+func buildXrayChildEnv(extra ...string) []string {
+	overrideKeys := make(map[string]struct{}, len(extra))
+	for _, kv := range extra {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+			overrideKeys[k] = struct{}{}
+		}
+	}
+
 	env := os.Environ()
 	var inheritedMemLimit string
 	var explicitXrayGOGC, explicitXrayMemLimit string
-	out := make([]string, 0, len(env)+2)
+	out := make([]string, 0, len(env)+len(extra)+2)
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
 			out = append(out, kv)
+			continue
+		}
+		if _, overridden := overrideKeys[k]; overridden {
 			continue
 		}
 		switch k {
@@ -52,6 +63,11 @@ func buildXrayChildEnv() []string {
 	}
 	if memLimit != "" {
 		out = append(out, "GOMEMLIMIT="+memLimit)
+	}
+	for _, kv := range extra {
+		if strings.Contains(kv, "=") {
+			out = append(out, kv)
+		}
 	}
 	return out
 }

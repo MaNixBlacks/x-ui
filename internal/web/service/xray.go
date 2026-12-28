@@ -2126,6 +2126,73 @@ func (s *XrayService) GetOnlineUsersWithProcess() ([]xray.OnlineUser, bool, *xra
 	return users, true, process, nil
 }
 
+// GetTorrentBlocksFromXray fetches the live torrent-blocker state and recent
+// automatic ban events from the running Xray process via StatsService.
+func (s *XrayService) GetTorrentBlocksFromXray(limit int) (*xray.TorrentBlockSnapshot, bool, error) {
+	process := currentXrayProcess()
+	if process == nil || !process.IsRunning() {
+		return nil, false, nil
+	}
+	if xrayState.isOwnershipUnverified() {
+		return nil, false, xray.ErrSocketOwnershipUnavailable
+	}
+	api, err := serviceReadAPIForProcess(process.GetAPIPort(), process)
+	if err != nil {
+		return nil, false, err
+	}
+	snap, err := api.GetTorrentBlocks(limit)
+	if status.Code(err) == codes.Unavailable {
+		evictServiceReadAPI(api)
+	}
+	if currentXrayProcess() != process || process.Retired() || !process.IsRunning() {
+		return nil, false, errors.New("Xray process changed during torrent blocks query")
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return snap, true, nil
+}
+
+// UnblockTorrentUserInXray immediately lifts an active temporary BitTorrent ban in Xray.
+func (s *XrayService) UnblockTorrentUserInXray(email string) (bool, error) {
+	process := currentXrayProcess()
+	if process == nil || !process.IsRunning() {
+		return false, nil
+	}
+	if xrayState.isOwnershipUnverified() {
+		return false, xray.ErrSocketOwnershipUnavailable
+	}
+	api, err := serviceReadAPIForProcess(process.GetAPIPort(), process)
+	if err != nil {
+		return false, err
+	}
+	removed, err := api.UnblockTorrentUser(email)
+	if status.Code(err) == codes.Unavailable {
+		evictServiceReadAPI(api)
+	}
+	return removed, err
+}
+
+// ClearTorrentBlocksInXray clears Xray's in-memory torrent block history ring buffer.
+func (s *XrayService) ClearTorrentBlocksInXray() error {
+	process := currentXrayProcess()
+	if process == nil || !process.IsRunning() {
+		return nil
+	}
+	if xrayState.isOwnershipUnverified() {
+		return xray.ErrSocketOwnershipUnavailable
+	}
+	api, err := serviceReadAPIForProcess(process.GetAPIPort(), process)
+	if err != nil {
+		return err
+	}
+	err = api.ClearTorrentBlocks()
+	if status.Code(err) == codes.Unavailable {
+		evictServiceReadAPI(api)
+	}
+	return err
+}
+
 // BalancerStatus is the live view of one balancer for the panel UI. Running
 // is false when the balancer isn't present in the running core (e.g. xray is
 // stopped or the balancer hasn't been saved/applied yet).

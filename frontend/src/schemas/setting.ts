@@ -7,6 +7,9 @@ const absolutePath = z.string().regex(/^\//, 'pages.settings.validation.pathLead
 export const NetworkTrafficModeSchema = z.enum(['legacy', 'auto', 'manual']);
 export type NetworkTrafficMode = z.infer<typeof NetworkTrafficModeSchema>;
 
+export const TorrentBlockerModeSchema = z.enum(['auto', 'on', 'off']);
+export type TorrentBlockerMode = z.infer<typeof TorrentBlockerModeSchema>;
+
 export const SubProfileModeSchema = z.enum(['none', 'builtin', 'custom']);
 export type SubProfileMode = z.infer<typeof SubProfileModeSchema>;
 
@@ -37,6 +40,10 @@ export const AllSettingFieldsSchema = z
     ipLimitAllowlist: z.string().optional(),
     clientIpTrackingEnable: z.boolean().optional(),
     xrayDnsCacheEnable: z.boolean().optional(),
+    torrentBlockerMode: TorrentBlockerModeSchema.optional(),
+    torrentBlockerDuration: z.number().int().min(30).max(86400).optional(),
+    torrentBlockerFanoutEnable: z.boolean().optional(),
+    torrentBlockerWhitelist: z.string().optional(),
     panelOutbound: z.string().optional(),
     networkTrafficMode: NetworkTrafficModeSchema.optional(),
     networkTrafficInterface: z.string().max(255).optional(),

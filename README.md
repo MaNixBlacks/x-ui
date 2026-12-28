@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.13
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.14
 ```
 
 ### После установки
@@ -59,6 +59,20 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-28 20:25 (UTC+3)` — Релиз [`v3.13.0.14`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.14) — Встроенная автоблокировка торрентов (BitTorrent) в Xray-core + журнал, JSON API и UI
+- **Xray-core (патч `16-xray-core-torrent-blocker-and-sniffers.patch`):**
+  - **5 строгих zero-false-positive детекторов BitTorrent** (на базе `Jolymmiles/Xray-core`): BitTorrent TCP handshake (BEP 3), HTTP-трекеры (`info_hash` + `peer_id` / `/scrape`, BEP 3/48), Mainline DHT KRPC (BEP 5), UDP-трекеры (`0x41727101980`, BEP 15), усиленный uTP (BEP 29 `ST_SYN` с фильтрами TURN/DNS + `ST_DATA` handshake) и LSD (BEP 14).
+  - **Гарантия отсутствия зависших блокировок (`common/torrentblocker`):** 64-шардовый in-memory бан-лист `email → blockedUntilUnix` прямо внутри Xray-core (2 атомарных чтения в нормальном трафике, без мутации `clients.enable` в PostgreSQL). При срабатывании немедленно разрывает все активные TCP/UDP/gRPC/Vision сессии пользователя через `MemoryValidator.KickUser(email)` и гарантированно снимает блокировку по таймеру (по умолчанию **5 минут / 300с**) даже при сбое/рестарте панели или БД.
+  - **Пороги срабатывания:** 1 совпадение для 100%-сигнатур (`bittorrent-tcp`, `bittorrent-http-tracker`, `bittorrent-dht`, `bittorrent-udp-tracker`, `bittorrent-utp-handshake`, `bittorrent-lsd`), 2 совпадения за 30с для `bittorrent-utp` (`ST_SYN`, с немедленным дропом первого пакета) + отдельный опциональный детектор шифрованного P2P-веера (MSE/PE fanout, выкл. по умолчанию).
+  - **Встроенный RPC без новых портов и парсинга access.log:** передача снимка блокировок и досрочная разблокировка через существующий loopback `StatsService` gRPC.
+- **X-UI бэкенд, JSON API и интерфейс:**
+  - **Режим работы `torrentBlockerMode` (`Настройки → Общие`):** `auto` (по умолчанию — включается только на серверах с включённым `log.access`), `on` (всегда включена) или `off` (выключена); настройка длительности (`30–86400с`, по умолчанию `300с`), тумблер MSE/PE-веера и белый список email. При активности автоматически гарантирует `sniffing` на пользовательских входящих (без изменения настроек уже включённого sniffing).
+  - **Журнал в PostgreSQL (`torrent_blocks`, автоподчистка до 500 записей) и JSON API (последние 50 записей по умолчанию):**
+    - `GET` / `POST /panel/api/server/torrentBlocks?limit=50&filter=...` (доступен для `admin`, `monitor` и `node-sync` токенов).
+    - `POST /panel/api/server/torrentBlocks/unblock` (`{"email":"..."}`) — досрочная разблокировка.
+    - `POST /panel/api/server/torrentBlocks/clear` — очистка журнала.
+  - **Главная страница X-UI:** новая кнопка **«Торрент-блокировки»** рядом с «Логи доступа» с модальным окном (статус модуля, обратный отсчёт активных блокировок, фильтр, автообновление 5с, ручная разблокировка, очистка и выгрузка JSON).
 
 ### `2026-12-28 16:40 (UTC+3)` — Релиз [`v3.13.0.13`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.13) — Фикс накопления TCP-сокетов/RAM/CPU на VLESS gRPC + таймаут хендшейка REALITY
 - **Xray-core gRPC сервер (патч `15-xray-core-grpc-server-keepalive-and-readbuf.patch`):**

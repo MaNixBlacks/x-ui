@@ -1925,6 +1925,119 @@ func IsUnimplementedErr(err error) bool {
 	return status.Code(err) == codes.Unimplemented
 }
 
+// TorrentBlockEvent mirrors one automatic temporary ban event reported by our patched Xray-core.
+type TorrentBlockEvent struct {
+	ID          uint64 `json:"id"`
+	Email       string `json:"email"`
+	SourceIP    string `json:"sourceIp"`
+	Target      string `json:"target"`
+	Protocol    string `json:"protocol"`
+	Reason      string `json:"reason"`
+	BlockedAt   int64  `json:"blockedAt"`
+	UnblockAt   int64  `json:"unblockAt"`
+	DurationSec int64  `json:"durationSec"`
+	Active      bool   `json:"active"`
+}
+
+// TorrentBlockSnapshot is the live state returned by our patched Xray-core's StatsService RPC.
+type TorrentBlockSnapshot struct {
+	Enabled       bool                `json:"enabled"`
+	DurationSec   int64               `json:"durationSec"`
+	FanoutEnabled bool                `json:"fanoutEnabled"`
+	ActiveCount   int64               `json:"activeCount"`
+	Events        []TorrentBlockEvent `json:"events"`
+}
+
+// GetTorrentBlocks queries the running Xray core for recent automatic BitTorrent bans
+// over the existing loopback StatsService channel (zero extra ports/protobufs).
+// Returns (nil, nil) gracefully when connected to an older unpatched Xray binary.
+func (x *XrayAPI) GetTorrentBlocks(limit int) (*TorrentBlockSnapshot, error) {
+	if x.grpcClient == nil {
+		return nil, common.NewError("xray api is not initialized")
+	}
+	if x.StatsServiceClient == nil {
+		return nil, common.NewError("xray StatsServiceClient is not initialized")
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := (*x.StatsServiceClient).QueryStats(ctx, &statsService.QueryStatsRequest{
+		Pattern: fmt.Sprintf("torrent_blocker>>>list:%d", limit),
+		Reset_:  false,
+	})
+	if err != nil {
+		return nil, x.wrapDialErr(err)
+	}
+	stats := resp.GetStat()
+	if len(stats) == 0 || stats[0] == nil || strings.TrimSpace(stats[0].GetName()) == "" {
+		return nil, nil
+	}
+	var snap TorrentBlockSnapshot
+	if err := json.Unmarshal([]byte(stats[0].GetName()), &snap); err != nil {
+		return nil, fmt.Errorf("decode torrent blocker snapshot: %w", err)
+	}
+	if snap.Events == nil {
+		snap.Events = []TorrentBlockEvent{}
+	}
+	return &snap, nil
+}
+
+// UnblockTorrentUser immediately lifts an active temporary BitTorrent ban in Xray-core.
+func (x *XrayAPI) UnblockTorrentUser(email string) (bool, error) {
+	if x.grpcClient == nil {
+		return false, common.NewError("xray api is not initialized")
+	}
+	if x.StatsServiceClient == nil {
+		return false, common.NewError("xray StatsServiceClient is not initialized")
+	}
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return false, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := (*x.StatsServiceClient).GetStats(ctx, &statsService.GetStatsRequest{
+		Name:   "torrent_blocker>>>unblock>>>" + email,
+		Reset_: false,
+	})
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return false, nil
+		}
+		return false, x.wrapDialErr(err)
+	}
+	return resp.GetStat().GetValue() > 0, nil
+}
+
+// ClearTorrentBlocks clears Xray-core's in-memory torrent block history ring buffer
+// (active bans continue expiring normally).
+func (x *XrayAPI) ClearTorrentBlocks() error {
+	if x.grpcClient == nil {
+		return common.NewError("xray api is not initialized")
+	}
+	if x.StatsServiceClient == nil {
+		return common.NewError("xray StatsServiceClient is not initialized")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := (*x.StatsServiceClient).QueryStats(ctx, &statsService.QueryStatsRequest{
+		Pattern: "torrent_blocker>>>clear",
+		Reset_:  false,
+	})
+	return x.wrapDialErr(err)
+}
+
 // processTraffic aggregates a traffic stat using regex-style match tuples (kept for test compatibility).
 func processTraffic(matches []string, value int64, trafficMap map[string]*Traffic) {
 	if len(matches) < 4 {

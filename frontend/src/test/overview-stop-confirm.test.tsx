@@ -31,6 +31,7 @@ function renderBar(
       onRestartXray={onRestartXray}
       onOpenLogs={noop}
       onOpenXrayLogs={noop}
+      onOpenTorrentBlocks={noop}
       onOpenAmneziaWGLogs={noop}
       onOpenConfig={noop}
       onOpenBackup={noop}
