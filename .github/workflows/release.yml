@@ -82,7 +82,11 @@ jobs:
             16-xray-core-torrent-blocker-and-sniffers.patch \
             17-xray-core-grpc-zero-copy-codec-and-windows.patch \
             18-xray-core-vision-uplink-splice.patch \
-            19-xray-core-default-tfo-and-pgo-sigusr2.patch; do
+            19-xray-core-default-tfo-and-pgo-sigusr2.patch \
+            20-xray-core-timeout-reader-and-zerocopy-sniff.patch \
+            21-xray-core-router-decision-cache.patch \
+            22-xray-core-vless-outbound-preconnect-and-reality-reflect.patch \
+            23-xray-core-long-uptime-stats-keepalive-dns-cap.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -93,7 +97,8 @@ jobs:
           if [ "${{ matrix.platform }}" = "amd64" ]; then
             (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run 'TestLoopbackTemplateCacheAndFallback|TestLoopbackHandshakeTimeoutOnStalledClient|TestRemoteDomainTemplateCacheSingleflightAndStaleRefresh' .)
             CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/bittorrent/... ./common/protocol/quic/... ./common/torrentblocker/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/grpc/... ./transport/internet/stat/... ./transport/internet/tls/...
-            CGO_ENABLED=0 go test -run 'TestDefaultInboundTFOAppliedAndRespectsDisable' ./transport/internet
+            CGO_ENABLED=0 go test -run 'TestDefaultInboundTFOAppliedAndRespectsDisable|TestDefaultInboundTCPKeepAliveAndDisable' ./transport/internet
+            CGO_ENABLED=0 go test -run 'TestCacheControllerSoftCapEvictsExpiredFirstThenBoundsSize' ./app/dns
             CGO_ENABLED=0 go test -run 'TestIPMatcher' -skip 'TestIPMatcher4CN|TestIPMatcher6RU' ./common/geodata
             CGO_ENABLED=0 go test -skip 'TestChinaSites' ./app/router/...
           fi

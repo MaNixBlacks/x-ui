@@ -1,0 +1,534 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index d27cbd7..fee25a6 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -94,6 +94,8 @@ type cachedReader struct {
+ 	cache    buf.MultiBuffer
+ }
+ 
++const sniffMaxViewSize = 32767
++
+ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+ 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
+ 	if err != nil {
+@@ -114,6 +116,44 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+ 	return nil
+ }
+ 
++// CacheView reads from the underlying reader into the cache and returns a
++// read-only byte slice of up to sniffMaxViewSize bytes. When only a single
++// buffer is cached (the common case for TLS ClientHello / HTTP / QUIC Initial),
++// it returns that buffer's bytes directly without allocating or copying a
++// 32 KiB scratch buffer. Only when multiple buffers must be stitched together
++// is *scratch lazily allocated.
++func (r *cachedReader) CacheView(scratch **buf.Buffer, deadline time.Duration) ([]byte, error) {
++	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
++	if err != nil {
++		return nil, err
++	}
++	r.Lock()
++	defer r.Unlock()
++	if !mb.IsEmpty() {
++		r.cache, _ = buf.MergeMulti(r.cache, mb)
++	}
++	if r.cache == nil || r.cache.IsEmpty() {
++		return nil, nil
++	}
++	r.hasCache.Store(true)
++	if len(r.cache) == 1 {
++		view := r.cache[0].Bytes()
++		if len(view) > sniffMaxViewSize {
++			view = view[:sniffMaxViewSize]
++		}
++		return view, nil
++	}
++	if *scratch == nil {
++		*scratch = buf.NewWithSize(sniffMaxViewSize)
++	}
++	b := *scratch
++	b.Clear()
++	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
++	n := r.cache.Copy(rawBytes)
++	b.Resize(0, int32(n))
++	return b.Bytes(), nil
++}
++
+ func (r *cachedReader) holdsMoreThan(payload []byte) bool {
+ 	r.Lock()
+ 	defer r.Unlock()
+@@ -462,9 +502,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ }
+ 
+ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
+-	payload := buf.NewWithSize(32767)
+-	defer payload.Release()
+-
+ 	sniffer := NewSniffer(d.fdns)
+ 
+ 	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
+@@ -473,6 +510,13 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
+ 		return metaresult, metadataErr
+ 	}
+ 
++	var payload *buf.Buffer
++	defer func() {
++		if payload != nil {
++			payload.Release()
++		}
++	}()
++
+ 	contentResult, contentErr := func() (SniffResult, error) {
+ 		cacheDeadline := 200 * time.Millisecond
+ 		totalAttempt := 0
+@@ -482,22 +526,22 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
+ 				return nil, ctx.Err()
+ 			default:
+ 				cachingStartingTimeStamp := time.Now()
+-				err := cReader.Cache(payload, cacheDeadline)
++				view, err := cReader.CacheView(&payload, cacheDeadline)
+ 				if err != nil {
+ 					return nil, err
+ 				}
+ 				cachingTimeElapsed := time.Since(cachingStartingTimeStamp)
+ 				cacheDeadline -= cachingTimeElapsed
+ 
+-				if !payload.IsEmpty() {
+-					result, err := sniffer.Sniff(ctx, payload.Bytes(), network)
++				if len(view) > 0 {
++					result, err := sniffer.Sniff(ctx, view, network)
+ 					switch err {
+ 					case common.ErrNoClue: // No Clue: protocol not matches, and sniffer cannot determine whether there will be a match or not
+ 						totalAttempt++
+ 					case protocol.ErrProtoNeedMoreData: // Protocol Need More Data: protocol matches, but need more data to complete sniffing
+ 						// in this case, do not add totalAttempt(allow to read until timeout)
+ 						// unless the sniffer has already seen the full 32 KiB view.
+-						if cReader.holdsMoreThan(payload.Bytes()) {
++						if cReader.holdsMoreThan(view) {
+ 							return nil, errSniffingPastView
+ 						}
+ 					default:
+diff --git a/app/dispatcher/sniff_zerocopy_test.go b/app/dispatcher/sniff_zerocopy_test.go
+new file mode 100644
+index 0000000..fd0e18d
+--- /dev/null
++++ b/app/dispatcher/sniff_zerocopy_test.go
+@@ -0,0 +1,127 @@
++package dispatcher
++
++import (
++	"bytes"
++	"context"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol/quic"
++)
++
++type sliceTimeoutReader struct {
++	chunks [][]byte
++	idx    int
++}
++
++func (r *sliceTimeoutReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	return r.ReadMultiBufferTimeout(0)
++}
++
++func (r *sliceTimeoutReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
++	if r.idx >= len(r.chunks) {
++		return nil, buf.ErrReadTimeout
++	}
++	b := buf.New()
++	_, _ = b.Write(r.chunks[r.idx])
++	r.idx++
++	return buf.MultiBuffer{b}, nil
++}
++
++func TestCachedReaderZeroCopySingleAndMultiChunk(t *testing.T) {
++	t.Run("single_chunk_no_scratch_alloc", func(t *testing.T) {
++		req := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
++		cr := &cachedReader{reader: &sliceTimeoutReader{chunks: [][]byte{req}}}
++		var scratch *buf.Buffer
++		defer func() {
++			if scratch != nil {
++				scratch.Release()
++			}
++		}()
++
++		view, err := cr.CacheView(&scratch, 50*time.Millisecond)
++		if err != nil {
++			t.Fatalf("CacheView failed: %v", err)
++		}
++		if scratch != nil {
++			t.Fatalf("expected nil scratch buffer for single-buffer cache view")
++		}
++		if !bytes.Equal(view, req) {
++			t.Fatalf("view mismatch: got %q, want %q", view, req)
++		}
++
++		// Verify Sniffer works on the zero-copy view and cached data remains intact.
++		res, err := NewSniffer(nil).Sniff(context.Background(), view, net.Network_TCP)
++		if err != nil {
++			t.Fatalf("Sniff failed: %v", err)
++		}
++		if res.Domain() != "example.com" {
++			t.Fatalf("domain = %q, want example.com", res.Domain())
++		}
++
++		mb, err := cr.ReadMultiBuffer()
++		if err != nil {
++			t.Fatalf("ReadMultiBuffer failed: %v", err)
++		}
++		defer buf.ReleaseMulti(mb)
++		if !bytes.Equal(mb[0].Bytes(), req) {
++			t.Fatalf("cached bytes mutated: got %q, want %q", mb[0].Bytes(), req)
++		}
++	})
++
++	t.Run("multi_chunk_allocates_scratch", func(t *testing.T) {
++		p1 := []byte("GET / HTTP/1.1\r\n")
++		p2 := []byte("Host: split.example.com\r\n\r\n")
++		cr := &cachedReader{reader: &sliceTimeoutReader{chunks: [][]byte{p1, p2}}}
++		var scratch *buf.Buffer
++		defer func() {
++			if scratch != nil {
++				scratch.Release()
++			}
++		}()
++
++		if _, err := cr.CacheView(&scratch, 50*time.Millisecond); err != nil {
++			t.Fatalf("first CacheView failed: %v", err)
++		}
++		if scratch != nil {
++			t.Fatalf("scratch should still be nil after first chunk")
++		}
++		view, err := cr.CacheView(&scratch, 50*time.Millisecond)
++		if err != nil {
++			t.Fatalf("second CacheView failed: %v", err)
++		}
++		if scratch == nil {
++			t.Fatalf("expected scratch buffer to be allocated for multi-chunk view")
++		}
++		want := append(append([]byte{}, p1...), p2...)
++		if !bytes.Equal(view, want) {
++			t.Fatalf("stitched view mismatch: got %q, want %q", view, want)
++		}
++	})
++}
++
++func TestSniffQUICDoesNotMutateInput(t *testing.T) {
++	// Synthesize a valid QUIC v1 long-header initial-looking datagram long enough
++	// to pass fast-reject and enter header protection unmasking.
++	raw := make([]byte, 128)
++	raw[0] = 0xc3 // Long header, Initial
++	raw[1], raw[2], raw[3], raw[4] = 0x00, 0x00, 0x00, 0x01 // QUIC v1
++	raw[5] = 8                                              // DCID len
++	for i := 6; i < 14; i++ {
++		raw[i] = byte(i)
++	}
++	raw[14] = 0  // SCID len
++	raw[15] = 0  // token len
++	raw[16] = 64 // packet len (varint)
++	for i := 17; i < len(raw); i++ {
++		raw[i] = byte(i ^ 0x5a)
++	}
++	orig := append([]byte(nil), raw...)
++
++	_, _ = quic.SniffQUIC(raw)
++	if !bytes.Equal(raw, orig) {
++		t.Fatalf("SniffQUIC mutated input slice in place")
++	}
++}
+diff --git a/app/dispatcher/sniffer.go b/app/dispatcher/sniffer.go
+index 29e03bf..fb6d212 100644
+--- a/app/dispatcher/sniffer.go
++++ b/app/dispatcher/sniffer.go
+@@ -94,6 +94,17 @@ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network)
+ }
+ 
+ func (s *Sniffer) SniffMetadata(c context.Context) (SniffResult, error) {
++	hasMetadata := false
++	for _, si := range s.sniffer {
++		if si.metadataSniffer {
++			hasMetadata = true
++			break
++		}
++	}
++	if !hasMetadata {
++		return nil, errUnknownContent
++	}
++
+ 	var pendingSniffer []protocolSnifferWithMetadata
+ 	for _, si := range s.sniffer {
+ 		s := si.protocolSniffer
+diff --git a/common/buf/io.go b/common/buf/io.go
+index ddc6be0..17f4b11 100644
+--- a/common/buf/io.go
++++ b/common/buf/io.go
+@@ -5,6 +5,7 @@ import (
+ 	"io"
+ 	"net"
+ 	"os"
++	"sync"
+ 	"syscall"
+ 	"time"
+ 
+@@ -13,6 +14,23 @@ import (
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+ )
+ 
++var timeoutTimerPool = sync.Pool{
++	New: func() any {
++		t := time.NewTimer(time.Hour)
++		if !t.Stop() {
++			select {
++			case <-t.C:
++			default:
++			}
++		}
++		return t
++	},
++}
++
++type bufferedBytesChecker interface {
++	HasBufferedBytes() bool
++}
++
+ // Reader extends io.Reader with MultiBuffer.
+ type Reader interface {
+ 	// ReadMultiBuffer reads content from underlying reader, and put it into a MultiBuffer.
+@@ -40,39 +58,70 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
+ 	if r.done != nil {
+ 		<-r.done
+ 		r.done = nil
++		mb, err := r.mb, r.err
++		r.mb, r.err = nil, nil
+ 		if r.Counter != nil {
+-			r.Counter.Add(int64(r.mb.Len()))
++			r.Counter.Add(int64(mb.Len()))
+ 		}
+-		return r.mb, r.err
++		return mb, err
+ 	}
+-	r.mb, r.err = r.Reader.ReadMultiBuffer()
++	mb, err := r.Reader.ReadMultiBuffer()
+ 	if r.Counter != nil {
+-		r.Counter.Add(int64(r.mb.Len()))
++		r.Counter.Add(int64(mb.Len()))
+ 	}
+-	return r.mb, r.err
++	return mb, err
+ }
+ 
+ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (MultiBuffer, error) {
+ 	if r.done == nil {
++		if bc, ok := r.Reader.(bufferedBytesChecker); ok && bc.HasBufferedBytes() {
++			mb, err := r.Reader.ReadMultiBuffer()
++			if r.Counter != nil {
++				r.Counter.Add(int64(mb.Len()))
++			}
++			return mb, err
++		}
+ 		r.done = make(chan struct{})
+ 		go func() {
+ 			r.mb, r.err = r.Reader.ReadMultiBuffer()
+ 			close(r.done)
+ 		}()
+ 	}
+-	timeout := make(chan struct{})
+-	go func() {
+-		time.Sleep(duration)
+-		close(timeout)
++	if duration <= 0 {
++		select {
++		case <-r.done:
++			r.done = nil
++			mb, err := r.mb, r.err
++			r.mb, r.err = nil, nil
++			if r.Counter != nil {
++				r.Counter.Add(int64(mb.Len()))
++			}
++			return mb, err
++		default:
++			return nil, ErrReadTimeout
++		}
++	}
++	timer := timeoutTimerPool.Get().(*time.Timer)
++	timer.Reset(duration)
++	defer func() {
++		if !timer.Stop() {
++			select {
++			case <-timer.C:
++			default:
++			}
++		}
++		timeoutTimerPool.Put(timer)
+ 	}()
+ 	select {
+ 	case <-r.done:
+ 		r.done = nil
++		mb, err := r.mb, r.err
++		r.mb, r.err = nil, nil
+ 		if r.Counter != nil {
+-			r.Counter.Add(int64(r.mb.Len()))
++			r.Counter.Add(int64(mb.Len()))
+ 		}
+-		return r.mb, r.err
+-	case <-timeout:
++		return mb, err
++	case <-timer.C:
+ 		return nil, ErrReadTimeout
+ 	}
+ }
+diff --git a/common/buf/reader.go b/common/buf/reader.go
+index 33d362d..5b48b7c 100644
+--- a/common/buf/reader.go
++++ b/common/buf/reader.go
+@@ -50,6 +50,12 @@ func (r *BufferedReader) BufferedBytes() int32 {
+ 	return r.Buffer.Len()
+ }
+ 
++// HasBufferedBytes reports whether the reader has unread bytes cached locally
++// and can satisfy ReadMultiBuffer without blocking on the underlying reader.
++func (r *BufferedReader) HasBufferedBytes() bool {
++	return !r.Buffer.IsEmpty()
++}
++
+ // ReadByte implements io.ByteReader.
+ func (r *BufferedReader) ReadByte() (byte, error) {
+ 	var b [1]byte
+diff --git a/common/buf/timeout_wrapper_test.go b/common/buf/timeout_wrapper_test.go
+new file mode 100644
+index 0000000..d534a3a
+--- /dev/null
++++ b/common/buf/timeout_wrapper_test.go
+@@ -0,0 +1,88 @@
++package buf_test
++
++import (
++	"runtime"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++type stubCounter struct {
++	v atomic.Int64
++}
++
++func (c *stubCounter) Value() int64     { return c.v.Load() }
++func (c *stubCounter) Set(v int64) int64 { return c.v.Swap(v) }
++func (c *stubCounter) Add(v int64) int64 { return c.v.Add(v) }
++
++type blockingReader struct {
++	ch chan buf.MultiBuffer
++}
++
++func (r *blockingReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	mb := <-r.ch
++	return mb, nil
++}
++
++func TestTimeoutWrapperReaderBufferedFastPathZeroGoroutines(t *testing.T) {
++	b := buf.New()
++	_, _ = b.Write([]byte("hello-buffered"))
++	br := &buf.BufferedReader{
++		Reader: &blockingReader{ch: make(chan buf.MultiBuffer)},
++		Buffer: buf.MultiBuffer{b},
++	}
++	counter := &stubCounter{}
++	twr := &buf.TimeoutWrapperReader{Reader: br, Counter: counter}
++
++	before := runtime.NumGoroutine()
++	mb, err := twr.ReadMultiBufferTimeout(200 * time.Millisecond)
++	after := runtime.NumGoroutine()
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	defer buf.ReleaseMulti(mb)
++
++	if string(mb[0].Bytes()) != "hello-buffered" {
++		t.Fatalf("unexpected payload: %q", string(mb[0].Bytes()))
++	}
++	if counter.Value() != int64(len("hello-buffered")) {
++		t.Fatalf("counter = %d, want %d", counter.Value(), len("hello-buffered"))
++	}
++	if twr.HasPendingAsyncRead() {
++		t.Fatalf("fast-path should not leave a pending async read")
++	}
++	if after > before {
++		t.Fatalf("fast-path spawned goroutines: before=%d after=%d", before, after)
++	}
++}
++
++func TestTimeoutWrapperReaderSlowPathTimeoutAndResume(t *testing.T) {
++	ch := make(chan buf.MultiBuffer, 1)
++	twr := &buf.TimeoutWrapperReader{Reader: &blockingReader{ch: ch}}
++
++	if _, err := twr.ReadMultiBufferTimeout(20 * time.Millisecond); err != buf.ErrReadTimeout {
++		t.Fatalf("got err=%v, want ErrReadTimeout", err)
++	}
++	if !twr.HasPendingAsyncRead() {
++		t.Fatalf("expected pending async read after timeout")
++	}
++
++	b := buf.New()
++	_, _ = b.Write([]byte("delayed-data"))
++	ch <- buf.MultiBuffer{b}
++
++	mb, err := twr.ReadMultiBuffer()
++	if err != nil {
++		t.Fatalf("unexpected error resuming async read: %v", err)
++	}
++	defer buf.ReleaseMulti(mb)
++
++	if string(mb[0].Bytes()) != "delayed-data" {
++		t.Fatalf("unexpected payload: %q", string(mb[0].Bytes()))
++	}
++	if twr.HasPendingAsyncRead() {
++		t.Fatalf("pending async read should be cleared after resume")
++	}
++}
+diff --git a/common/protocol/quic/sniff.go b/common/protocol/quic/sniff.go
+index 5f9507d..68ec923 100644
+--- a/common/protocol/quic/sniff.go
++++ b/common/protocol/quic/sniff.go
+@@ -82,6 +82,15 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
+ 		return nil, errNotQUIC
+ 	}
+ 
++	// Copy the QUIC datagram before in-place header unmasking and AEAD decryption
++	// so callers can safely pass a zero-copy view of cached ingress buffers.
++	workBuf := buf.NewWithSize(int32(len(b)))
++	defer workBuf.Release()
++	if _, err := workBuf.Write(b); err != nil {
++		return nil, errNotQUIC
++	}
++	b = workBuf.Bytes()
++
+ 	// Crypto data separated across packets
+ 	cryptoLen := int32(0)
+ 	cryptoDataBuf := buf.NewWithSize(32767)
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index 295222c..8830ba2 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -189,6 +189,15 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
+ 	}
+ }
+ 
++// HasBufferedBytes reports whether the wrapped reader already has unread bytes
++// buffered locally so ReadMultiBuffer can return synchronously without I/O wait.
++func (w *VisionReader) HasBufferedBytes() bool {
++	if br, ok := w.Reader.(interface{ HasBufferedBytes() bool }); ok {
++		return br.HasBufferedBytes()
++	}
++	return false
++}
++
+ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 	buffer, err := w.Reader.ReadMultiBuffer()
+ 	if buffer.IsEmpty() {

@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.16
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.17
 ```
 
 ### После установки
@@ -59,6 +59,22 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-30 00:15 (UTC+3)` — Релиз [`v3.13.0.17`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.17) — Боевой Go PGO, zero-goroutine sniffing, кэш роутера, pre-connect VLESS и защита для многомесячного аптайма
+- **Go Profile-Guided Optimization (`xray-patches/default.pgo`):**
+  - В сборку `Xray 26.12.22+singbox` вшит объединённый боевой CPU-профиль (`default.pgo`, 120с реального трафика с нагруженных 4-ядерных TCP-нод) — компилятор Go автоматически инлайнит и девиртуализует горячие пути I/O, криптографии и XUDP/Vision (`-pgo=default.pgo` в CI).
+- **Zero-goroutine `TimeoutWrapperReader` + zero-copy sniffing (патч `20-xray-core-timeout-reader-and-zerocopy-sniff.patch`):**
+  - `TimeoutWrapperReader.ReadMultiBufferTimeout` больше не запускает 2 горутины, 2 канала и неубиваемый `time.Sleep(200ms)` на каждом новом VLESS-подключении: при уже вычитанных байтах (`BufferedReader` / `VisionReader`) чтение идёт синхронно без единой горутины, а на медленном пути используется `sync.Pool` таймеров с `defer Stop()`.
+  - `DefaultDispatcher.sniff` / `cachedReader.CacheView` сниффят одиночный первый буфер напрямую (zero-copy) без аллокации и `memcpy` 32 КБ на каждое соединение (а `SniffQUIC` работает с локальной пул-копией только для QUIC Initial и не портит входной буфер).
+- **64-шардовый кэш решений роутера (патч `21-xray-core-router-decision-cache.patch`):**
+  - Автоматический потокобезопасный кэш (64 шарда × 256 записей = до 16 384 записей) по `(inboundTag, network, protocol, targetPort, domain/targetIP)` с атомарной инвалидацией при `ReloadRules`/`RemoveRule` и 60с TTL для `IpOnDemand`/`IpIfNonMatch`. Кэширует индекс правила, поэтому `Balancer` (`roundrobin`/`leastping`/`leastload`) и `Observatory` продолжают работать вживую на каждом запросе.
+- **Адаптивный pre-connect пул VLESS outbound + кэш `reflect` в REALITY (патч `22-xray-core-vless-outbound-preconnect-and-reality-reflect.patch`):**
+  - В `reality.UConn.VerifyPeerCertificate` смещение `peerCertificates` вычисляется 1 раз через `sync.Once` вместо `reflect.FieldByName` на каждом исходящем хендшейке.
+  - Для каскадных raw TCP+REALITY/TLS `vless`-аутбаундов добавлен адаптивный on-demand пул заранее прогретых соединений (0 сокетов и 0 горутин на простаивающих аутбаундах — одиночные пробы Observatory не триггерят прогрев; плавно масштабируется 2→4→8 при активном трафике; мгновенная неблокирующая проверка живости `POLLRDHUP` + `MSG_PEEK` на Linux и автооткат при коротком handshake-таймауте удалённого узла; отключается через `XRAY_VLESS_PRECONN_DISABLE=1`).
+- **Защита многомесячного аптайма без перезапусков Xray и без обрыва долгих ИИ-сессий (патч `23-xray-core-long-uptime-stats-keepalive-dns-cap.patch`):**
+  - `RemoveUser` в VLESS inbound сразу выгружает из `stats.Instance` осиротевшие счётчики (`uplink`/`downlink`), `onlineMap` и `userCache` удалённого пользователя.
+  - На входящих TCP-листенерах по умолчанию включён мягкий ОС-уровня TCP KeepAlive (`Idle: 120s`, `Interval: 30s`, `Count: 5` → зависшие мобильные/NAT полуоткрытые сокеты умирают за ~4.5 мин вместо 24 ч; долгие тихие ИИ-запросы не обрываются — стек ОС отвечает на keepalive сам даже при 0 байт трафика приложения; отключается через отрицательные `tcpKeepAlive*` или `XRAY_DEFAULT_KEEPALIVE_DISABLE=1`).
+  - Добавлен мягкий потолок DNS-кэша Xray (`100 000` записей с вытеснением сначала протухших записей до 80 000) для защиты ОЗУ при долгом аптайме.
 
 ### `2026-12-29 23:05 (UTC+3)` — Релиз [`v3.13.0.16`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.16) — Глобальная оптимизация CPU и пинга в Xray-core / REALITY + Linux TCP тюнинг и Go PGO
 - **REALITY (обновлён патч `03-reality-loopback-template-cache-and-buffer-pool.patch`):**

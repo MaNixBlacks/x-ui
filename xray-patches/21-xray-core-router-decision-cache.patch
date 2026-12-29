@@ -1,0 +1,575 @@
+diff --git a/app/router/config.go b/app/router/config.go
+index 8b466b6..c479b91 100644
+--- a/app/router/config.go
++++ b/app/router/config.go
+@@ -17,6 +17,7 @@ type Rule struct {
+ 	Balancer  *Balancer
+ 	Condition Condition
+ 	Webhook   *WebhookNotifier
++	cacheable bool
+ }
+ 
+ func (r *Rule) GetTag() (string, error) {
+@@ -31,6 +32,22 @@ func (r *Rule) Apply(ctx routing.Context) bool {
+ 	return r.Condition.Apply(ctx)
+ }
+ 
++// isCacheable reports whether this rule's condition depends solely on the
++// fields captured in routeCacheKey (inboundTag, network, protocol, targetPort,
++// targetDomain, targetIP). Rules using per-user, source/local IP or port,
++// vlessRoute, HTTP attributes, process name, or local OS bypass the cache.
++func (rr *RoutingRule) isCacheable() bool {
++	return len(rr.LocalOs) == 0 &&
++		rr.SourcePortList == nil &&
++		rr.LocalPortList == nil &&
++		rr.VlessRouteList == nil &&
++		len(rr.UserEmail) == 0 &&
++		len(rr.Attributes) == 0 &&
++		len(rr.SourceIp) == 0 &&
++		len(rr.LocalIp) == 0 &&
++		len(rr.Process) == 0
++}
++
+ func (rr *RoutingRule) BuildCondition() (Condition, error) {
+ 	conds := NewConditionChan()
+ 
+diff --git a/app/router/route_cache.go b/app/router/route_cache.go
+new file mode 100644
+index 0000000..7937dc4
+--- /dev/null
++++ b/app/router/route_cache.go
+@@ -0,0 +1,205 @@
++package router
++
++import (
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/app/routing"
++	"github.com/xtls/xray-core/common/net"
++)
++
++const (
++	routeCacheShardCount  = 64
++	routeCacheMaxPerShard = 256
++	routeCacheDynamicTTL  = 60 * time.Second
++	routeCacheMaxDomain   = 253
++)
++
++type routeCacheKey struct {
++	inboundTag  string
++	protocol    string
++	domain      string
++	targetIP    [16]byte
++	targetIPLen uint8
++	network     net.Network
++	targetPort  net.Port
++	skipDNS     bool
++}
++
++type routeCacheEntry struct {
++	ruleIndex  int32 // -1 means common.ErrNoClue
++	expireNano int64 // 0 means no TTL (valid until rule reload)
++}
++
++type routeCacheShard struct {
++	mu      sync.RWMutex
++	entries map[routeCacheKey]routeCacheEntry
++	_       [24]byte // avoid false sharing across cores
++}
++
++type routeDecisionCache struct {
++	shards [routeCacheShardCount]routeCacheShard
++}
++
++type ruleSnapshot struct {
++	rules []*Rule
++	cache *routeDecisionCache
++}
++
++func newRouteDecisionCache() *routeDecisionCache {
++	return &routeDecisionCache{}
++}
++
++func buildRouteCacheKey(ctx routing.Context) (routeCacheKey, bool) {
++	var domain string
++	if lc, ok := ctx.(targetDomainLowerGetter); ok {
++		domain = lc.GetTargetDomainLower()
++	} else if raw := ctx.GetTargetDomain(); len(raw) > 0 {
++		domain = toLowerASCIIFast(raw)
++	}
++	if len(domain) > routeCacheMaxDomain {
++		return routeCacheKey{}, false
++	}
++
++	key := routeCacheKey{
++		inboundTag: ctx.GetInboundTag(),
++		protocol:   ctx.GetProtocol(),
++		domain:     domain,
++		network:    ctx.GetNetwork(),
++		targetPort: ctx.GetTargetPort(),
++		skipDNS:    ctx.GetSkipDNSResolve(),
++	}
++
++	ips := ctx.GetTargetIPs()
++	switch len(ips) {
++	case 0:
++	case 1:
++		if ip4 := ips[0].To4(); ip4 != nil {
++			copy(key.targetIP[:4], ip4)
++			key.targetIPLen = 4
++		} else if len(ips[0]) == 16 {
++			copy(key.targetIP[:], ips[0])
++			key.targetIPLen = 16
++		} else {
++			return routeCacheKey{}, false
++		}
++	default:
++		return routeCacheKey{}, false
++	}
++
++	return key, true
++}
++
++func hashRouteCacheKey(k routeCacheKey) uint32 {
++	const (
++		offset32 = 2166136261
++		prime32  = 16777619
++	)
++	h := uint32(offset32)
++	for i := 0; i < len(k.domain); i++ {
++		h ^= uint32(k.domain[i])
++		h *= prime32
++	}
++	for i := 0; i < int(k.targetIPLen); i++ {
++		h ^= uint32(k.targetIP[i])
++		h *= prime32
++	}
++	h ^= uint32(k.targetPort)
++	h *= prime32
++	h ^= uint32(k.network)
++	h *= prime32
++	for i := 0; i < len(k.inboundTag); i++ {
++		h ^= uint32(k.inboundTag[i])
++		h *= prime32
++	}
++	for i := 0; i < len(k.protocol); i++ {
++		h ^= uint32(k.protocol[i])
++		h *= prime32
++	}
++	if k.skipDNS {
++		h ^= 1
++		h *= prime32
++	}
++	return h
++}
++
++func (c *routeDecisionCache) get(key routeCacheKey) (int, bool) {
++	s := &c.shards[hashRouteCacheKey(key)&(routeCacheShardCount-1)]
++	s.mu.RLock()
++	entry, ok := s.entries[key]
++	s.mu.RUnlock()
++	if !ok {
++		return 0, false
++	}
++	if entry.expireNano != 0 && time.Now().UnixNano() > entry.expireNano {
++		s.mu.Lock()
++		if cur, exists := s.entries[key]; exists && cur.expireNano != 0 && time.Now().UnixNano() > cur.expireNano {
++			delete(s.entries, key)
++		}
++		s.mu.Unlock()
++		return 0, false
++	}
++	return int(entry.ruleIndex), true
++}
++
++func (c *routeDecisionCache) put(key routeCacheKey, ruleIndex int, ttl time.Duration) {
++	var expireNano int64
++	if ttl > 0 {
++		expireNano = time.Now().Add(ttl).UnixNano()
++	}
++	s := &c.shards[hashRouteCacheKey(key)&(routeCacheShardCount-1)]
++	s.mu.Lock()
++	if s.entries == nil {
++		s.entries = make(map[routeCacheKey]routeCacheEntry, 32)
++	} else if len(s.entries) >= routeCacheMaxPerShard {
++		if _, exists := s.entries[key]; !exists {
++			if ttl > 0 {
++				now := time.Now().UnixNano()
++				for k, v := range s.entries {
++					if v.expireNano != 0 && now > v.expireNano {
++						delete(s.entries, k)
++					}
++				}
++			}
++			if len(s.entries) >= routeCacheMaxPerShard {
++				clear(s.entries)
++			}
++		}
++	}
++	s.entries[key] = routeCacheEntry{
++		ruleIndex:  int32(ruleIndex),
++		expireNano: expireNano,
++	}
++	s.mu.Unlock()
++}
++
++func (c *routeDecisionCache) len() int {
++	total := 0
++	for i := range c.shards {
++		s := &c.shards[i]
++		s.mu.RLock()
++		total += len(s.entries)
++		s.mu.RUnlock()
++	}
++	return total
++}
++
++func buildRuleSnapshot(rules []*Rule) *ruleSnapshot {
++	var cache *routeDecisionCache
++	if len(rules) > 0 {
++		allCacheable := true
++		for _, rule := range rules {
++			if !rule.cacheable {
++				allCacheable = false
++				break
++			}
++		}
++		if allCacheable {
++			cache = newRouteDecisionCache()
++		}
++	}
++	return &ruleSnapshot{
++		rules: rules,
++		cache: cache,
++	}
++}
+diff --git a/app/router/route_cache_test.go b/app/router/route_cache_test.go
+new file mode 100644
+index 0000000..8c454cd
+--- /dev/null
++++ b/app/router/route_cache_test.go
+@@ -0,0 +1,153 @@
++package router
++
++import (
++	"context"
++	"fmt"
++	"testing"
++
++	"github.com/xtls/xray-core/app/outbound"
++	routing_session "github.com/xtls/xray-core/app/router/session"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++)
++
++type stubOutboundSelector struct {
++	outbound.Manager
++	tags []string
++}
++
++func (s *stubOutboundSelector) Select([]string) []string {
++	return s.tags
++}
++
++func TestRouterDecisionCacheHitMissReloadAndBalancer(t *testing.T) {
++	cfg := &Config{
++		DomainStrategy: Config_AsIs,
++		BalancingRule: []*BalancingRule{
++			{
++				Tag:              "rr",
++				OutboundSelector: []string{"node-"},
++				Strategy:         "roundrobin",
++			},
++		},
++		Rule: []*RoutingRule{
++			{
++				RuleTag: "rule-ru",
++				TargetTag: &RoutingRule_BalancingTag{
++					BalancingTag: "rr",
++				},
++				Domain: []*geodata.DomainRule{
++					{Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{Type: geodata.Domain_Domain, Value: "yandex.ru"}}},
++				},
++			},
++			{
++				RuleTag:   "rule-block",
++				TargetTag: &RoutingRule_Tag{Tag: "blocked"},
++				Domain: []*geodata.DomainRule{
++					{Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{Type: geodata.Domain_Substr, Value: "ads.example"}}},
++				},
++			},
++		},
++	}
++
++	r := new(Router)
++	ohm := &stubOutboundSelector{tags: []string{"node-1", "node-2"}}
++	common.Must(r.Init(context.Background(), cfg, nil, ohm, nil))
++
++	snap := r.rules.Load()
++	if snap.cache == nil {
++		t.Fatalf("expected decision cache to be enabled for cacheable rules")
++	}
++
++	mkCtx := func(domain string) context.Context {
++		return session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++			Target: net.TCPDestination(net.DomainAddress(domain), 443),
++		}})
++	}
++
++	// Cache hit must still invoke round-robin balancer live on every PickRoute!
++	r1, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("api.yandex.ru")))
++	common.Must(err)
++	r2, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("API.YANDEX.RU")))
++	common.Must(err)
++	if r1.GetOutboundTag() == r2.GetOutboundTag() {
++		t.Fatalf("balancer did not rotate across cached route hits: %q vs %q", r1.GetOutboundTag(), r2.GetOutboundTag())
++	}
++	if snap.cache.len() != 1 {
++		t.Fatalf("expected 1 normalized cache entry for case-insensitive domain, got %d", snap.cache.len())
++	}
++
++	// No-match result should also be cached as -1.
++	if _, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("unmatched.example.org"))); err != common.ErrNoClue {
++		t.Fatalf("got err=%v, want ErrNoClue", err)
++	}
++	if snap.cache.len() != 2 {
++		t.Fatalf("expected 2 cache entries after no-match, got %d", snap.cache.len())
++	}
++
++	// RemoveRule must invalidate the cache atomically.
++	common.Must(r.RemoveRule("rule-block"))
++	snapAfter := r.rules.Load()
++	if snapAfter.cache == nil || snapAfter.cache.len() != 0 {
++		t.Fatalf("expected fresh empty cache after RemoveRule")
++	}
++	if _, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("ads.example"))); err != common.ErrNoClue {
++		t.Fatalf("expected ErrNoClue after removing rule-block, got %v", err)
++	}
++}
++
++func TestRouterDecisionCacheDisabledForUserRules(t *testing.T) {
++	cfg := &Config{
++		Rule: []*RoutingRule{
++			{
++				TargetTag: &RoutingRule_Tag{Tag: "vip"},
++				UserEmail: []string{"alice@example.com"},
++			},
++		},
++	}
++
++	r := new(Router)
++	common.Must(r.Init(context.Background(), cfg, nil, nil, nil))
++	if r.rules.Load().cache != nil {
++		t.Fatalf("decision cache must be disabled when any rule depends on UserEmail")
++	}
++
++	ctxAlice := session.ContextWithInbound(
++		session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++			Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
++		}}),
++		&session.Inbound{User: &protocol.MemoryUser{Email: "alice@example.com"}},
++	)
++	ctxBob := session.ContextWithInbound(
++		session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++			Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
++		}}),
++		&session.Inbound{User: &protocol.MemoryUser{Email: "bob@example.com"}},
++	)
++
++	route, err := r.PickRoute(routing_session.AsRoutingContext(ctxAlice))
++	common.Must(err)
++	if route.GetOutboundTag() != "vip" {
++		t.Fatalf("alice tag = %q, want vip", route.GetOutboundTag())
++	}
++	if _, err := r.PickRoute(routing_session.AsRoutingContext(ctxBob)); err != common.ErrNoClue {
++		t.Fatalf("bob err = %v, want ErrNoClue", err)
++	}
++}
++
++func TestRouterDecisionCacheBoundedSize(t *testing.T) {
++	c := newRouteDecisionCache()
++	for i := 0; i < routeCacheShardCount*routeCacheMaxPerShard*3; i++ {
++		c.put(routeCacheKey{
++			domain:     fmt.Sprintf("host-%d.example.com", i),
++			network:    net.Network_TCP,
++			targetPort: 443,
++		}, 0, 0)
++	}
++	if n := c.len(); n > routeCacheShardCount*routeCacheMaxPerShard {
++		t.Fatalf("cache exceeded bound: got %d, max %d", n, routeCacheShardCount*routeCacheMaxPerShard)
++	}
++}
+diff --git a/app/router/router.go b/app/router/router.go
+index a7b9e56..aa44d60 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -5,6 +5,7 @@ import (
+ 	"maps"
+ 	"sync"
+ 	"sync/atomic"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/app/dns/types"
+ 	"github.com/xtls/xray-core/app/observatory"
+@@ -18,7 +19,7 @@ import (
+ // Router selects an outbound handler for a request. Its zero value disables routing rules.
+ type Router struct {
+ 	domainStrategy Config_DomainStrategy
+-	rules          atomic.Pointer[[]*Rule]
++	rules          atomic.Pointer[ruleSnapshot]
+ 	script         *scriptEngine
+ 	balancers      atomic.Pointer[map[string]*Balancer]
+ 	dns            dns.Client
+@@ -53,7 +54,7 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
+ 		r.script = script
+ 	}
+ 
+-	r.rules.Store(new([]*Rule))
++	r.rules.Store(&ruleSnapshot{})
+ 	r.balancers.Store(&map[string]*Balancer{})
+ 	return r.ReloadRules(config, false)
+ }
+@@ -102,7 +103,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+ 
+-	oldRules := *r.rules.Load()
++	oldRules := r.rules.Load().rules
+ 	oldBalancers := *r.balancers.Load()
+ 
+ 	var newRules []*Rule
+@@ -136,6 +137,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 			Condition: cond,
+ 			Tag:       rule.GetTag(),
+ 			RuleTag:   rule.GetRuleTag(),
++			cacheable: rule.isCacheable(),
+ 		}
+ 		if rr.RuleTag != "" && existTags[rr.RuleTag] {
+ 			return errors.New("duplicate ruleTag ", rr.RuleTag)
+@@ -159,7 +161,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 	}
+ 
+ 	r.balancers.Store(&newBalancers)
+-	r.rules.Store(&newRules)
++	r.rules.Store(buildRuleSnapshot(newRules))
+ 	if !shouldAppend {
+ 		closeWebhooks(oldRules)
+ 	}
+@@ -177,7 +179,7 @@ func (r *Router) RemoveRule(tag string) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+ 
+-	oldRules := *r.rules.Load()
++	oldRules := r.rules.Load().rules
+ 	newRules := make([]*Rule, 0, len(oldRules))
+ 	var removed []*Rule
+ 	for _, rule := range oldRules {
+@@ -187,16 +189,17 @@ func (r *Router) RemoveRule(tag string) error {
+ 			removed = append(removed, rule)
+ 		}
+ 	}
+-	r.rules.Store(&newRules)
++	r.rules.Store(buildRuleSnapshot(newRules))
+ 	closeWebhooks(removed)
+ 	return nil
+ }
+ 
+ func (r *Router) ListRule() []routing.Route {
+-	if r.rules.Load() == nil {
++	snap := r.rules.Load()
++	if snap == nil {
+ 		return nil
+ 	}
+-	rules := *r.rules.Load()
++	rules := snap.rules
+ 	ruleList := make([]routing.Route, 0, len(rules))
+ 	for _, rule := range rules {
+ 		ruleList = append(ruleList, &Route{
+@@ -213,31 +216,68 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
+ 	// this prevents cycle resolving dead loop
+ 	skipDNSResolve := ctx.GetSkipDNSResolve()
+ 
++	snap := r.rules.Load()
++	rules := snap.rules
++	cache := snap.cache
++
++	var (
++		cacheKey routeCacheKey
++		canCache bool
++	)
++	if cache != nil {
++		cacheKey, canCache = buildRouteCacheKey(ctx)
++		if canCache {
++			if ruleIdx, hit := cache.get(cacheKey); hit {
++				if ruleIdx < 0 {
++					return nil, ctx, common.ErrNoClue
++				}
++				if ruleIdx < len(rules) {
++					return rules[ruleIdx], ctx, nil
++				}
++			}
++		}
++	}
++
++	var cacheTTL time.Duration
+ 	if r.domainStrategy == Config_IpOnDemand && !skipDNSResolve {
+ 		ctx = contextWithDNSClient(r.ctx, ctx, r.dns)
++		if len(cacheKey.domain) > 0 {
++			cacheTTL = routeCacheDynamicTTL
++		}
+ 	}
+ 
+-	rules := *r.rules.Load()
+-
+-	for _, rule := range rules {
++	for idx, rule := range rules {
+ 		if rule.Apply(ctx) {
++			if canCache {
++				cache.put(cacheKey, idx, cacheTTL)
++			}
+ 			return rule, ctx, nil
+ 		}
+ 	}
+ 
+ 	if r.domainStrategy != Config_IpIfNonMatch || len(ctx.GetTargetDomain()) == 0 || skipDNSResolve {
++		if canCache {
++			cache.put(cacheKey, -1, cacheTTL)
++		}
+ 		return nil, ctx, common.ErrNoClue
+ 	}
+ 
+ 	ctx = contextWithDNSClient(r.ctx, ctx, r.dns)
++	cacheTTL = routeCacheDynamicTTL
+ 
+ 	// Try applying rules again if we have IPs.
+-	for _, rule := range rules {
++	for idx, rule := range rules {
+ 		if rule.Apply(ctx) {
++			if canCache {
++				cache.put(cacheKey, idx, cacheTTL)
++			}
+ 			return rule, ctx, nil
+ 		}
+ 	}
+ 
++	if canCache {
++		cache.put(cacheKey, -1, cacheTTL)
++	}
+ 	return nil, ctx, common.ErrNoClue
+ }
+ 
+@@ -267,8 +307,8 @@ func (r *Router) Close() error {
+ 	}
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+-	if rules := r.rules.Load(); rules != nil {
+-		closeWebhooks(*rules)
++	if snap := r.rules.Load(); snap != nil {
++		closeWebhooks(snap.rules)
+ 	}
+ 	return nil
+ }
