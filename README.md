@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.17
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.18
 ```
 
 ### После установки
@@ -59,6 +59,16 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-30 02:25 (UTC+3)` — Релиз [`v3.13.0.18`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.18) — Глубокая CPU-оптимизация XUDP/QUIC, Linux `recvmmsg`/`sendmmsg`, `AES-128-GCM` на AES-NI и буферизация чтения REALITY
+- **Коалесинг XUDP и `SequentialWriter` (патч `24-xray-core-xudp-and-sequential-writer-coalescing.patch`):**
+  - В `proxy/vless/multiplex` (`encodeBatch` / `carrier.controlLoop`) метаданные фрейма и тело UDP-пакета упаковываются подряд в общий 8 КБ буфер (до 8 фреймов за ход и до 14 КБ по готовым сессиям за 1 физическую запись), а в `common/buf.SequentialWriter.WriteMultiBuffer` мелкие буферы потоковых писателей (`reality.Conn`/`tls.Conn`, без затрагивания `net.PacketConn`) склеиваются до 16 КБ (ровно 1 TLS 1.3 record). Убирает раздельные TLS-рекорды и `syscall.write` для 12-байтовых заголовков XUDP, снижая число `write(2)` и AEAD-шифрований на XUDP/QUIC в **2–8 раз** без задержек.
+- **Linux UDP `recvmmsg` / `sendmmsg` + zero-alloc `freedom` UDP (патч `25-xray-core-freedom-udp-mmsg-batching.patch`):**
+  - `PacketReader` переведён на zero-alloc `ReadFromUDPAddrPort` (0 аллокаций `*net.UDPAddr`) + адаптивный Linux `recvmmsg(2)` (до 8 UDP-пакетов за 1 syscall при активном потоке QUIC/видео с нулевым расходом буферов на простаивающих сокетах) и кэш вердикта `matchRule` по последнему peer `IP:port`.
+  - `PacketWriter` использует zero-alloc `WriteToUDPAddrPort` + Linux `sendmmsg(2)` при пачках (поддержка и IPv4, и dual-stack `[::]` сокетов) и одноэлементный кэш `ResolvedUDPAddr` / `matchRule`.
+- **REALITY приоритет `AES-128-GCM` на AES-NI + буферизованное чтение (патч `03b-reality-aesgcm-preference-and-read-buffering.patch`):**
+  - На CPU с аппаратным `AES-GCM` (`AES-NI` / ARMv8 `AES+PMULL`) REALITY автоматически выбирает `TLS_AES_128_GCM_SHA256` вместо `TLS_CHACHA20_POLY1305_SHA256`, если сам клиент предложил `0x1301` в `ClientHello` (длины `ServerHello` и всех TLS-записей идентичны байт-в-байт; отключается через `XRAY_REALITY_KEEP_CHACHA=1`).
+  - В `REALITY/conn.go` (`readFromUntil`) `maxIdleInputCap` увеличен до 2 КБ (обычные XUDP/QUIC-записи читаются за 1 `read(2)` без переброса через `rawInputPool`), а для крупных gRPC/потоковых записей пул-буфер вычитывает упреждающе до 32 КБ за 1 `read(2)` и сразу возвращается в `rawInputPool` при простое (полная совместимость с Vision `rawInput` `splice`).
 
 ### `2026-12-30 00:15 (UTC+3)` — Релиз [`v3.13.0.17`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.17) — Боевой Go PGO, zero-goroutine sniffing, кэш роутера, pre-connect VLESS и защита для многомесячного аптайма
 - **Go Profile-Guided Optimization (`xray-patches/default.pgo`):**

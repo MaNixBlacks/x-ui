@@ -64,6 +64,8 @@ jobs:
           git -C "$WORK/REALITY" apply "$PATCH_DIR/02-reality-remove-servername-ack-padding-fix.patch"
           git -C "$WORK/REALITY" apply --check "$PATCH_DIR/03-reality-loopback-template-cache-and-buffer-pool.patch"
           git -C "$WORK/REALITY" apply "$PATCH_DIR/03-reality-loopback-template-cache-and-buffer-pool.patch"
+          git -C "$WORK/REALITY" apply --check "$PATCH_DIR/03b-reality-aesgcm-preference-and-read-buffering.patch"
+          git -C "$WORK/REALITY" apply "$PATCH_DIR/03b-reality-aesgcm-preference-and-read-buffering.patch"
 
           git clone --depth 1 --branch v26.12.22 https://github.com/XTLS/Xray-core.git "$WORK/Xray-core"
           for p in \
@@ -86,7 +88,9 @@ jobs:
             20-xray-core-timeout-reader-and-zerocopy-sniff.patch \
             21-xray-core-router-decision-cache.patch \
             22-xray-core-vless-outbound-preconnect-and-reality-reflect.patch \
-            23-xray-core-long-uptime-stats-keepalive-dns-cap.patch; do
+            23-xray-core-long-uptime-stats-keepalive-dns-cap.patch \
+            24-xray-core-xudp-and-sequential-writer-coalescing.patch \
+            25-xray-core-freedom-udp-mmsg-batching.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -95,7 +99,7 @@ jobs:
           cd "$WORK/Xray-core"
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
-            (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run 'TestLoopbackTemplateCacheAndFallback|TestLoopbackHandshakeTimeoutOnStalledClient|TestRemoteDomainTemplateCacheSingleflightAndStaleRefresh' .)
+            (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run 'TestLoopbackTemplateCacheAndFallback|TestLoopbackHandshakeTimeoutOnStalledClient|TestRemoteDomainTemplateCacheSingleflightAndStaleRefresh|TestMaybePreferAES128GCM|TestReadFromUntilSingleSyscallFor1500BAnd32KReadAhead' .)
             CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/bittorrent/... ./common/protocol/quic/... ./common/torrentblocker/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/grpc/... ./transport/internet/stat/... ./transport/internet/tls/...
             CGO_ENABLED=0 go test -run 'TestDefaultInboundTFOAppliedAndRespectsDisable|TestDefaultInboundTCPKeepAliveAndDisable' ./transport/internet
             CGO_ENABLED=0 go test -run 'TestCacheControllerSoftCapEvictsExpiredFirstThenBoundsSize' ./app/dns

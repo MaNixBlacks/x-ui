@@ -1,0 +1,393 @@
+diff --git a/common/buf/sequential_coalesce_test.go b/common/buf/sequential_coalesce_test.go
+new file mode 100644
+index 0000000..a0d2435
+--- /dev/null
++++ b/common/buf/sequential_coalesce_test.go
+@@ -0,0 +1,100 @@
++package buf_test
++
++import (
++	"bytes"
++	stdnet "net"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++type recordingStreamWriter struct {
++	writes [][]byte
++}
++
++func (w *recordingStreamWriter) Write(p []byte) (int, error) {
++	w.writes = append(w.writes, append([]byte(nil), p...))
++	return len(p), nil
++}
++
++type recordingPacketConn struct {
++	recordingStreamWriter
++}
++
++func (recordingPacketConn) ReadFrom([]byte) (int, stdnet.Addr, error)  { return 0, nil, nil }
++func (recordingPacketConn) WriteTo([]byte, stdnet.Addr) (int, error)   { return 0, nil }
++func (recordingPacketConn) Close() error                               { return nil }
++func (recordingPacketConn) LocalAddr() stdnet.Addr                     { return nil }
++func (recordingPacketConn) SetDeadline(time.Time) error                { return nil }
++func (recordingPacketConn) SetReadDeadline(time.Time) error            { return nil }
++func (recordingPacketConn) SetWriteDeadline(time.Time) error           { return nil }
++
++func TestSequentialWriterCoalescesStreamAndPreservesDatagrams(t *testing.T) {
++	t.Run("stream_coalesces_into_single_write", func(t *testing.T) {
++		rec := &recordingStreamWriter{}
++		sw := &buf.SequentialWriter{Writer: rec}
++
++		var mb buf.MultiBuffer
++		var want []byte
++		for i := 0; i < 6; i++ {
++			b := buf.New()
++			chunk := bytes.Repeat([]byte{byte('a' + i)}, 1200)
++			_, _ = b.Write(chunk)
++			want = append(want, chunk...)
++			mb = append(mb, b)
++		}
++		if err := sw.WriteMultiBuffer(mb); err != nil {
++			t.Fatalf("WriteMultiBuffer: %v", err)
++		}
++		if len(rec.writes) != 1 {
++			t.Fatalf("expected 1 coalesced write for 7200B stream, got %d", len(rec.writes))
++		}
++		if !bytes.Equal(rec.writes[0], want) {
++			t.Fatalf("coalesced payload mismatch")
++		}
++	})
++
++	t.Run("stream_splits_at_16k_boundary", func(t *testing.T) {
++		rec := &recordingStreamWriter{}
++		sw := &buf.SequentialWriter{Writer: rec}
++
++		var mb buf.MultiBuffer
++		var want []byte
++		for i := 0; i < 5; i++ {
++			b := buf.New()
++			chunk := bytes.Repeat([]byte{byte('0' + i)}, 5000)
++			_, _ = b.Write(chunk)
++			want = append(want, chunk...)
++			mb = append(mb, b)
++		}
++		if err := sw.WriteMultiBuffer(mb); err != nil {
++			t.Fatalf("WriteMultiBuffer: %v", err)
++		}
++		if len(rec.writes) != 2 {
++			t.Fatalf("expected 2 writes for 25000B stream (15000 + 10000), got %d", len(rec.writes))
++		}
++		got := append(append([]byte{}, rec.writes[0]...), rec.writes[1]...)
++		if !bytes.Equal(got, want) {
++			t.Fatalf("split stream payload mismatch")
++		}
++	})
++
++	t.Run("packet_conn_preserves_datagram_boundaries", func(t *testing.T) {
++		rec := &recordingPacketConn{}
++		sw := &buf.SequentialWriter{Writer: rec}
++
++		var mb buf.MultiBuffer
++		for i := 0; i < 3; i++ {
++			b := buf.New()
++			_, _ = b.Write([]byte{byte(i), 1, 2, 3})
++			mb = append(mb, b)
++		}
++		if err := sw.WriteMultiBuffer(mb); err != nil {
++			t.Fatalf("WriteMultiBuffer: %v", err)
++		}
++		if len(rec.writes) != 3 {
++			t.Fatalf("PacketConn must preserve datagram boundaries: got %d writes, want 3", len(rec.writes))
++		}
++	})
++}
+diff --git a/common/buf/writer.go b/common/buf/writer.go
+index a603352..5da136e 100644
+--- a/common/buf/writer.go
++++ b/common/buf/writer.go
+@@ -8,6 +8,7 @@ import (
+ 	"github.com/xtls/xray-core/app/stats"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/transport/internet/stat"
+ )
+ 
+ // BufferToBytesWriter is a Writer that writes alloc.Buffer into underlying writer.
+@@ -248,11 +249,99 @@ type SequentialWriter struct {
+ 	io.Writer
+ }
+ 
++const sequentialCoalesceSize = 16 * 1024
++
++var sequentialCoalescePool = sync.Pool{
++	New: func() any {
++		b := make([]byte, sequentialCoalesceSize)
++		return &b
++	},
++}
++
++func isDatagramWriter(w io.Writer) bool {
++	if sc, ok := w.(*stat.CounterConnection); ok {
++		w = sc.Connection
++	}
++	_, ok := w.(net.PacketConn)
++	return ok
++}
++
+ // WriteMultiBuffer implements Writer.
++// For stream writers (e.g. TLS/REALITY connections that do not implement syscall.Conn),
++// multiple small buffers are coalesced up to 16 KiB (one TLS 1.3 record) to cut AEAD
++// encryptions and write(2) syscalls. PacketConn writers preserve datagram boundaries.
+ func (w *SequentialWriter) WriteMultiBuffer(mb MultiBuffer) error {
+-	mb, err := WriteMultiBuffer(w.Writer, mb)
+-	ReleaseMulti(mb)
+-	return err
++	if len(mb) == 0 {
++		return nil
++	}
++	if len(mb) == 1 {
++		b := mb[0]
++		mb[0] = nil
++		var err error
++		if !b.IsEmpty() {
++			err = WriteAllBytes(w.Writer, b.Bytes(), nil)
++		}
++		b.Release()
++		return err
++	}
++	if isDatagramWriter(w.Writer) {
++		mb, err := WriteMultiBuffer(w.Writer, mb)
++		ReleaseMulti(mb)
++		return err
++	}
++
++	scratchPtr := sequentialCoalescePool.Get().(*[]byte)
++	scratch := *scratchPtr
++	n := 0
++	var writeErr error
++
++	for i := range mb {
++		b := mb[i]
++		mb[i] = nil
++		if b == nil {
++			continue
++		}
++		data := b.Bytes()
++		if len(data) == 0 {
++			b.Release()
++			continue
++		}
++		if len(data) >= sequentialCoalesceSize {
++			if n > 0 {
++				writeErr = WriteAllBytes(w.Writer, scratch[:n], nil)
++				n = 0
++				if writeErr != nil {
++					b.Release()
++					ReleaseMulti(mb[i+1:])
++					break
++				}
++			}
++			writeErr = WriteAllBytes(w.Writer, data, nil)
++			b.Release()
++			if writeErr != nil {
++				ReleaseMulti(mb[i+1:])
++				break
++			}
++			continue
++		}
++		if n+len(data) > sequentialCoalesceSize {
++			writeErr = WriteAllBytes(w.Writer, scratch[:n], nil)
++			n = 0
++			if writeErr != nil {
++				b.Release()
++				ReleaseMulti(mb[i+1:])
++				break
++			}
++		}
++		n += copy(scratch[n:], data)
++		b.Release()
++	}
++
++	if writeErr == nil && n > 0 {
++		writeErr = WriteAllBytes(w.Writer, scratch[:n], nil)
++	}
++	sequentialCoalescePool.Put(scratchPtr)
++	return writeErr
+ }
+ 
+ type noOpWriter byte
+diff --git a/proxy/vless/multiplex/carrier.go b/proxy/vless/multiplex/carrier.go
+index bf6c0a7..9069e07 100644
+--- a/proxy/vless/multiplex/carrier.go
++++ b/proxy/vless/multiplex/carrier.go
+@@ -111,6 +111,11 @@ func (c *carrier) unknownEnd(id uint16) {
+ 	}
+ }
+ 
++type readyTurn struct {
++	id uint16
++	s  *Session
++}
++
+ func (c *carrier) controlLoop() {
+ 	c.Lock()
+ 	defer c.Unlock()
+@@ -119,25 +124,41 @@ func (c *carrier) controlLoop() {
+ 			c.control.Wait()
+ 			continue
+ 		}
+-		// Advance the iterator under the lock. Physical sends never hold it.
++		// Snapshot ready entries under lock so no map iterator spans Unlock,
++		// then encode up to ~14 KiB across ready sessions into a single write.
++		var batch [8]readyTurn
++		nReady := 0
+ 		for id, selected := range c.ready {
+-			c.Unlock()
+-			c.writeMutex.Lock()
+-			var frames buf.MultiBuffer
+-			var err error
++			batch[nReady] = readyTurn{id: id, s: selected}
++			nReady++
++			if nReady == len(batch) {
++				break
++			}
++		}
++		c.Unlock()
++		c.writeMutex.Lock()
++		var frames buf.MultiBuffer
++		var err error
++		for i := 0; i < nReady && err == nil; i++ {
++			id, selected := batch[i].id, batch[i].s
+ 			raw, terminal := c.responseTurn(id, selected)
+ 			if terminal {
+-				frames = endFrame(id, selected != nil && selected.endFailed)
++				frames = append(frames, endFrame(id, selected != nil && selected.endFailed)...)
+ 			} else if len(raw) != 0 {
+-				frames, err = selected.encodeBatch(&raw)
++				var encoded buf.MultiBuffer
++				encoded, err = selected.encodeBatch(&raw)
+ 				buf.ReleaseMulti(raw)
++				frames = append(frames, encoded...)
+ 			}
+-			err = c.writeAndUnlock(frames, err)
+-			c.Lock()
+-			if err != nil || c.Closed() {
+-				return
++			if frames.Len() >= 14*1024 {
++				break
+ 			}
+ 		}
++		err = c.writeAndUnlock(frames, err)
++		c.Lock()
++		if err != nil || c.Closed() {
++			return
++		}
+ 	}
+ }
+ 
+diff --git a/proxy/vless/multiplex/writer.go b/proxy/vless/multiplex/writer.go
+index 27b2f63..68f2cd4 100644
+--- a/proxy/vless/multiplex/writer.go
++++ b/proxy/vless/multiplex/writer.go
+@@ -7,16 +7,23 @@ import (
+ 	"github.com/xtls/xray-core/common/serial"
+ )
+ 
+-// encodeBatch moves up to four complete wire frames from raw caller custody.
++const (
++	maxFramesPerBatch = 8
++	maxMetaReserve    = 512
++)
++
++// encodeBatch moves up to eight complete wire frames from raw caller custody,
++// packing frame metadata and payload contiguously into shared 8 KiB buffers
++// when they fit so downstream TLS/REALITY writers issue one record per batch
++// instead of separate writes for every header and datagram.
+ // An offer without buffers contains metadata only.
+ func (s *Session) encodeBatch(mb *buf.MultiBuffer) (frames buf.MultiBuffer, err error) {
+ 	stream := s.target.Network != net.Network_UDP
+ 	if stream && (*mb).IsEmpty() {
+ 		*mb = buf.ReleaseMulti(*mb)
+ 	}
+-	for n := 0; n < 4 && (s.first || len(*mb) != 0); n++ {
+-		frame := buf.NewWithSize(1024)
+-		frames = append(frames, frame)
++	var cur *buf.Buffer
++	for n := 0; n < maxFramesPerBatch && (s.first || len(*mb) != 0); n++ {
+ 		meta := FrameMetadata{
+ 			SessionID: s.ID, Target: s.target, GlobalID: s.globalID,
+ 			Inbound: s.inbound, SessionStatus: SessionStatusKeep,
+@@ -26,6 +33,8 @@ func (s *Session) encodeBatch(mb *buf.MultiBuffer) (frames buf.MultiBuffer, err
+ 			meta.SessionStatus = SessionStatusNew
+ 		}
+ 		if len(*mb) == 0 {
++			frame := buf.NewWithSize(1024)
++			frames = append(frames, frame)
+ 			return frames, meta.WriteTo(frame)
+ 		}
+ 		var chunk buf.MultiBuffer
+@@ -36,15 +45,46 @@ func (s *Session) encodeBatch(mb *buf.MultiBuffer) (frames buf.MultiBuffer, err
+ 			*mb = mb2
+ 			chunk = buf.MultiBuffer{b}
+ 		}
++		meta.Option.Set(OptionData)
++		chunkLen := chunk.Len()
++		need := maxMetaReserve + chunkLen
++		if need <= buf.Size {
++			if cur == nil || cur.Available() < need {
++				cur = buf.New()
++				frames = append(frames, cur)
++			}
++			if len(chunk) == 1 {
++				cur.UDP = chunk[0].UDP
++			}
++			if err := meta.WriteTo(cur); err != nil {
++				cur.UDP = nil
++				buf.ReleaseMulti(chunk)
++				return frames, err
++			}
++			cur.UDP = nil
++			if _, err := serial.WriteUint16(cur, uint16(chunkLen)); err != nil {
++				buf.ReleaseMulti(chunk)
++				return frames, err
++			}
++			for _, cb := range chunk {
++				_, _ = cur.Write(cb.Bytes())
++			}
++			buf.ReleaseMulti(chunk)
++			continue
++		}
++
++		// Large chunk (> buf.Size - maxMetaReserve): keep separate header + payload buffers.
++		cur = nil
++		frame := buf.NewWithSize(1024)
++		frames = append(frames, frame)
+ 		if len(chunk) == 1 {
+ 			frame.UDP = chunk[0].UDP
+ 		}
+ 		frames = append(frames, chunk...)
+-		meta.Option.Set(OptionData)
+ 		if err := meta.WriteTo(frame); err != nil {
+ 			return frames, err
+ 		}
+-		if _, err := serial.WriteUint16(frame, uint16(chunk.Len())); err != nil {
++		if _, err := serial.WriteUint16(frame, uint16(chunkLen)); err != nil {
+ 			return frames, err
+ 		}
+ 	}
+diff --git a/proxy/vless/multiplex/xudp.go b/proxy/vless/multiplex/xudp.go
+index f4da5d7..ece2e8c 100644
+--- a/proxy/vless/multiplex/xudp.go
++++ b/proxy/vless/multiplex/xudp.go
+@@ -239,7 +239,7 @@ func (c *carrier) responseTurn(id uint16, s *Session) (buf.MultiBuffer, bool) {
+ 		delete(c.ready, s.ID)
+ 		return nil, false
+ 	}
+-	n := min(4, len(x.response))
++	n := min(maxFramesPerBatch, len(x.response))
+ 	data := x.response[:n:n]
+ 	x.response = x.response[n:]
+ 	if len(x.response) == 0 {

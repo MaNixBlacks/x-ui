@@ -1,0 +1,240 @@
+diff --git a/aes_and_readbuf_test.go b/aes_and_readbuf_test.go
+new file mode 100644
+index 0000000..2f95d21
+--- /dev/null
++++ b/aes_and_readbuf_test.go
+@@ -0,0 +1,116 @@
++package reality
++
++import (
++	"bytes"
++	"encoding/binary"
++	"io"
++	"testing"
++)
++
++func TestMaybePreferAES128GCM(t *testing.T) {
++	if !hasAESGCMHardwareSupport {
++		t.Skip("CPU lacks AES-GCM hardware support")
++	}
++
++	// Build a minimal valid ServerHello with cipherSuite = TLS_CHACHA20_POLY1305_SHA256.
++	raw := make([]byte, 4+2+32+1+32+2+1)
++	raw[0] = typeServerHello
++	bodyLen := len(raw) - 4
++	raw[1], raw[2], raw[3] = byte(bodyLen>>16), byte(bodyLen>>8), byte(bodyLen)
++	binary.BigEndian.PutUint16(raw[4:6], VersionTLS12)
++	raw[38] = 32 // sessionId length
++	csOff := 4 + 2 + 32 + 1 + 32
++	binary.BigEndian.PutUint16(raw[csOff:csOff+2], TLS_CHACHA20_POLY1305_SHA256)
++
++	var hello serverHelloMsg
++	if !hello.unmarshal(bytes.Clone(raw)) {
++		t.Fatalf("failed to unmarshal synthetic ServerHello")
++	}
++	hs := &serverHandshakeStateTLS13{
++		clientHello: &clientHelloMsg{
++			cipherSuites: []uint16{TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256},
++		},
++		hello: &hello,
++	}
++
++	maybePreferAES128GCM(hs)
++
++	if hs.hello.cipherSuite != TLS_AES_128_GCM_SHA256 {
++		t.Fatalf("cipherSuite = 0x%x, want TLS_AES_128_GCM_SHA256", hs.hello.cipherSuite)
++	}
++	if got := binary.BigEndian.Uint16(hs.hello.original[csOff : csOff+2]); got != TLS_AES_128_GCM_SHA256 {
++		t.Fatalf("wire cipherSuite = 0x%x, want 0x%x", got, TLS_AES_128_GCM_SHA256)
++	}
++	if len(hs.hello.original) != len(raw) {
++		t.Fatalf("ServerHello wire length changed: %d vs %d", len(hs.hello.original), len(raw))
++	}
++
++	// Must NOT upgrade if the client did not offer TLS_AES_128_GCM_SHA256.
++	var hello2 serverHelloMsg
++	if !hello2.unmarshal(bytes.Clone(raw)) {
++		t.Fatalf("unmarshal 2 failed")
++	}
++	hs2 := &serverHandshakeStateTLS13{
++		clientHello: &clientHelloMsg{
++			cipherSuites: []uint16{TLS_CHACHA20_POLY1305_SHA256},
++		},
++		hello: &hello2,
++	}
++	maybePreferAES128GCM(hs2)
++	if hs2.hello.cipherSuite != TLS_CHACHA20_POLY1305_SHA256 {
++		t.Fatalf("upgraded cipherSuite without client support: 0x%x", hs2.hello.cipherSuite)
++	}
++}
++
++type countingReader struct {
++	data  []byte
++	reads int
++}
++
++func (r *countingReader) Read(p []byte) (int, error) {
++	r.reads++
++	if len(r.data) == 0 {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data)
++	r.data = r.data[n:]
++	return n, nil
++}
++
++func TestReadFromUntilSingleSyscallFor1500BAnd32KReadAhead(t *testing.T) {
++	// 1) A 1400-byte TLS record must be fetched in ONE read(2) using smallInput (<=2 KiB).
++	c := &Conn{}
++	rec1 := make([]byte, 1400)
++	cr1 := &countingReader{data: rec1}
++	if err := c.readFromUntil(cr1, recordHeaderLen); err != nil {
++		t.Fatalf("readFromUntil header: %v", err)
++	}
++	if err := c.readFromUntil(cr1, len(rec1)); err != nil {
++		t.Fatalf("readFromUntil body: %v", err)
++	}
++	if cr1.reads != 1 {
++		t.Fatalf("1400B record required %d reads, want 1", cr1.reads)
++	}
++	if c.rawInput != c.smallInput {
++		t.Fatalf("1400B record should stay in smallInput without pooling")
++	}
++
++	// 2) Two back-to-back 16 KiB records should be prefetched into the pooled 32 KiB buffer.
++	c2 := &Conn{}
++	bulk := make([]byte, 2*16000)
++	cr2 := &countingReader{data: bulk}
++	if err := c2.readFromUntil(cr2, recordHeaderLen); err != nil {
++		t.Fatalf("bulk header: %v", err)
++	}
++	if err := c2.readFromUntil(cr2, 16000); err != nil {
++		t.Fatalf("bulk rec1: %v", err)
++	}
++	_ = c2.rawInput.Next(16000)
++	// Second 16 KiB record should already sit in c2.rawInput with 0 additional reads!
++	if err := c2.readFromUntil(cr2, 16000); err != nil {
++		t.Fatalf("bulk rec2: %v", err)
++	}
++	if cr2.reads != 2 {
++		t.Fatalf("two 16 KiB records took %d reads, want 2 (1 initial small + 1 pooled 32 KiB)", cr2.reads)
++	}
++}
+diff --git a/conn.go b/conn.go
+index c1e68ba..904dc35 100644
+--- a/conn.go
++++ b/conn.go
+@@ -888,10 +888,13 @@ func (c *Conn) retryReadRecord(expectChangeCipherSpec bool) error {
+ var rawInputPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+ 
+ // maxIdleInputCap is the largest rawInput capacity that a connection
+-// keeps while waiting for a new record to arrive. It is large enough to
+-// hold a record header and small records, so that only connections
+-// receiving larger records pay for the pooled buffer switch below.
+-const maxIdleInputCap = 1024
++// keeps while waiting for a new record to arrive. 2 KiB keeps idle RAM tiny
++// while fitting typical XUDP/QUIC and small gRPC TLS records in a single read(2)
++// without bouncing through rawInputPool.
++const (
++	maxIdleInputCap   = 2048
++	readAheadPoolSize = 32 * 1024
++)
+ 
+ // handPool pools the buffers that back Conn.hand, which typically grow
+ // to hold the peer's largest flight of handshake messages. A connection
+@@ -944,7 +947,13 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
+ 		return nil
+ 	}
+ 	needs := n - c.rawInput.Len()
+-	if want := c.rawInput.Len() + needs + bytes.MinRead; want > maxIdleInputCap && want > c.rawInput.Cap() {
++	readAhead := bytes.MinRead
++	if c.rawInput == c.smallInput && c.rawInput.Len()+needs <= maxIdleInputCap {
++		if target := maxIdleInputCap - c.rawInput.Len(); target > needs+readAhead {
++			readAhead = target - needs
++		}
++	}
++	if want := c.rawInput.Len() + needs + readAhead; want > maxIdleInputCap && want > c.rawInput.Cap() {
+ 		// Growing past maxIdleInputCap: switch to a pooled buffer so
+ 		// that record-sized buffers are recycled across connections
+ 		// rather than allocated for every record.
+@@ -958,14 +967,16 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
+ 		}
+ 		c.rawInput = b
+ 	}
+-	// There might be extra input waiting on the wire. Make a best effort
+-	// attempt to fetch it so that it can be used in (*Conn).Read to
+-	// "predict" closeNotify alerts.
+-	// TODO(dmo): we use bytes.MinRead here because we used the buffer
+-	// ReadFrom mechanism to avoid allocations, but we've hoisted this
+-	// loop for performance. We really should use our own heuristic here
+-	// for how much to read ahead.
+-	c.rawInput.Grow(needs + bytes.MinRead)
++	// Read ahead into the buffer to amortize read(2) syscalls across consecutive
++	// TLS records (especially gRPC and XUDP streams). Pooled 32 KiB buffers are
++	// returned to rawInputPool automatically once drained in readRecordOrCCS.
++	growNeed := needs + readAhead
++	if c.rawInput != c.smallInput {
++		if target := readAheadPoolSize - c.rawInput.Len(); target > growNeed {
++			growNeed = target
++		}
++	}
++	c.rawInput.Grow(growNeed)
+ 	for {
+ 		buf := c.rawInput.AvailableBuffer()[:c.rawInput.Available()]
+ 		n, err := r.Read(buf)
+diff --git a/handshake_server_tls13.go b/handshake_server_tls13.go
+index a511bd6..7dc3d29 100644
+--- a/handshake_server_tls13.go
++++ b/handshake_server_tls13.go
+@@ -24,6 +24,7 @@ import (
+ 	"hash"
+ 	"io"
+ 	"math/big"
++	"os"
+ 	"slices"
+ 	"sort"
+ 	"time"
+@@ -75,8 +76,35 @@ var (
+ 	ed25519Priv       ed25519.PrivateKey
+ 	signedCert        []byte
+ 	signedCertMldsa65 []byte
++	realityKeepChaCha = os.Getenv("XRAY_REALITY_KEEP_CHACHA") == "1"
+ )
+ 
++// maybePreferAES128GCM switches a ServerHello template from ChaCha20-Poly1305
++// (0x1303) to AES-128-GCM (0x1301) when the server CPU has hardware AES-GCM
++// acceleration and the client offered 0x1301. Both cipher suites use SHA-256
++// and a 16-byte AEAD tag, so ServerHello and every encrypted handshake record
++// keep the exact same byte length on the wire.
++func maybePreferAES128GCM(hs *serverHandshakeStateTLS13) {
++	if !hasAESGCMHardwareSupport || realityKeepChaCha || hs.hello == nil || hs.clientHello == nil {
++		return
++	}
++	if hs.hello.cipherSuite != TLS_CHACHA20_POLY1305_SHA256 {
++		return
++	}
++	if !slices.Contains(hs.clientHello.cipherSuites, TLS_AES_128_GCM_SHA256) {
++		return
++	}
++	csOff := 4 + 2 + 32 + 1 + len(hs.hello.sessionId)
++	if csOff+2 > len(hs.hello.original) {
++		return
++	}
++	if binary.BigEndian.Uint16(hs.hello.original[csOff:csOff+2]) != TLS_CHACHA20_POLY1305_SHA256 {
++		return
++	}
++	binary.BigEndian.PutUint16(hs.hello.original[csOff:csOff+2], TLS_AES_128_GCM_SHA256)
++	hs.hello.cipherSuite = TLS_AES_128_GCM_SHA256
++}
++
+ func init() {
+ 	certificate := x509.Certificate{SerialNumber: &big.Int{}}
+ 	certificateMldsa65 := x509.Certificate{SerialNumber: &big.Int{}, ExtraExtensions: []pkix.Extension{{Id: []int{0, 0}, Value: empty[:3309]}}}
+@@ -99,6 +127,7 @@ func (hs *serverHandshakeStateTLS13) handshake() error {
+ 		}
+ 	*/
+ 	{
++		maybePreferAES128GCM(hs)
+ 		hs.suite = cipherSuiteTLS13ByID(hs.hello.cipherSuite)
+ 		c.cipherSuite = hs.suite.id
+ 		hs.transcript = hs.suite.hash.New()
