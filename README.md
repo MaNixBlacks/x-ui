@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.15
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.16
 ```
 
 ### После установки
@@ -59,6 +59,21 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-29 23:05 (UTC+3)` — Релиз [`v3.13.0.16`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.16) — Глобальная оптимизация CPU и пинга в Xray-core / REALITY + Linux TCP тюнинг и Go PGO
+- **REALITY (обновлён патч `03-reality-loopback-template-cache-and-buffer-pool.patch`):**
+  - **Кэширование шаблона REALITY расширено на внешние домены («чужой соседний домен»):** авторизованные клиенты больше не открывают TCP+TLS к внешнему `dest` на каждый коннект — убираются 1–2 лишних RTT на старте соединения и снижается нагрузка CPU. Неавторизованные сканеры/DPI по-прежнему проксируются вживую на реальный домен с исходным `ClientHello`.
+  - **`singleflight` + stale-while-revalidate (TTL 15 мин / stale до 2 ч):** при холодном старте шторм подключений схлопывается в 1 запрос на TLS-профиль; при истечении TTL шаблон обновляется в фоне без задержек для клиентов и защищает VPN от кратковременных сбоев внешнего домена (отключается при необходимости через `XRAY_REALITY_CACHE_DISABLE=1`).
+- **Xray-core gRPC (патч `17-xray-core-grpc-zero-copy-codec-and-windows.patch`, 100% совместим с любыми клиентами):**
+  - **Zero-reflection `HunkCodecV2` (`Name() == "proto"`):** кодирует/декодирует `Hunk` и `MultiHunk` напрямую между пулом `mem.BufferSlice` и `managedBufferPool` без `proto.Marshal`/`Unmarshal`, без `data.Materialize()` и без двойного копирования, плюс объединяет `MultiBuffer` до 32 КБ в один gRPC-фрейм.
+  - **Увеличенные окна HTTP/2 и компактный буфер записи:** `InitialWindowSize = 256 KiB`, `InitialConnWindowSize = 1 MiB` (вместо 64 KiB — меньше `WINDOW_UPDATE` и выше скорость на 1 поток) и `WriteBufferSize = 16 KiB`.
+- **Xray-core VLESS Vision Uplink `splice()` (патч `18-xray-core-vision-uplink-splice.patch`):**
+  - Включён Linux kernel zero-copy `splice(2)` для **исходящего (uplink)** трафика VLESS Vision (`freedom`, `socks` и `vless` outbound) через независимый атомарный флаг `CanUplinkSpliceCopy` (не конфликтует с downlink), с гарантированной вычиткой буферов sniffing/Vision, точным учётом статистики и немедленным выходом при отмене контекста.
+- **Xray-core `TCP_FASTOPEN` + `SIGUSR2` PGO + CI `-pgo` (патч `19-xray-core-default-tfo-and-pgo-sigusr2.patch` и `.github/workflows/release.yml`):**
+  - На всех входящих TCP-листенерах Linux автоматически включается `TCP_FASTOPEN` (`qlen = 1024`), если в конфиге `tcpFastOpen` не отключён явно (экономит 1 RTT для TFO-клиентов).
+  - Добавлен zero-overhead обработчик `SIGUSR2` для снятия 60-секундного CPU-профиля без перезапуска Xray и без открытия портов (`kill -USR2 $(pgrep -f 'bin/xray-linux')` → `/tmp/xray-default.pgo`) + автоподхват `xray-patches/default.pgo` в CI (`go build -pgo=...`).
+- **Установщик и апдейтер (`install.sh` / `update.sh`):**
+  - В `/usr/local/bin/x-ui-tune-rps.sh` и `/etc/sysctl.d/99-xui-network.conf` добавлен низколатентный TCP-тюнинг Linux: `tcp_fastopen=3`, `tcp_slow_start_after_idle=0`, `tcp_notsent_lowat=131072` (убирает bufferbloat внутри gRPC/HTTP2), `tcp_mtu_probing=1` и `fq + bbr` (при доступности и без перезаписи кастомного `bbr2`/`bbr3`).
 
 ### `2026-12-29 00:55 (UTC+3)` — Релиз [`v3.13.0.15`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.15) — Торрент-блокер выкл. по умолчанию, выбор длительности, управление через `/panel/api/xray/update` и фикс счётчика активных
 - **Торрент-блокер отключён по умолчанию (`torrentBlockerMode = "off"`):** включается явно в `Настройки → Общие` либо передаётся контроллером при обновлении роутинга.

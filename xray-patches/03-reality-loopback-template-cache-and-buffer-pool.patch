@@ -1,9 +1,9 @@
 diff --git a/loopback_cache.go b/loopback_cache.go
 new file mode 100644
-index 0000000..22b8284
+index 0000000..b1ef68d
 --- /dev/null
 +++ b/loopback_cache.go
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,809 @@
 +package reality
 +
 +import (
@@ -20,19 +20,34 @@ index 0000000..22b8284
 +	"fmt"
 +	"io"
 +	"net"
++	"os"
 +	"slices"
 +	"sync"
++	"sync/atomic"
 +	"time"
 +
 +	"github.com/pires/go-proxyproto"
 +)
 +
-+const localTemplateTTL = 10 * time.Minute
++var (
++	// localTemplateTTL is the fresh duration before a cached ServerHello /
++	// handshake record-length template triggers a single background refresh.
++	localTemplateTTL = 15 * time.Minute
++	// localTemplateStaleTTL bounds how long a stale template may continue
++	// serving authenticated clients while background refresh retries (protecting
++	// against brief remote-dest hiccups without dropping VPN handshakes).
++	localTemplateStaleTTL = 2 * time.Hour
++	// templateRefreshMinRetry throttles failed background refresh attempts.
++	templateRefreshMinRetry = 30 * time.Second
++	// loopbackHandshakeTimeout bounds how long serverCachedTemplate waits for a
++	// client's ClientHello / ClientFinished (and target template capture) so
++	// stalled scanners or half-open drops cannot leak goroutines/sockets.
++	loopbackHandshakeTimeout = 15 * time.Second
 +
-+// loopbackHandshakeTimeout bounds how long serverLoopback waits for a client's
-+// ClientHello / ClientFinished (and local target template capture) so stalled
-+// scanners or half-open drops cannot leak goroutines/sockets indefinitely.
-+var loopbackHandshakeTimeout = 15 * time.Second
++	realityTemplateCacheDisabled = os.Getenv("XRAY_REALITY_CACHE_DISABLE") == "1"
++)
++
++const maxTemplateCacheEntries = 512
 +
 +var realityHandshakeBufPool = sync.Pool{
 +	New: func() any {
@@ -58,9 +73,30 @@ index 0000000..22b8284
 +	serverGroup       CurveID
 +	sessionIdLen      int
 +	created           time.Time
++
++	refreshing         atomic.Bool
++	lastRefreshAttempt atomic.Int64
 +}
 +
-+var localTemplateCache sync.Map // localTemplateKey -> *localTemplateEntry
++type templateFlight struct {
++	done  chan struct{}
++	entry *localTemplateEntry
++}
++
++var (
++	localTemplateCache      sync.Map // localTemplateKey -> *localTemplateEntry
++	localTemplateCacheCount atomic.Int32
++
++	templateFlightsMu sync.Mutex
++	templateFlights   = make(map[localTemplateKey]*templateFlight)
++)
++
++func shouldUseTemplateCache(config *Config) bool {
++	if realityTemplateCacheDisabled || config == nil {
++		return false
++	}
++	return true
++}
 +
 +func isLoopbackTarget(typ, dest string) bool {
 +	if typ == "unix" {
@@ -116,8 +152,8 @@ index 0000000..22b8284
 +	return k
 +}
 +
-+func clientMatchesTemplate(ch *clientHelloMsg, entry *localTemplateEntry) bool {
-+	if entry == nil || len(entry.helloRaw) == 0 || time.Since(entry.created) >= localTemplateTTL {
++func clientMatchesTemplateParams(ch *clientHelloMsg, entry *localTemplateEntry) bool {
++	if entry == nil || len(entry.helloRaw) == 0 {
 +		return false
 +	}
 +	if len(ch.sessionId) != entry.sessionIdLen {
@@ -140,21 +176,67 @@ index 0000000..22b8284
 +	return false
 +}
 +
-+func loadLocalTemplate(key localTemplateKey, ch *clientHelloMsg) (*localTemplateEntry, bool) {
-+	val, ok := localTemplateCache.Load(key)
-+	if !ok {
-+		return nil, false
++func loadLocalTemplate(key localTemplateKey, ch *clientHelloMsg) (entry *localTemplateEntry, ok bool, needsRefresh bool) {
++	val, found := localTemplateCache.Load(key)
++	if !found {
++		return nil, false, false
 +	}
-+	entry, ok := val.(*localTemplateEntry)
-+	if !ok || !clientMatchesTemplate(ch, entry) {
-+		return nil, false
++	e, valid := val.(*localTemplateEntry)
++	if !valid || !clientMatchesTemplateParams(ch, e) {
++		return nil, false, false
 +	}
-+	return entry, true
++	age := time.Since(e.created)
++	if age >= localTemplateStaleTTL {
++		return nil, false, false
++	}
++	return e, true, age >= localTemplateTTL
++}
++
++func storeLocalTemplate(key localTemplateKey, entry *localTemplateEntry) {
++	if entry == nil || len(entry.helloRaw) == 0 {
++		return
++	}
++	if _, existed := localTemplateCache.Swap(key, entry); !existed {
++		if localTemplateCacheCount.Add(1) > maxTemplateCacheEntries {
++			// Rare safeguard: clear expired entries if many distinct profiles accumulated.
++			now := time.Now()
++			localTemplateCache.Range(func(k, v any) bool {
++				if e, ok := v.(*localTemplateEntry); ok && now.Sub(e.created) >= localTemplateStaleTTL {
++					if _, deleted := localTemplateCache.LoadAndDelete(k); deleted {
++						localTemplateCacheCount.Add(-1)
++					}
++				}
++				return true
++			})
++		}
++	}
++}
++
++func acquireTemplateFlight(key localTemplateKey) (flight *templateFlight, isLeader bool) {
++	templateFlightsMu.Lock()
++	if f, ok := templateFlights[key]; ok {
++		templateFlightsMu.Unlock()
++		return f, false
++	}
++	f := &templateFlight{done: make(chan struct{})}
++	templateFlights[key] = f
++	templateFlightsMu.Unlock()
++	return f, true
++}
++
++func finishTemplateFlight(key localTemplateKey, flight *templateFlight, entry *localTemplateEntry) {
++	flight.entry = entry
++	templateFlightsMu.Lock()
++	if templateFlights[key] == flight {
++		delete(templateFlights, key)
++	}
++	templateFlightsMu.Unlock()
++	close(flight.done)
 +}
 +
 +// captureConn buffers the exact raw bytes read during ClientHello parsing so
-+// unauthenticated probes (or cache misses) can replay them verbatim to a
-+// loopback target without pre-dialing it on every authenticated connection.
++// unauthenticated probes (or cache misses) can replay them verbatim to the
++// target without pre-dialing it on every authenticated connection.
 +type captureConn struct {
 +	net.Conn
 +	captured []byte
@@ -300,13 +382,13 @@ index 0000000..22b8284
 +	}
 +}
 +
-+func dialLoopbackTarget(ctx context.Context, conn net.Conn, config *Config) (net.Conn, error) {
++func dialTargetAddrs(ctx context.Context, remoteAddr, localAddr net.Addr, config *Config) (net.Conn, error) {
 +	target, err := config.DialContext(ctx, config.Type, config.Dest)
 +	if err != nil {
 +		return nil, errors.New("REALITY: failed to dial dest: " + err.Error())
 +	}
-+	if config.Xver == 1 || config.Xver == 2 {
-+		if _, err = proxyproto.HeaderProxyFromAddrs(config.Xver, conn.RemoteAddr(), conn.LocalAddr()).WriteTo(target); err != nil {
++	if (config.Xver == 1 || config.Xver == 2) && remoteAddr != nil && localAddr != nil {
++		if _, err = proxyproto.HeaderProxyFromAddrs(config.Xver, remoteAddr, localAddr).WriteTo(target); err != nil {
 +			target.Close()
 +			return nil, errors.New("REALITY: failed to send PROXY protocol: " + err.Error())
 +		}
@@ -367,12 +449,187 @@ index 0000000..22b8284
 +	return fmt.Errorf("REALITY: processed invalid connection from %s: %s", remoteAddr, failureReason)
 +}
 +
-+// serverLoopback handles REALITY handshakes when config.Dest is on loopback
-+// (e.g. local Caddy on 127.0.0.1:7777). Authenticated clients reuse a 10-minute
-+// cached ServerHello/record-length template with fresh random and ephemeral keys
-+// without dialing the local target, while unauthenticated probes are forwarded
-+// verbatim to the live local target.
-+func serverLoopback(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
++// parseTargetTemplate reads the TLS 1.3 ServerHello + encrypted handshake
++// record lengths from target after ClientHello has been sent. On failure,
++// returns the partial s2c bytes read so the caller can fall back transparently.
++func parseTargetTemplate(target net.Conn, config *Config, remoteAddr string) (entry *localTemplateEntry, hello *serverHelloMsg, s2cSaved []byte, ok bool) {
++	s2cBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
++	defer realityHandshakeBufPool.Put(s2cBufPtr)
++	readBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
++	defer realityHandshakeBufPool.Put(readBufPtr)
++
++	s2c := s2cBufPtr[:0]
++	buf := readBufPtr[:]
++	handshakeLen := 0
++	var lens [7]int
++	var origHelloRaw []byte
++	coalesceHandshake := false
++
++f:
++	for {
++		n, rerr := target.Read(buf)
++		if n == 0 {
++			if rerr != nil {
++				break
++			}
++			continue
++		}
++		s2c = append(s2c, buf[:n]...)
++		if len(s2c) > size {
++			break
++		}
++		for i, t := range types {
++			if lens[i] != 0 {
++				continue
++			}
++			if i == 6 && len(s2c) == 0 {
++				break
++			}
++			if handshakeLen == 0 && len(s2c) > recordHeaderLen {
++				if Value(s2c[1:3]...) != VersionTLS12 ||
++					(i == 0 && (recordType(s2c[0]) != recordTypeHandshake || s2c[5] != typeServerHello)) ||
++					(i == 1 && (recordType(s2c[0]) != recordTypeChangeCipherSpec || s2c[5] != 1)) ||
++					(i > 1 && recordType(s2c[0]) != recordTypeApplicationData) {
++					break f
++				}
++				handshakeLen = recordHeaderLen + Value(s2c[3:5]...)
++			}
++			if config.Show {
++				fmt.Printf("REALITY remoteAddr: %v\tlen(s2cSaved): %v\t%v: %v\n", remoteAddr, len(s2c), t, handshakeLen)
++			}
++			if handshakeLen > size {
++				break f
++			}
++			if i == 1 && handshakeLen > 0 && handshakeLen != 6 {
++				break f
++			}
++			if i == 2 && handshakeLen > 512 {
++				lens[i] = handshakeLen
++				coalesceHandshake = true
++				break
++			}
++			if i == 6 && handshakeLen > 0 {
++				lens[i] = handshakeLen
++				break
++			}
++			if handshakeLen == 0 || len(s2c) < handshakeLen {
++				continue f
++			}
++			if i == 0 {
++				origHelloRaw = bytes.Clone(s2c[recordHeaderLen:handshakeLen])
++				h := new(serverHelloMsg)
++				if !h.unmarshal(bytes.Clone(origHelloRaw)) ||
++					h.vers != VersionTLS12 || h.supportedVersion != VersionTLS13 ||
++					cipherSuiteTLS13ByID(h.cipherSuite) == nil ||
++					(!(h.serverShare.group == X25519 && len(h.serverShare.data) == 32) &&
++						!(h.serverShare.group == X25519MLKEM768 && len(h.serverShare.data) == mlkem.CiphertextSize768+32)) {
++					break f
++				}
++				hello = h
++			}
++			lens[i] = handshakeLen
++			s2c = s2c[handshakeLen:]
++			handshakeLen = 0
++		}
++		if len(origHelloRaw) > 0 && lens[0] != 0 && hello != nil {
++			entry = &localTemplateEntry{
++				helloRaw:          origHelloRaw,
++				handshakeLen:      lens,
++				coalesceHandshake: coalesceHandshake,
++				cipherSuite:       hello.cipherSuite,
++				serverGroup:       hello.serverShare.group,
++				sessionIdLen:      len(hello.sessionId),
++				created:           time.Now(),
++			}
++			return entry, hello, nil, true
++		}
++		break
++	}
++	if lens[0] == 0 && len(s2c) > 0 {
++		s2cSaved = bytes.Clone(s2c)
++	}
++	return nil, nil, s2cSaved, false
++}
++
++func refreshTemplateAsync(key localTemplateKey, rawClientHello []byte, remoteAddr, localAddr net.Addr, config *Config, stale *localTemplateEntry) {
++	nowNano := time.Now().UnixNano()
++	last := stale.lastRefreshAttempt.Load()
++	if last != 0 && time.Duration(nowNano-last) < templateRefreshMinRetry {
++		return
++	}
++	if !stale.refreshing.CompareAndSwap(false, true) {
++		return
++	}
++	stale.lastRefreshAttempt.Store(nowNano)
++
++	go func() {
++		defer stale.refreshing.Store(false)
++		timeout := loopbackHandshakeTimeout
++		if timeout <= 0 {
++			timeout = 15 * time.Second
++		}
++		rCtx, cancel := context.WithTimeout(context.Background(), timeout)
++		defer cancel()
++
++		target, err := dialTargetAddrs(rCtx, remoteAddr, localAddr, config)
++		if err != nil {
++			return
++		}
++		defer target.Close()
++		_ = target.SetDeadline(time.Now().Add(timeout))
++		if _, err := target.Write(rawClientHello); err != nil {
++			return
++		}
++		if fresh, _, _, ok := parseTargetTemplate(target, config, ""); ok && fresh != nil {
++			storeLocalTemplate(key, fresh)
++		}
++	}()
++}
++
++func completeHandshakeFromTemplate(hs *serverHandshakeStateTLS13, conn net.Conn, config *Config, entry *localTemplateEntry, capBufPtr *[17 * 1024]byte, remoteAddr string) (*Conn, error, bool) {
++	rawHello := bytes.Clone(entry.helloRaw)
++	hello := new(serverHelloMsg)
++	if !hello.unmarshal(rawHello) || len(hello.random) != 32 || len(hello.sessionId) != len(hs.clientHello.sessionId) {
++		return nil, nil, false
++	}
++	if _, rerr := io.ReadFull(hs.c.config.rand(), hello.random); rerr != nil {
++		return nil, nil, false
++	}
++	copy(hello.sessionId, hs.clientHello.sessionId)
++	hs.hello = hello
++	hs.c.out.handshakeLen = entry.handshakeLen
++	if entry.coalesceHandshake {
++		hs.c.out.handshakeBuf = capBufPtr[:0]
++	}
++	err := hs.handshake()
++	if config.Show {
++		fmt.Printf("REALITY remoteAddr: %v\t[template-cache] hs.handshake() err: %v\n", remoteAddr, err)
++	}
++	if err == nil {
++		err = hs.readClientFinished()
++		if config.Show {
++			fmt.Printf("REALITY remoteAddr: %v\t[template-cache] hs.readClientFinished() err: %v\n", remoteAddr, err)
++		}
++		if err == nil {
++			if loopbackHandshakeTimeout > 0 {
++				_ = conn.SetReadDeadline(time.Time{})
++			}
++			sendPostHandshakeRecords(hs, config, remoteAddr)
++			hs.c.isHandshakeComplete.Store(true)
++			return hs.c, nil, true
++		}
++	}
++	conn.Close()
++	return nil, formatFailureError(hs, conn, config, remoteAddr), true
++}
++
++// serverCachedTemplate handles REALITY handshakes for both loopback targets
++// (self-steal Caddy/Nginx) and external neighboring domains. Authenticated
++// clients reuse a cached ServerHello/record-length template with fresh random
++// and ephemeral keys (singleflight on cold miss + stale-while-revalidate on TTL
++// expiry), eliminating outbound TCP+TLS dials and 1-2 RTTs per connection.
++// Unauthenticated probes are always forwarded verbatim to the live target.
++func serverCachedTemplate(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 +	var remoteAddr string
 +	if config.Show {
 +		remoteAddr = conn.RemoteAddr().String()
@@ -413,7 +670,7 @@ index 0000000..22b8284
 +		fmt.Printf("REALITY remoteAddr: %v\ths.c.conn == conn: %v\n", remoteAddr, hs.c.conn == conn)
 +	}
 +
-+	// Unauthenticated connection (probe, scanner, browser): forward verbatim to live loopback target.
++	// Unauthenticated connection (probe, scanner, browser): forward verbatim to live target.
 +	if hs.c.conn != conn {
 +		if len(capConn.captured) == 0 && err != nil {
 +			conn.Close()
@@ -425,7 +682,7 @@ index 0000000..22b8284
 +		if config.Show && hs.clientHello != nil {
 +			fmt.Printf("REALITY remoteAddr: %v\tforwarded SNI: %v\n", remoteAddr, hs.clientHello.serverName)
 +		}
-+		target, dialErr := dialLoopbackTarget(ctx, conn, config)
++		target, dialErr := dialTargetAddrs(ctx, conn.RemoteAddr(), conn.LocalAddr(), config)
 +		if dialErr != nil {
 +			conn.Close()
 +			return nil, dialErr
@@ -435,45 +692,57 @@ index 0000000..22b8284
 +		return nil, formatFailureError(&hs, conn, config, remoteAddr)
 +	}
 +
-+	// Authenticated REALITY client: try cached loopback template first.
++	// Authenticated REALITY client: try cached template first.
 +	tplKey := makeLocalTemplateKey(config.Dest, hs.clientHello)
-+	if entry, ok := loadLocalTemplate(tplKey, hs.clientHello); ok {
-+		rawHello := bytes.Clone(entry.helloRaw)
-+		hello := new(serverHelloMsg)
-+		if hello.unmarshal(rawHello) && len(hello.random) == 32 && len(hello.sessionId) == len(hs.clientHello.sessionId) {
-+			if _, rerr := io.ReadFull(hs.c.config.rand(), hello.random); rerr == nil {
-+				copy(hello.sessionId, hs.clientHello.sessionId)
-+				hs.hello = hello
-+				hs.c.out.handshakeLen = entry.handshakeLen
-+				if entry.coalesceHandshake {
-+					hs.c.out.handshakeBuf = capBufPtr[:0]
-+				}
-+				err = hs.handshake()
-+				if config.Show {
-+					fmt.Printf("REALITY remoteAddr: %v\t[loopback-cache] hs.handshake() err: %v\n", remoteAddr, err)
-+				}
-+				if err == nil {
-+					err = hs.readClientFinished()
-+					if config.Show {
-+						fmt.Printf("REALITY remoteAddr: %v\t[loopback-cache] hs.readClientFinished() err: %v\n", remoteAddr, err)
-+					}
-+					if err == nil {
-+						if loopbackHandshakeTimeout > 0 {
-+							_ = conn.SetReadDeadline(time.Time{})
-+						}
-+						sendPostHandshakeRecords(&hs, config, remoteAddr)
-+						hs.c.isHandshakeComplete.Store(true)
-+						return hs.c, nil
-+					}
-+				}
-+				conn.Close()
-+				return nil, formatFailureError(&hs, conn, config, remoteAddr)
-+			}
++	if entry, ok, needsRefresh := loadLocalTemplate(tplKey, hs.clientHello); ok {
++		if needsRefresh && len(capConn.captured) > 0 {
++			refreshTemplateAsync(tplKey, bytes.Clone(capConn.captured), conn.RemoteAddr(), conn.LocalAddr(), config, entry)
++		}
++		if rc, rerr, used := completeHandshakeFromTemplate(&hs, conn, config, entry, capBufPtr, remoteAddr); used {
++			return rc, rerr
 +		}
 +	}
 +
-+	// Cache miss (once per 10 minutes per client profile): dial local target, capture template, complete handshake.
-+	target, dialErr := dialLoopbackTarget(ctx, conn, config)
++	// Cold cache miss: coalesce concurrent misses for the same profile via singleflight
++	// so bursts after startup don't hammer the target domain with parallel dials.
++	flight, isLeader := acquireTemplateFlight(tplKey)
++	if !isLeader {
++		var waitTimeout <-chan time.Time
++		if loopbackHandshakeTimeout > 0 {
++			t := time.NewTimer(loopbackHandshakeTimeout)
++			defer t.Stop()
++			waitTimeout = t.C
++		}
++		select {
++		case <-flight.done:
++			if flight.entry != nil && clientMatchesTemplateParams(hs.clientHello, flight.entry) {
++				if rc, rerr, used := completeHandshakeFromTemplate(&hs, conn, config, flight.entry, capBufPtr, remoteAddr); used {
++					return rc, rerr
++				}
++			}
++		case <-ctx.Done():
++			conn.Close()
++			return nil, ctx.Err()
++		case <-waitTimeout:
++			conn.Close()
++			return nil, formatFailureError(&hs, conn, config, remoteAddr)
++		}
++		// Leader failed to capture a template; fall through to an independent dial attempt.
++		flight = nil
++	}
++
++	var capturedEntry *localTemplateEntry
++	flightDone := false
++	if isLeader {
++		defer func() {
++			if !flightDone {
++				finishTemplateFlight(tplKey, flight, capturedEntry)
++			}
++		}()
++	}
++
++	// Dial target once to capture ServerHello + handshake record lengths.
++	target, dialErr := dialTargetAddrs(ctx, conn.RemoteAddr(), conn.LocalAddr(), config)
 +	if dialErr != nil {
 +		conn.Close()
 +		return nil, dialErr
@@ -487,92 +756,9 @@ index 0000000..22b8284
 +		return nil, errors.New("REALITY: failed to forward client hello to dest: " + werr.Error())
 +	}
 +
-+	s2cBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
-+	defer realityHandshakeBufPool.Put(s2cBufPtr)
-+	readBufPtr := realityHandshakeBufPool.Get().(*[17 * 1024]byte)
-+	defer realityHandshakeBufPool.Put(readBufPtr)
-+
-+	s2cSaved := s2cBufPtr[:0]
-+	buf := readBufPtr[:]
-+	handshakeLen := 0
-+	var origHelloRaw []byte
-+	var savedHandshakeLen [7]int
-+	coalesceHandshake := false
-+	parsedOK := false
-+
-+f:
-+	for {
-+		n, rerr := target.Read(buf)
-+		if n == 0 {
-+			if rerr != nil {
-+				break
-+			}
-+			continue
-+		}
-+		s2cSaved = append(s2cSaved, buf[:n]...)
-+		if len(s2cSaved) > size {
-+			break
-+		}
-+		for i, t := range types {
-+			if hs.c.out.handshakeLen[i] != 0 {
-+				continue
-+			}
-+			if i == 6 && len(s2cSaved) == 0 {
-+				break
-+			}
-+			if handshakeLen == 0 && len(s2cSaved) > recordHeaderLen {
-+				if Value(s2cSaved[1:3]...) != VersionTLS12 ||
-+					(i == 0 && (recordType(s2cSaved[0]) != recordTypeHandshake || s2cSaved[5] != typeServerHello)) ||
-+					(i == 1 && (recordType(s2cSaved[0]) != recordTypeChangeCipherSpec || s2cSaved[5] != 1)) ||
-+					(i > 1 && recordType(s2cSaved[0]) != recordTypeApplicationData) {
-+					break f
-+				}
-+				handshakeLen = recordHeaderLen + Value(s2cSaved[3:5]...)
-+			}
-+			if config.Show {
-+				fmt.Printf("REALITY remoteAddr: %v\tlen(s2cSaved): %v\t%v: %v\n", remoteAddr, len(s2cSaved), t, handshakeLen)
-+			}
-+			if handshakeLen > size {
-+				break f
-+			}
-+			if i == 1 && handshakeLen > 0 && handshakeLen != 6 {
-+				break f
-+			}
-+			if i == 2 && handshakeLen > 512 {
-+				hs.c.out.handshakeLen[i] = handshakeLen
-+				hs.c.out.handshakeBuf = capBufPtr[:0]
-+				coalesceHandshake = true
-+				break
-+			}
-+			if i == 6 && handshakeLen > 0 {
-+				hs.c.out.handshakeLen[i] = handshakeLen
-+				break
-+			}
-+			if handshakeLen == 0 || len(s2cSaved) < handshakeLen {
-+				continue f
-+			}
-+			if i == 0 {
-+				hs.hello = new(serverHelloMsg)
-+				if !hs.hello.unmarshal(s2cSaved[recordHeaderLen:handshakeLen]) ||
-+					hs.hello.vers != VersionTLS12 || hs.hello.supportedVersion != VersionTLS13 ||
-+					cipherSuiteTLS13ByID(hs.hello.cipherSuite) == nil ||
-+					(!(hs.hello.serverShare.group == X25519 && len(hs.hello.serverShare.data) == 32) &&
-+						!(hs.hello.serverShare.group == X25519MLKEM768 && len(hs.hello.serverShare.data) == mlkem.CiphertextSize768+32)) {
-+					break f
-+				}
-+				origHelloRaw = bytes.Clone(s2cSaved[recordHeaderLen:handshakeLen])
-+			}
-+			hs.c.out.handshakeLen[i] = handshakeLen
-+			s2cSaved = s2cSaved[handshakeLen:]
-+			handshakeLen = 0
-+		}
-+		savedHandshakeLen = hs.c.out.handshakeLen
-+		parsedOK = true
-+		break
-+	}
-+
++	entry, hello, s2cSaved, parsedOK := parseTargetTemplate(target, config, remoteAddr)
 +	if !parsedOK {
-+		if hs.c.out.handshakeLen[0] == 0 {
++		if len(s2cSaved) > 0 {
 +			if loopbackHandshakeTimeout > 0 {
 +				_ = conn.SetReadDeadline(time.Time{})
 +				_ = target.SetDeadline(time.Time{})
@@ -585,8 +771,22 @@ index 0000000..22b8284
 +		return nil, formatFailureError(&hs, conn, config, remoteAddr)
 +	}
 +
-+	// Done with the local target once record lengths + ServerHello are captured.
++	// Done with target once record lengths + ServerHello are captured.
 +	target.Close()
++
++	// Publish template immediately so coalesced waiters don't wait for this client's RTT.
++	capturedEntry = entry
++	storeLocalTemplate(tplKey, entry)
++	if isLeader && !flightDone {
++		flightDone = true
++		finishTemplateFlight(tplKey, flight, capturedEntry)
++	}
++
++	hs.hello = hello
++	hs.c.out.handshakeLen = entry.handshakeLen
++	if entry.coalesceHandshake {
++		hs.c.out.handshakeBuf = capBufPtr[:0]
++	}
 +
 +	err = hs.handshake()
 +	if config.Show {
@@ -609,29 +809,16 @@ index 0000000..22b8284
 +		_ = conn.SetReadDeadline(time.Time{})
 +	}
 +
-+	// Cache validated template for subsequent authenticated clients on this loopback target.
-+	if len(origHelloRaw) > 0 && savedHandshakeLen[0] != 0 && hs.hello != nil {
-+		localTemplateCache.Store(tplKey, &localTemplateEntry{
-+			helloRaw:          origHelloRaw,
-+			handshakeLen:      savedHandshakeLen,
-+			coalesceHandshake: coalesceHandshake,
-+			cipherSuite:       hs.hello.cipherSuite,
-+			serverGroup:       hs.hello.serverShare.group,
-+			sessionIdLen:      len(hs.hello.sessionId),
-+			created:           time.Now(),
-+		})
-+	}
-+
 +	sendPostHandshakeRecords(&hs, config, remoteAddr)
 +	hs.c.isHandshakeComplete.Store(true)
 +	return hs.c, nil
 +}
 diff --git a/loopback_cache_test.go b/loopback_cache_test.go
 new file mode 100644
-index 0000000..478744c
+index 0000000..6fb7ea6
 --- /dev/null
 +++ b/loopback_cache_test.go
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,456 @@
 +package reality
 +
 +import (
@@ -947,8 +1134,149 @@ index 0000000..478744c
 +		t.Fatalf("expected 0 target dials for 0-byte stalled client, got %d", got)
 +	}
 +}
++
++func TestRemoteDomainTemplateCacheSingleflightAndStaleRefresh(t *testing.T) {
++	const sni = "neighbor.remote.example"
++	const remoteDest = "neighbor.remote.example:443"
++
++	origTTL := localTemplateTTL
++	origStaleTTL := localTemplateStaleTTL
++	origMinRetry := templateRefreshMinRetry
++	localTemplateTTL = 80 * time.Millisecond
++	localTemplateStaleTTL = 5 * time.Second
++	templateRefreshMinRetry = 10 * time.Millisecond
++	t.Cleanup(func() {
++		localTemplateTTL = origTTL
++		localTemplateStaleTTL = origStaleTTL
++		templateRefreshMinRetry = origMinRetry
++	})
++
++	realAddr, targetDials, stopTarget := startFakeLoopbackCaddy(t, sni)
++	defer stopTarget()
++
++	for _, alpn := range []string{"0", "1", "2"} {
++		GlobalPostHandshakeRecordsLens.Store(remoteDest+" "+sni+" "+alpn, []int{})
++	}
++
++	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	shortID := [8]byte{9, 8, 7, 6, 5, 4, 3, 2}
++	var dialer net.Dialer
++	cfg := &Config{
++		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++			if addr != remoteDest {
++				t.Errorf("unexpected dest dial: %s", addr)
++			}
++			// Simulate remote RTT so concurrent clients actually collide on cold miss.
++			time.Sleep(25 * time.Millisecond)
++			return dialer.DialContext(ctx, network, realAddr)
++		},
++		Type:                        "tcp",
++		Dest:                        remoteDest,
++		PrivateKey:                  priv,
++		ServerNames:                 map[string]bool{sni: true},
++		ShortIds:                    map[[8]byte]bool{shortID: true},
++		MaxTimeDiff:                 time.Minute,
++		SessionTicketsDisabled:      true,
++		DynamicRecordSizingDisabled: true,
++	}
++
++	rLn, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer rLn.Close()
++
++	go func() {
++		for {
++			c, err := rLn.Accept()
++			if err != nil {
++				return
++			}
++			go func(raw net.Conn) {
++				rc, err := Server(context.Background(), raw, cfg)
++				if err != nil {
++					return
++				}
++				defer rc.Close()
++				buf := make([]byte, 128)
++				n, err := rc.Read(buf)
++				if err == nil && n > 0 {
++					_, _ = rc.Write(buf[:n])
++				}
++			}(c)
++		}
++	}()
++
++	// 1. Cold cache miss storm: 8 concurrent authenticated clients -> singleflight coalesces to 1 dial!
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			dialAuthenticatedReality(t, rLn.Addr().String(), sni, priv.PublicKey(), shortID, utls.HelloChrome_Auto)
++		}()
++	}
++	wg.Wait()
++	if got := targetDials.Load(); got != 1 {
++		t.Fatalf("expected singleflight to coalesce 8 concurrent cold misses to 1 remote dial, got %d", got)
++	}
++
++	// 2. Subsequent hits within TTL -> 0 additional remote dials.
++	for i := 0; i < 4; i++ {
++		dialAuthenticatedReality(t, rLn.Addr().String(), sni, priv.PublicKey(), shortID, utls.HelloChrome_Auto)
++	}
++	if got := targetDials.Load(); got != 1 {
++		t.Fatalf("expected remote template cache hits to avoid dialing (want 1, got %d)", got)
++	}
++
++	// 3. After TTL expires -> stale-while-revalidate serves immediately and refreshes once in background.
++	time.Sleep(100 * time.Millisecond)
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			dialAuthenticatedReality(t, rLn.Addr().String(), sni, priv.PublicKey(), shortID, utls.HelloChrome_Auto)
++		}()
++	}
++	wg.Wait()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for targetDials.Load() < 2 && time.Now().Before(deadline) {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if got := targetDials.Load(); got != 2 {
++		t.Fatalf("expected exactly 1 background stale-while-revalidate refresh (want 2 dials total, got %d)", got)
++	}
++
++	// 4. Unauthenticated probe still gets live transparent fallback to remote target.
++	probeConn, err := gotls.Dial("tcp", rLn.Addr().String(), &gotls.Config{
++		ServerName:         sni,
++		InsecureSkipVerify: true,
++		MinVersion:         gotls.VersionTLS13,
++	})
++	if err != nil {
++		t.Fatalf("remote fallback probe dial failed: %v", err)
++	}
++	defer probeConn.Close()
++	if _, err := probeConn.Write([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
++		t.Fatalf("probe write: %v", err)
++	}
++	resp := make([]byte, 8)
++	if _, err := io.ReadFull(probeConn, resp); err != nil {
++		t.Fatalf("probe read: %v", err)
++	}
++	if !bytes.Equal(resp, []byte("CADDY-OK")) {
++		t.Fatalf("fallback response mismatch: got %q, want CADDY-OK", resp)
++	}
++	if got := targetDials.Load(); got != 3 {
++		t.Fatalf("expected unauthenticated probe to dial live remote target (want 3 dials, got %d)", got)
++	}
++}
 diff --git a/tls.go b/tls.go
-index 958f138..c524d33 100644
+index 958f138..9a82253 100644
 --- a/tls.go
 +++ b/tls.go
 @@ -29,18 +29,12 @@ package reality
@@ -975,8 +1303,8 @@ index 958f138..c524d33 100644
  // if you don't use REALITY's listener, e.g., Xray-core's RAW transport.
  func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 -	remoteAddr := conn.RemoteAddr().String()
-+	if isLoopbackTarget(config.Type, config.Dest) {
-+		return serverLoopback(ctx, conn, config)
++	if shouldUseTemplateCache(config) {
++		return serverCachedTemplate(ctx, conn, config)
 +	}
 +
 +	var remoteAddr string

@@ -79,7 +79,10 @@ jobs:
             13-xray-core-idle-readv-zero-alloc-vless-sniff-udp.patch \
             14-xray-core-zero-alloc-online-map.patch \
             15-xray-core-grpc-server-keepalive-and-readbuf.patch \
-            16-xray-core-torrent-blocker-and-sniffers.patch; do
+            16-xray-core-torrent-blocker-and-sniffers.patch \
+            17-xray-core-grpc-zero-copy-codec-and-windows.patch \
+            18-xray-core-vision-uplink-splice.patch \
+            19-xray-core-default-tfo-and-pgo-sigusr2.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done
@@ -88,8 +91,9 @@ jobs:
           cd "$WORK/Xray-core"
 
           if [ "${{ matrix.platform }}" = "amd64" ]; then
-            (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run 'TestLoopbackTemplateCacheAndFallback|TestLoopbackHandshakeTimeoutOnStalledClient' .)
-            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/bittorrent/... ./common/protocol/quic/... ./common/torrentblocker/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/grpc ./transport/internet/stat/... ./transport/internet/tls/...
+            (cd "$WORK/REALITY" && CGO_ENABLED=0 go test -count=1 -run 'TestLoopbackTemplateCacheAndFallback|TestLoopbackHandshakeTimeoutOnStalledClient|TestRemoteDomainTemplateCacheSingleflightAndStaleRefresh' .)
+            CGO_ENABLED=0 go test ./common/buf/... ./common/errors/... ./common/net ./common/protocol ./common/protocol/bittorrent/... ./common/protocol/quic/... ./common/torrentblocker/... ./common/pipe/... ./common/log/... ./common/signal/... ./app/log/... ./app/stats/... ./app/observatory/... ./app/proxyman/outbound/... ./app/dispatcher/... ./proxy ./proxy/vless/... ./proxy/socks/... ./proxy/freedom/... ./infra/conf/... ./transport/internet/grpc/... ./transport/internet/stat/... ./transport/internet/tls/...
+            CGO_ENABLED=0 go test -run 'TestDefaultInboundTFOAppliedAndRespectsDisable' ./transport/internet
             CGO_ENABLED=0 go test -run 'TestIPMatcher' -skip 'TestIPMatcher4CN|TestIPMatcher6RU' ./common/geodata
             CGO_ENABLED=0 go test -skip 'TestChinaSites' ./app/router/...
           fi
@@ -98,7 +102,13 @@ jobs:
           if [ -n "${{ matrix.goamd64 }}" ]; then
             export GOAMD64="${{ matrix.goamd64 }}"
           fi
+          PGO_FLAG="-pgo=off"
+          if [ -s "$PATCH_DIR/default.pgo" ]; then
+            PGO_FLAG="-pgo=$PATCH_DIR/default.pgo"
+            echo "Building Xray with Go PGO profile: $PATCH_DIR/default.pgo ($(wc -c < "$PATCH_DIR/default.pgo") bytes)"
+          fi
           go build \
+            "$PGO_FLAG" \
             -trimpath \
             -buildvcs=false \
             -gcflags="all=-l=4" \

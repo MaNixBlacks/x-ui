@@ -2919,9 +2919,74 @@ setup_network_rps() {
 
     cat > "$rps_tmp" << 'XUI_RPS_SCRIPT'
 #!/usr/bin/env bash
-# Managed by MaNixBlacks/x-ui — adaptive Linux RPS/RFS network queue tuning.
+# Managed by MaNixBlacks/x-ui — adaptive Linux TCP low-latency & RPS/RFS queue tuning.
 set -u
 shopt -s nullglob
+
+# --- Low-latency VPN TCP tuning (safe on any kernel/VPS; skipped silently if /proc/sys is RO) ---
+apply_tcp_latency_tuning() {
+    local applied_tcp="" cur_tfo new_tfo cur_cc avail_cc want_bbr=0
+    if [[ -w /proc/sys/net/ipv4/tcp_fastopen ]]; then
+        cur_tfo=$(cat /proc/sys/net/ipv4/tcp_fastopen 2>/dev/null || echo 0)
+        if [[ "$cur_tfo" =~ ^[0-9]+$ ]]; then
+            new_tfo=$((cur_tfo | 3))
+            if (( new_tfo != cur_tfo )); then
+                echo "$new_tfo" > /proc/sys/net/ipv4/tcp_fastopen 2>/dev/null && applied_tcp+=" tcp_fastopen=${new_tfo}" || true
+            fi
+        fi
+    fi
+    if [[ -w /proc/sys/net/ipv4/tcp_slow_start_after_idle ]]; then
+        if [[ "$(cat /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || echo 1)" != "0" ]]; then
+            echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null && applied_tcp+=" slow_start_after_idle=0" || true
+        fi
+    fi
+    if [[ -w /proc/sys/net/ipv4/tcp_notsent_lowat ]]; then
+        local cur_lowat
+        cur_lowat=$(cat /proc/sys/net/ipv4/tcp_notsent_lowat 2>/dev/null || echo 0)
+        if [[ "$cur_lowat" =~ ^[0-9]+$ ]] && (( cur_lowat == 0 || cur_lowat > 131072 )); then
+            echo 131072 > /proc/sys/net/ipv4/tcp_notsent_lowat 2>/dev/null && applied_tcp+=" notsent_lowat=131072" || true
+        fi
+    fi
+    if [[ -w /proc/sys/net/ipv4/tcp_mtu_probing ]]; then
+        if [[ "$(cat /proc/sys/net/ipv4/tcp_mtu_probing 2>/dev/null || echo 0)" == "0" ]]; then
+            echo 1 > /proc/sys/net/ipv4/tcp_mtu_probing 2>/dev/null && applied_tcp+=" mtu_probing=1" || true
+        fi
+    fi
+    if [[ -r /proc/sys/net/ipv4/tcp_available_congestion_control && -w /proc/sys/net/ipv4/tcp_congestion_control ]]; then
+        avail_cc=" $(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true) "
+        cur_cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)
+        if [[ "$avail_cc" == *" bbr "* && ( "$cur_cc" == "cubic" || "$cur_cc" == "reno" ) ]]; then
+            want_bbr=1
+            if [[ -w /proc/sys/net/core/default_qdisc ]]; then
+                echo fq > /proc/sys/net/core/default_qdisc 2>/dev/null || true
+            fi
+            echo bbr > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null && applied_tcp+=" cc=bbr" || true
+        elif [[ "$cur_cc" == "bbr" ]]; then
+            want_bbr=1
+        fi
+    fi
+
+    if [[ -d /etc/sysctl.d && -w /etc/sysctl.d ]]; then
+        local conf="/etc/sysctl.d/99-xui-network.conf"
+        local tmp="${conf}.tmp.$$"
+        {
+            echo "# Managed by MaNixBlacks/x-ui — low-latency VPN TCP tuning"
+            echo "net.ipv4.tcp_fastopen = 3"
+            echo "net.ipv4.tcp_slow_start_after_idle = 0"
+            echo "net.ipv4.tcp_notsent_lowat = 131072"
+            echo "net.ipv4.tcp_mtu_probing = 1"
+            if (( want_bbr == 1 )); then
+                echo "net.core.default_qdisc = fq"
+                echo "net.ipv4.tcp_congestion_control = bbr"
+            fi
+        } > "$tmp" 2>/dev/null && mv -f "$tmp" "$conf" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+    fi
+
+    if [[ -n "$applied_tcp" ]]; then
+        echo "Network TCP latency tuned:${applied_tcp}"
+    fi
+}
+apply_tcp_latency_tuning
 
 NCPU=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
 [[ "$NCPU" =~ ^[0-9]+$ ]] && (( NCPU > 1 )) || exit 0

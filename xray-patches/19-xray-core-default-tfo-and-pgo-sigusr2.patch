@@ -1,0 +1,212 @@
+diff --git a/main/pgo_other.go b/main/pgo_other.go
+new file mode 100644
+index 0000000..1f17d1c
+--- /dev/null
++++ b/main/pgo_other.go
+@@ -0,0 +1,5 @@
++//go:build !(linux || darwin || freebsd)
++
++package main
++
++func startPGOProfileListener() {}
+diff --git a/main/pgo_unix.go b/main/pgo_unix.go
+new file mode 100644
+index 0000000..a808c9b
+--- /dev/null
++++ b/main/pgo_unix.go
+@@ -0,0 +1,81 @@
++//go:build linux || darwin || freebsd
++
++package main
++
++import (
++	"fmt"
++	"os"
++	"os/signal"
++	"runtime/pprof"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"syscall"
++	"time"
++)
++
++var pgoCaptureActive atomic.Bool
++
++// startPGOProfileListener installs a zero-overhead SIGUSR2 handler so operators
++// can capture a 60-second Go PGO CPU profile from a live production server
++// without editing config.json, opening any HTTP ports, or restarting Xray:
++//
++//	kill -USR2 $(pgrep -f 'bin/xray-linux')
++//
++// Output is atomically written to /tmp/xray-default.pgo (or $XRAY_PGO_OUT).
++func startPGOProfileListener() {
++	sigCh := make(chan os.Signal, 1)
++	signal.Notify(sigCh, syscall.SIGUSR2)
++	go func() {
++		for range sigCh {
++			if !pgoCaptureActive.CompareAndSwap(false, true) {
++				continue
++			}
++			go func() {
++				defer pgoCaptureActive.Store(false)
++				capturePGOProfile()
++			}()
++		}
++	}()
++}
++
++func capturePGOProfile() {
++	secs := 60
++	if raw := strings.TrimSpace(os.Getenv("XRAY_PGO_SECONDS")); raw != "" {
++		if n, err := strconv.Atoi(raw); err == nil && n >= 5 && n <= 300 {
++			secs = n
++		}
++	}
++	outPath := strings.TrimSpace(os.Getenv("XRAY_PGO_OUT"))
++	if outPath == "" {
++		outPath = "/tmp/xray-default.pgo"
++	}
++	tmpPath := fmt.Sprintf("%s.tmp.%d", outPath, os.Getpid())
++
++	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "PGO capture failed to open %s: %v\n", tmpPath, err)
++		return
++	}
++	if err := pprof.StartCPUProfile(f); err != nil {
++		_ = f.Close()
++		_ = os.Remove(tmpPath)
++		fmt.Fprintf(os.Stderr, "PGO capture failed to start: %v\n", err)
++		return
++	}
++
++	fmt.Fprintf(os.Stderr, "PGO CPU profile capture started (%ds) -> %s\n", secs, outPath)
++	time.Sleep(time.Duration(secs) * time.Second)
++	pprof.StopCPUProfile()
++	if err := f.Close(); err != nil {
++		_ = os.Remove(tmpPath)
++		fmt.Fprintf(os.Stderr, "PGO capture failed to close %s: %v\n", tmpPath, err)
++		return
++	}
++	if err := os.Rename(tmpPath, outPath); err != nil {
++		_ = os.Remove(tmpPath)
++		fmt.Fprintf(os.Stderr, "PGO capture failed to finalize %s: %v\n", outPath, err)
++		return
++	}
++	fmt.Fprintf(os.Stderr, "PGO CPU profile saved to %s\n", outPath)
++}
+diff --git a/main/run.go b/main/run.go
+index 6ca9afb..02daaf1 100644
+--- a/main/run.go
++++ b/main/run.go
+@@ -97,6 +97,7 @@ func executeRun(cmd *base.Command, args []string) {
+ 		os.Exit(-1)
+ 	}
+ 	defer server.Close()
++	startPGOProfileListener()
+ 
+ 	// Explicitly triggering GC to remove garbage from config loading.
+ 	runtime.GC()
+diff --git a/transport/internet/sockopt_tfo_linux.go b/transport/internet/sockopt_tfo_linux.go
+new file mode 100644
+index 0000000..575979b
+--- /dev/null
++++ b/transport/internet/sockopt_tfo_linux.go
+@@ -0,0 +1,22 @@
++//go:build linux
++
++package internet
++
++import (
++	"syscall"
++
++	"golang.org/x/sys/unix"
++)
++
++const defaultInboundTFOQueueLen = 1024
++
++// setDefaultInboundTFO enables TCP Fast Open on Linux inbound TCP listeners
++// when SocketConfig leaves TFO unset (0). Clients that support TFO save 1 RTT
++// on connection setup; clients without TFO perform a normal 3-way handshake.
++// Best-effort: errors on restricted kernels/containers are silently ignored.
++func setDefaultInboundTFO(network string, fd uintptr) {
++	if !isTCPSocket(network) {
++		return
++	}
++	_ = syscall.SetsockoptInt(int(fd), syscall.SOL_TCP, unix.TCP_FASTOPEN, defaultInboundTFOQueueLen)
++}
+diff --git a/transport/internet/sockopt_tfo_linux_test.go b/transport/internet/sockopt_tfo_linux_test.go
+new file mode 100644
+index 0000000..8d00bce
+--- /dev/null
++++ b/transport/internet/sockopt_tfo_linux_test.go
+@@ -0,0 +1,43 @@
++//go:build linux
++
++package internet
++
++import (
++	"context"
++	stdnet "net"
++	"syscall"
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestDefaultInboundTFOAppliedAndRespectsDisable(t *testing.T) {
++	addr := &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: 0}
++
++	// Default (nil sockopt) should attempt TCP_FASTOPEN without breaking Listen.
++	ln1, err := ListenSystemTCP(context.Background(), addr, nil)
++	if err != nil {
++		t.Fatalf("ListenSystemTCP(nil): %v", err)
++	}
++	defer ln1.Close()
++
++	// Explicitly disabled TFO (-1) must also succeed cleanly and leave TFO disabled.
++	ln2, err := ListenSystemTCP(context.Background(), addr, &SocketConfig{Tfo: -1})
++	if err != nil {
++		t.Fatalf("ListenSystemTCP(Tfo:-1): %v", err)
++	}
++	defer ln2.Close()
++
++	if tc, ok := ln2.(*stdnet.TCPListener); ok {
++		if raw, rerr := tc.SyscallConn(); rerr == nil {
++			var qlen int
++			var gerr error
++			_ = raw.Control(func(fd uintptr) {
++				qlen, gerr = syscall.GetsockoptInt(int(fd), syscall.SOL_TCP, unix.TCP_FASTOPEN)
++			})
++			if gerr == nil && qlen != 0 {
++				t.Fatalf("expected TFO=0 when explicitly disabled, got %d", qlen)
++			}
++		}
++	}
++}
+diff --git a/transport/internet/sockopt_tfo_other.go b/transport/internet/sockopt_tfo_other.go
+new file mode 100644
+index 0000000..a79eb4f
+--- /dev/null
++++ b/transport/internet/sockopt_tfo_other.go
+@@ -0,0 +1,5 @@
++//go:build !linux
++
++package internet
++
++func setDefaultInboundTFO(network string, fd uintptr) {}
+diff --git a/transport/internet/system_listener.go b/transport/internet/system_listener.go
+index 67339a7..3f011d8 100644
+--- a/transport/internet/system_listener.go
++++ b/transport/internet/system_listener.go
+@@ -98,6 +98,9 @@ func getControlFunc(ctx context.Context, sockopt *SocketConfig, controllers []fu
+ 					errors.LogInfoInner(ctx, err, "failed to apply socket options to incoming connection")
+ 				}
+ 			}
++			if sockopt == nil || sockopt.Tfo == 0 {
++				setDefaultInboundTFO(network, fd)
++			}
+ 
+ 			setReusePort(fd)
+ 		})

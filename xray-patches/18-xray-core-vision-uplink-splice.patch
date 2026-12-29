@@ -1,0 +1,660 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 03dde72..d27cbd7 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -165,6 +165,14 @@ func (r *cachedReader) Interrupt() {
+ 	common.Interrupt(r.reader)
+ }
+ 
++func (r *cachedReader) HasBufferedData() bool {
++	return r.hasCache.Load()
++}
++
++func (r *cachedReader) UnderlyingReader() buf.Reader {
++	return r.reader
++}
++
+ // DefaultDispatcher is a default implementation of Dispatcher.
+ type DefaultDispatcher struct {
+ 	ohm    outbound.Manager
+diff --git a/common/buf/io.go b/common/buf/io.go
+index 5d78002..ddc6be0 100644
+--- a/common/buf/io.go
++++ b/common/buf/io.go
+@@ -77,6 +77,18 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
+ 	}
+ }
+ 
++func (r *TimeoutWrapperReader) HasPendingAsyncRead() bool {
++	return r.done != nil
++}
++
++func (r *TimeoutWrapperReader) UplinkStatCounter() stats.Counter {
++	return r.Counter
++}
++
++func (r *TimeoutWrapperReader) UnderlyingReader() Reader {
++	return r.Reader
++}
++
+ // Writer extends io.Writer with MultiBuffer.
+ type Writer interface {
+ 	// WriteMultiBuffer writes a MultiBuffer into underlying writer.
+diff --git a/common/session/session.go b/common/session/session.go
+index 7de17d0..a8c99c8 100644
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -3,6 +3,7 @@ package session // import "github.com/xtls/xray-core/common/session"
+ 
+ import (
+ 	"math/rand"
++	"sync/atomic"
+ 
+ 	c "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/geodata"
+@@ -42,9 +43,13 @@ type Inbound struct {
+ 	Conn net.Conn
+ 	// Used by splice copy. Timer of the inbound buf copier. May be nil.
+ 	Timer *signal.ActivityTimer
+-	// CanSpliceCopy is a property for this connection
++	// CanSpliceCopy is a property for this connection (downlink)
+ 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
+ 	CanSpliceCopy int
++	// CanUplinkSpliceCopy tracks uplink splice eligibility independently of
++	// downlink so Vision reader/writer transitions never race each other.
++	// 0/3 = cannot, 2 = pending switch to raw direct copy, 1 = ready to splice.
++	CanUplinkSpliceCopy atomic.Int32
+ }
+ 
+ // Outbound is the metadata of an outbound connection.
+@@ -59,9 +64,11 @@ type Outbound struct {
+ 	Tag string
+ 	// Name of the outbound proxy that handles the connection.
+ 	Name string
+-	// CanSpliceCopy is a property for this connection
++	// CanSpliceCopy is a property for this connection (downlink)
+ 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
+ 	CanSpliceCopy int
++	// CanUplinkSpliceCopy tracks uplink splice eligibility independently of downlink.
++	CanUplinkSpliceCopy atomic.Int32
+ }
+ 
+ // SniffingRequest controls the behavior of content sniffing. They are from inbound config. Read-only
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+index 8a21b44..696b1f8 100644
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -320,6 +320,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 	}
+ 	ob.Name = "freedom"
+ 	ob.CanSpliceCopy = 1
++	if h.config.Fragment == nil {
++		ob.CanUplinkSpliceCopy.Store(1)
++	} else {
++		ob.CanUplinkSpliceCopy.Store(3)
++	}
+ 
+ 	if !h.usesDialerProxy && len(h.firewall) > 0 {
+ 		rule := h.firewall[0]
+@@ -512,6 +517,17 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 			}
+ 		}
+ 
++		if destination.Network == net.Network_TCP && h.config.Fragment == nil && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) {
++			var readConn net.Conn
++			if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
++				readConn = inbound.Conn
++			}
++			if err := proxy.CopyUplinkRawConnIfExist(ctx, input, readConn, conn, writer, timer); err != nil {
++				return errors.New("failed to process request").Base(err)
++			}
++			return nil
++		}
++
+ 		if err := buf.Copy(input, writer, buf.UpdateActivity(timer)); err != nil {
+ 			return errors.New("failed to process request").Base(err)
+ 		}
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index 771c47b..295222c 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -246,6 +246,13 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 	}
+ 
+ 	if *switchToDirectCopy {
++		// Drain any leftover BufferedReader buffer before swapping to raw TCP
++		// so uplink splice starts strictly at the next unread socket byte.
++		if br, ok := w.Reader.(*buf.BufferedReader); ok && !br.Buffer.IsEmpty() {
++			buffer, _ = buf.MergeMulti(buffer, br.Buffer)
++			br.Buffer = nil
++		}
++
+ 		// XTLS Vision processes TLS-like conn's input and rawInput
+ 		if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
+ 			buffer, _ = buf.MergeMulti(buffer, inputBuffer)
+@@ -262,9 +269,9 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 		w.rawInput = nil
+ 
+ 		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
+-			// if w.isUplink && inbound.CanSpliceCopy == 2 { // TODO: enable uplink splice
+-			// 	inbound.CanSpliceCopy = 1
+-			// }
++			if w.isUplink && inbound.CanUplinkSpliceCopy.Load() == 2 {
++				inbound.CanUplinkSpliceCopy.Store(1)
++			}
+ 			if !w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // ob need to be passed in due to context can have more than one ob
+ 				w.ob.CanSpliceCopy = 1
+ 			}
+@@ -319,6 +326,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 	var isPadding *bool
+ 	var switchToDirectCopy *bool
+ 	var spliceReadyInbound *session.Inbound
++	var spliceReadyOutbound *session.Outbound
+ 	var rest buf.MultiBuffer
+ 	if w.isUplink {
+ 		isPadding = &w.trafficState.Outbound.IsPadding
+@@ -333,9 +341,9 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 			if !w.isUplink && inbound.CanSpliceCopy == 2 {
+ 				spliceReadyInbound = inbound
+ 			}
+-			// if w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // TODO: enable uplink splice
+-			// 	w.ob.CanSpliceCopy = 1
+-			// }
++			if w.isUplink && w.ob != nil && w.ob.CanUplinkSpliceCopy.Load() == 2 {
++				spliceReadyOutbound = w.ob
++			}
+ 		}
+ 		SuppressOuterCloseNotify(w.conn)
+ 		rawConn, _, writerCounter := UnwrapRawConn(w.conn)
+@@ -421,6 +429,9 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 		// concurrent direct writes to the same TCP connection.
+ 		spliceReadyInbound.CanSpliceCopy = 1
+ 	}
++	if spliceReadyOutbound != nil && spliceReadyOutbound.CanUplinkSpliceCopy.Load() == 2 {
++		spliceReadyOutbound.CanUplinkSpliceCopy.Store(1)
++	}
+ 	return nil
+ }
+ 
+@@ -835,6 +846,164 @@ func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer sign
+ 	return nil
+ }
+ 
++type uplinkUnderlyingReader interface {
++	UnderlyingReader() buf.Reader
++}
++
++type uplinkBufferedChecker interface {
++	HasBufferedData() bool
++}
++
++type uplinkPendingAsyncChecker interface {
++	HasPendingAsyncRead() bool
++}
++
++type uplinkStatCounterProvider interface {
++	UplinkStatCounter() stats.Counter
++}
++
++// uplinkSpliceEnabled allows tests on non-Linux hosts to exercise the splice
++// state machine while restricting production execution to Linux/Android.
++var uplinkSpliceEnabled = runtime.GOOS == "linux" || runtime.GOOS == "android"
++
++// CopyUplinkRawConnIfExist transfers uplink traffic from input to writer and
++// automatically upgrades to Linux kernel splice(2) once both inbound and
++// outbound Vision/raw states reach CanUplinkSpliceCopy == 1 and all wrapper
++// buffers (sniffing cache, async timeout read, Vision input/rawInput) are empty.
++func CopyUplinkRawConnIfExist(ctx context.Context, input buf.Reader, readerConn net.Conn, writerConn net.Conn, writer buf.Writer, timer *signal.ActivityTimer) error {
++	if !uplinkSpliceEnabled || readerConn == nil || writerConn == nil {
++		return buf.Copy(input, writer, buf.UpdateActivity(timer))
++	}
++	rawReader, inReadCounter, _ := UnwrapRawConn(readerConn)
++	rawWriter, _, outWriteCounter := UnwrapRawConn(writerConn)
++	tc, ok := rawWriter.(*net.TCPConn)
++	if !ok || rawReader == nil {
++		return buf.Copy(input, writer, buf.UpdateActivity(timer))
++	}
++	// Go's net.TCPConn.ReadFrom only invokes Linux splice(2) for *net.TCPConn / *net.UnixConn.
++	switch rawReader.(type) {
++	case *net.TCPConn, *net.UnixConn:
++	default:
++		return buf.Copy(input, writer, buf.UpdateActivity(timer))
++	}
++
++	inbound := session.InboundFromContext(ctx)
++	if inbound == nil {
++		return buf.Copy(input, writer, buf.UpdateActivity(timer))
++	}
++	inState := inbound.CanUplinkSpliceCopy.Load()
++	if inState == 0 || inState == 3 {
++		return buf.Copy(input, writer, buf.UpdateActivity(timer))
++	}
++	outbounds := session.OutboundsFromContext(ctx)
++	if len(outbounds) == 0 {
++		return buf.Copy(input, writer, buf.UpdateActivity(timer))
++	}
++	for _, ob := range outbounds {
++		s := ob.CanUplinkSpliceCopy.Load()
++		if s == 0 || s == 3 {
++			return buf.Copy(input, writer, buf.UpdateActivity(timer))
++		}
++	}
++
++	// Inspect wrapper chain once outside the hot loop.
++	var bufCheck uplinkBufferedChecker
++	var asyncCheck uplinkPendingAsyncChecker
++	var userUplinkCounter stats.Counter
++	for cur := input; cur != nil; {
++		if bc, ok := cur.(uplinkBufferedChecker); ok && bufCheck == nil {
++			bufCheck = bc
++		}
++		if ac, ok := cur.(uplinkPendingAsyncChecker); ok && asyncCheck == nil {
++			asyncCheck = ac
++		}
++		if sc, ok := cur.(uplinkStatCounterProvider); ok && userUplinkCounter == nil {
++			userUplinkCounter = sc.UplinkStatCounter()
++		}
++		if next, ok := cur.(uplinkUnderlyingReader); ok {
++			cur = next.UnderlyingReader()
++		} else {
++			break
++		}
++	}
++
++	for {
++		inReady := inbound.CanUplinkSpliceCopy.Load()
++		if inReady == 3 {
++			return buf.Copy(input, writer, buf.UpdateActivity(timer))
++		}
++		splice := inReady == 1
++		if splice {
++			for _, ob := range outbounds {
++				s := ob.CanUplinkSpliceCopy.Load()
++				if s == 3 {
++					return buf.Copy(input, writer, buf.UpdateActivity(timer))
++				}
++				if s != 1 {
++					splice = false
++					break
++				}
++			}
++		}
++		if splice && bufCheck != nil && bufCheck.HasBufferedData() {
++			splice = false
++		}
++		if splice && asyncCheck != nil && asyncCheck.HasPendingAsyncRead() {
++			splice = false
++		}
++		if splice {
++			errors.LogDebug(ctx, "CopyUplinkRawConn splice")
++			timer.SetTimeout(24 * time.Hour)
++			if inbound.Timer != nil {
++				inbound.Timer.SetTimeout(24 * time.Hour)
++			}
++			stop := context.AfterFunc(ctx, func() {
++				now := time.Now()
++				_ = rawReader.SetReadDeadline(now)
++				_ = tc.SetWriteDeadline(now)
++			})
++			defer stop()
++
++			lr := io.LimitedReader{R: rawReader}
++			for {
++				lr.N = maxSpliceSize
++				w, err := tc.ReadFrom(&lr)
++				if w > 0 {
++					if inReadCounter != nil {
++						inReadCounter.Add(w)
++					}
++					if outWriteCounter != nil {
++						outWriteCounter.Add(w)
++					}
++					if userUplinkCounter != nil {
++						userUplinkCounter.Add(w)
++					}
++				}
++				if err != nil && errors.Cause(err) != io.EOF {
++					return err
++				}
++				if err != nil || w < maxSpliceSize {
++					return nil
++				}
++			}
++		}
++
++		buffer, err := input.ReadMultiBuffer()
++		if !buffer.IsEmpty() {
++			timer.Update()
++			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
++				return werr
++			}
++		}
++		if err != nil {
++			if errors.Cause(err) == io.EOF {
++				return nil
++			}
++			return err
++		}
++	}
++}
++
+ func IsRAWTransportWithoutSecurity(conn stat.Connection) bool {
+ 	iConn := stat.TryUnwrapStatsConn(conn)
+ 	iConn = internet.UnwrapTcpMask(iConn)
+diff --git a/proxy/socks/client.go b/proxy/socks/client.go
+index 57b5bdf..8398ebd 100644
+--- a/proxy/socks/client.go
++++ b/proxy/socks/client.go
+@@ -146,9 +146,18 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
+ 	var requestFunc func() error
+ 	var responseFunc func() error
+ 	if request.Command == protocol.RequestCommandTCP {
++		ob.CanUplinkSpliceCopy.Store(1)
+ 		requestFunc = func() error {
+ 			defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
+-			return buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
++			writer := buf.NewWriter(conn)
++			if useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) {
++				var readConn net.Conn
++				if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
++					readConn = inbound.Conn
++				}
++				return proxy.CopyUplinkRawConnIfExist(ctx, link.Reader, readConn, conn, writer, timer)
++			}
++			return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
+ 		}
+ 		responseFunc = func() error {
+ 			ob.CanSpliceCopy = 1
+diff --git a/proxy/uplink_splice_test.go b/proxy/uplink_splice_test.go
+new file mode 100644
+index 0000000..a93994b
+--- /dev/null
++++ b/proxy/uplink_splice_test.go
+@@ -0,0 +1,207 @@
++package proxy
++
++import (
++	"bytes"
++	"context"
++	"io"
++	stdnet "net"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/signal"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++type atomicTestCounter struct {
++	v atomic.Int64
++}
++
++func (c *atomicTestCounter) Value() int64       { return c.v.Load() }
++func (c *atomicTestCounter) Set(v int64) int64  { return c.v.Swap(v) }
++func (c *atomicTestCounter) Add(v int64) int64  { return c.v.Add(v) }
++
++// transitionTestReader mimics VisionReader + BufferedReader: reads the first
++// chunk through the stat wrapper, then flips inbound.CanUplinkSpliceCopy = 1
++// while returning the first chunk so CopyUplinkRawConnIfExist must flush it
++// before switching to raw TCP ReadFrom/splice.
++type transitionTestReader struct {
++	conn      stdnet.Conn
++	inbound   *session.Inbound
++	firstDone bool
++}
++
++func (r *transitionTestReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	b := buf.New()
++	n, err := b.ReadFrom(r.conn)
++	if n == 0 {
++		b.Release()
++		return nil, err
++	}
++	if !r.firstDone {
++		r.firstDone = true
++		r.inbound.CanUplinkSpliceCopy.Store(1)
++	}
++	return buf.MultiBuffer{b}, err
++}
++
++func makeLoopbackTCPPair(t *testing.T) (*stdnet.TCPConn, *stdnet.TCPConn) {
++	t.Helper()
++	ln, err := stdnet.ListenTCP("tcp", &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	done := make(chan *stdnet.TCPConn, 1)
++	go func() {
++		c, _ := ln.AcceptTCP()
++		done <- c
++	}()
++
++	cli, err := stdnet.DialTCP("tcp", nil, ln.Addr().(*stdnet.TCPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := <-done
++	if srv == nil {
++		t.Fatal("AcceptTCP failed")
++	}
++	t.Cleanup(func() {
++		_ = cli.Close()
++		_ = srv.Close()
++	})
++	return cli, srv
++}
++
++func TestCopyUplinkRawConnIfExistTransitionAndStats(t *testing.T) {
++	orig := uplinkSpliceEnabled
++	uplinkSpliceEnabled = true
++	t.Cleanup(func() { uplinkSpliceEnabled = orig })
++
++	clientIn, serverIn := makeLoopbackTCPPair(t)
++	serverOut, remoteOut := makeLoopbackTCPPair(t)
++
++	inCounter := &atomicTestCounter{}
++	outCounter := &atomicTestCounter{}
++	userCounter := &atomicTestCounter{}
++
++	inStatConn := &stat.CounterConnection{
++		Connection:  serverIn,
++		ReadCounter: inCounter,
++	}
++	outStatConn := &stat.CounterConnection{
++		Connection:   serverOut,
++		WriteCounter: outCounter,
++	}
++
++	inbound := &session.Inbound{
++		Conn:          inStatConn,
++		CanSpliceCopy: 2, // downlink must remain untouched!
++	}
++	inbound.CanUplinkSpliceCopy.Store(2)
++
++	ob := &session.Outbound{CanSpliceCopy: 1}
++	ob.CanUplinkSpliceCopy.Store(1)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	ctx = session.ContextWithInbound(ctx, inbound)
++	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
++	timer := signal.CancelAfterInactivity(ctx, cancel, 5*time.Second)
++
++	twr := &buf.TimeoutWrapperReader{
++		Reader:  &transitionTestReader{conn: inStatConn, inbound: inbound},
++		Counter: userCounter,
++	}
++
++	firstPayload := []byte("HELLO-VISION-PRE-SPLICE-CHUNK")
++	secondPayload := bytes.Repeat([]byte("SPLICED-UPLINK-DATA-"), 1500) // 30 KiB
++
++	copyErr := make(chan error, 1)
++	go func() {
++		copyErr <- CopyUplinkRawConnIfExist(ctx, twr, inStatConn, outStatConn, buf.NewWriter(outStatConn), timer)
++	}()
++
++	// Send first chunk (triggers Vision -> direct copy transition).
++	if _, err := clientIn.Write(firstPayload); err != nil {
++		t.Fatal(err)
++	}
++	gotFirst := make([]byte, len(firstPayload))
++	if _, err := io.ReadFull(remoteOut, gotFirst); err != nil {
++		t.Fatalf("read first chunk: %v", err)
++	}
++	if !bytes.Equal(gotFirst, firstPayload) {
++		t.Fatalf("first chunk mismatch: got %q, want %q", gotFirst, firstPayload)
++	}
++
++	// Send second chunk (must travel via raw TCP ReadFrom/splice) and close client write.
++	if _, err := clientIn.Write(secondPayload); err != nil {
++		t.Fatal(err)
++	}
++	_ = clientIn.CloseWrite()
++
++	gotSecond := make([]byte, len(secondPayload))
++	if _, err := io.ReadFull(remoteOut, gotSecond); err != nil {
++		t.Fatalf("read second chunk: %v", err)
++	}
++	if !bytes.Equal(gotSecond, secondPayload) {
++		t.Fatalf("second chunk mismatch")
++	}
++
++	select {
++	case err := <-copyErr:
++		if err != nil {
++			t.Fatalf("CopyUplinkRawConnIfExist returned error: %v", err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("CopyUplinkRawConnIfExist did not finish after EOF")
++	}
++
++	// Verify exact byte accounting across pre-splice + spliced phases with zero double counting.
++	wantTotal := int64(len(firstPayload) + len(secondPayload))
++	if inCounter.Value() != wantTotal || outCounter.Value() != wantTotal || userCounter.Value() != wantTotal {
++		t.Fatalf("stats mismatch: in=%d out=%d user=%d, want all=%d",
++			inCounter.Value(), outCounter.Value(), userCounter.Value(), wantTotal)
++	}
++
++	// Verify downlink CanSpliceCopy was NOT mutated by uplink splice transition.
++	if inbound.CanSpliceCopy != 2 {
++		t.Fatalf("downlink CanSpliceCopy was mutated to %d, want 2", inbound.CanSpliceCopy)
++	}
++}
++
++func TestCopyUplinkRawConnIfExistCancelUnblocksSplice(t *testing.T) {
++	orig := uplinkSpliceEnabled
++	uplinkSpliceEnabled = true
++	t.Cleanup(func() { uplinkSpliceEnabled = orig })
++
++	_, serverIn := makeLoopbackTCPPair(t)
++	serverOut, _ := makeLoopbackTCPPair(t)
++
++	inbound := &session.Inbound{Conn: serverIn}
++	inbound.CanUplinkSpliceCopy.Store(1)
++	ob := &session.Outbound{}
++	ob.CanUplinkSpliceCopy.Store(1)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	ctx = session.ContextWithInbound(ctx, inbound)
++	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
++	timer := signal.CancelAfterInactivity(ctx, cancel, 5*time.Second)
++
++	done := make(chan error, 1)
++	go func() {
++		done <- CopyUplinkRawConnIfExist(ctx, buf.NewReader(serverIn), serverIn, serverOut, buf.NewWriter(serverOut), timer)
++	}()
++
++	time.Sleep(30 * time.Millisecond)
++	cancel()
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("CopyUplinkRawConnIfExist hung after context cancel while in splice")
++	}
++}
+diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
+index ff75ef5..af55bf6 100644
+--- a/proxy/vless/inbound/inbound.go
++++ b/proxy/vless/inbound/inbound.go
+@@ -609,17 +609,20 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 	case vless.XRV:
+ 		if account.Flow == requestAddons.Flow {
+ 			inbound.CanSpliceCopy = 2
++			inbound.CanUplinkSpliceCopy.Store(2)
+ 			switch request.Command {
+ 			case protocol.RequestCommandUDP:
+ 				return errors.New(requestAddons.Flow + " doesn't support UDP")
+ 			case protocol.RequestCommandMux, protocol.RequestCommandRvs:
+ 				inbound.CanSpliceCopy = 3
++				inbound.CanUplinkSpliceCopy.Store(3)
+ 				fallthrough // we will break Mux connections that contain TCP requests
+ 			case protocol.RequestCommandTCP:
+ 				var target net.Conn
+ 				if commonConn, ok := connection.(*encryption.CommonConn); ok {
+ 					if _, ok := commonConn.Conn.(*encryption.XorConn); ok || !proxy.IsRAWTransportWithoutSecurity(iConn) {
+ 						inbound.CanSpliceCopy = 3 // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
++						inbound.CanUplinkSpliceCopy.Store(3)
+ 					}
+ 					target = commonConn
+ 				} else if tlsConn, ok := iConn.(*tls.Conn); ok {
+@@ -639,6 +642,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 		}
+ 	case "":
+ 		inbound.CanSpliceCopy = 3
++		inbound.CanUplinkSpliceCopy.Store(3)
+ 		if account.Flow == vless.XRV && (request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, reader.Buffer)) {
+ 			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
+ 		}
+diff --git a/proxy/vless/outbound/outbound.go b/proxy/vless/outbound/outbound.go
+index 3b89697..89e5c27 100644
+--- a/proxy/vless/outbound/outbound.go
++++ b/proxy/vless/outbound/outbound.go
+@@ -287,13 +287,16 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+ 		fallthrough
+ 	case vless.XRV:
+ 		ob.CanSpliceCopy = 2
++		ob.CanUplinkSpliceCopy.Store(2)
+ 		switch request.Command {
+ 		case protocol.RequestCommandUDP:
++			ob.CanUplinkSpliceCopy.Store(3)
+ 		case protocol.RequestCommandTCP, protocol.RequestCommandMux, protocol.RequestCommandRvs:
+ 			var target net.Conn
+ 			if commonConn, ok := conn.(*encryption.CommonConn); ok {
+ 				if _, ok := commonConn.Conn.(*encryption.XorConn); ok || !proxy.IsRAWTransportWithoutSecurity(iConn) {
+ 					ob.CanSpliceCopy = 3 // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
++					ob.CanUplinkSpliceCopy.Store(3)
+ 				}
+ 				target = commonConn
+ 			} else if tlsConn, ok := iConn.(*tls.Conn); ok {
+@@ -311,6 +314,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+ 		}
+ 	default:
+ 		ob.CanSpliceCopy = 3
++		ob.CanUplinkSpliceCopy.Store(3)
+ 	}
+ 
+ 	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
+@@ -417,7 +421,16 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+ 			return errors.New("failed to write A request payload").Base(err)
+ 		}
+ 
+-		err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))
++		var err error
++		if requestAddons.Flow == vless.XRV && !singleXUDP {
++			var readConn net.Conn
++			if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
++				readConn = inbound.Conn
++			}
++			err = proxy.CopyUplinkRawConnIfExist(ctx, clientReader, readConn, conn, serverWriter, timer)
++		} else {
++			err = buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))
++		}
+ 		if err != nil {
+ 			return errors.New("failed to transfer request payload").Base(err)
+ 		}
