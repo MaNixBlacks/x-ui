@@ -90,7 +90,8 @@ jobs:
             22-xray-core-vless-outbound-preconnect-and-reality-reflect.patch \
             23-xray-core-long-uptime-stats-keepalive-dns-cap.patch \
             24-xray-core-xudp-and-sequential-writer-coalescing.patch \
-            25-xray-core-freedom-udp-mmsg-batching.patch; do
+            25-xray-core-freedom-udp-mmsg-batching.patch \
+            26-xray-core-sniff-nodata-original-ip-fallback.patch; do
             git -C "$WORK/Xray-core" apply --check "$PATCH_DIR/$p"
             git -C "$WORK/Xray-core" apply "$PATCH_DIR/$p"
           done

@@ -40,7 +40,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.18
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.19
 ```
 
 ### После установки
@@ -59,6 +59,12 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-30 17:50 (UTC+3)` — Релиз [`v3.13.0.19`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.19) — Автофолбэк на исходный IP при нерезолвящемся SNI (фикс Cloudflare Tunnel / `cloudflared` TCP + QUIC)
+- **Умный фолбэк на исходный IP в `freedom` + поддержка каскадов в `dispatcher` (патч `26-xray-core-sniff-nodata-original-ip-fallback.patch`):**
+  - Если клиент подключался по реальному IP (`OriginalTarget`), серверный `sniffing` перезаписал цель на служебный SNI без публичных A/AAAA-записей (например, `h2.cftunnel.com` / `quic.cftunnel.com` у `cloudflared`, либо любой другой сервис со служебным/нерезолвящимся SNI), и DNS вернул `NODATA` / `NXDOMAIN` — `freedom` автоматически и без лишних ретраев подключается к исходному реальному IP (`TCP` и `UDP`), сохраняя все правила фаервола (`geoip:private` и др.) и исключая FakeDNS-диапазоны (`198.18.0.0/15`, `fc00::/18`).
+  - Для `*.cftunnel.com` при наличии реального исходного IP в `DefaultDispatcher` автоматически сохраняется `routeOnly`-семантика (`ob.RouteTarget`), чтобы Cloudflare Tunnel работал без сбоев **и на прямых, и на каскадных нодах**.
+  - Для всех обычных сайтов и защиты от отравленного DNS провайдеров поведение не меняется на 100%.
 
 ### `2026-12-30 02:25 (UTC+3)` — Релиз [`v3.13.0.18`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.18) — Глубокая CPU-оптимизация XUDP/QUIC, Linux `recvmmsg`/`sendmmsg`, `AES-128-GCM` на AES-NI и буферизация чтения REALITY
 - **Коалесинг XUDP и `SequentialWriter` (патч `24-xray-core-xudp-and-sequential-writer-coalescing.patch`):**

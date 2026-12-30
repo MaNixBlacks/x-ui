@@ -1,0 +1,570 @@
+diff --git a/app/dispatcher/cftunnel_routeonly_test.go b/app/dispatcher/cftunnel_routeonly_test.go
+new file mode 100644
+index 0000000..928eede
+--- /dev/null
++++ b/app/dispatcher/cftunnel_routeonly_test.go
+@@ -0,0 +1,26 @@
++package dispatcher
++
++import (
++	"testing"
++
++	"github.com/xtls/xray-core/common/net"
++)
++
++func TestIsServiceSNIRouteOnly(t *testing.T) {
++	ip := net.ParseAddress("198.41.192.7")
++	dom := net.DomainAddress("h2.cftunnel.com")
++
++	for _, name := range []string{"h2.cftunnel.com", "quic.cftunnel.com", "cftunnel.com", "H2.CFTUNNEL.COM."} {
++		if !isServiceSNIRouteOnly(name, ip) {
++			t.Fatalf("expected %q with IP orig target to use routeOnly", name)
++		}
++		if isServiceSNIRouteOnly(name, dom) {
++			t.Fatalf("expected %q with domain orig target NOT to trigger IP-preserving routeOnly", name)
++		}
++	}
++	for _, normal := range []string{"google.com", "notcftunnel.com", "youtube.com"} {
++		if isServiceSNIRouteOnly(normal, ip) {
++			t.Fatalf("normal domain %q must NOT trigger service SNI routeOnly", normal)
++		}
++	}
++}
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index fee25a6..904efe6 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -337,6 +337,19 @@ func trackOnlineIPAddr(ctx context.Context, om stats.OnlineMap, addr net.Address
+ 	context.AfterFunc(ctx, func() { om.RemoveIP(ipStr) })
+ }
+ 
++// isServiceSNIRouteOnly reports whether a sniffed domain is a well-known
++// service-only SNI with no public A/AAAA records (such as Cloudflare Tunnel's
++// h2.cftunnel.com / quic.cftunnel.com). Preserving the original IP in ob.Target
++// while setting ob.RouteTarget lets both direct and multi-hop cascade servers
++// route on the SNI without losing the real IP across VLESS outbound hops.
++func isServiceSNIRouteOnly(domain string, origAddr net.Address) bool {
++	if origAddr == nil || !origAddr.Family().IsIP() {
++		return false
++	}
++	d := strings.ToLower(strings.TrimSuffix(domain, "."))
++	return d == "cftunnel.com" || strings.HasSuffix(d, ".cftunnel.com")
++}
++
+ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResult, request session.SniffingRequest, destination net.Destination) bool {
+ 	domain := result.Domain()
+ 	if domain == "" {
+@@ -424,7 +437,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 				if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+ 					isFakeIP = true
+ 				}
+-				if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
++				if (sniffingRequest.RouteOnly || isServiceSNIRouteOnly(domain, ob.OriginalTarget.Address)) && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
+ 					ob.RouteTarget = destination
+ 				} else {
+ 					ob.Target = destination
+@@ -489,7 +502,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+ 				isFakeIP = true
+ 			}
+-			if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
++			if (sniffingRequest.RouteOnly || isServiceSNIRouteOnly(domain, ob.OriginalTarget.Address)) && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
+ 				ob.RouteTarget = destination
+ 			} else {
+ 				ob.Target = destination
+diff --git a/proxy/freedom/dns_fallback_test.go b/proxy/freedom/dns_fallback_test.go
+new file mode 100644
+index 0000000..94437d8
+--- /dev/null
++++ b/proxy/freedom/dns_fallback_test.go
+@@ -0,0 +1,188 @@
++package freedom
++
++import (
++	"context"
++	"io"
++	stdnet "net"
++	"testing"
++	"time"
++
++	dns "github.com/xtls/xray-core/app/dns/types"
++	"github.com/xtls/xray-core/app/policy"
++	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/pipe"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++func TestIsDNSNotFoundErrAndFakeIPFilter(t *testing.T) {
++	if !isDNSNotFoundErr(dns.ErrEmptyResponse) {
++		t.Fatalf("expected ErrEmptyResponse to trigger fallback")
++	}
++	if !isDNSNotFoundErr(errors.New("wrapped").Base(dns.ErrEmptyResponse)) {
++		t.Fatalf("expected wrapped ErrEmptyResponse to trigger fallback")
++	}
++	if !isDNSNotFoundErr(dns.RCodeError(3)) {
++		t.Fatalf("expected NXDOMAIN (RCODE 3) to trigger fallback")
++	}
++	if isDNSNotFoundErr(dns.RCodeError(2)) {
++		t.Fatalf("SERVFAIL (RCODE 2) must NOT trigger fallback")
++	}
++	if !isDNSNotFoundErr(&stdnet.DNSError{IsNotFound: true, Err: "no such host"}) {
++		t.Fatalf("expected net.DNSError{IsNotFound:true} to trigger fallback")
++	}
++	if isDNSNotFoundErr(&stdnet.DNSError{IsTimeout: true, Err: "i/o timeout"}) {
++		t.Fatalf("DNS timeout must NOT trigger fallback")
++	}
++
++	// Cloudflare Tunnel real IP must be eligible for fallback.
++	if isFakeOrUnspecifiedIP(net.ParseAddress("198.41.192.7")) {
++		t.Fatalf("198.41.192.7 must be eligible for fallback")
++	}
++	// FakeDNS pools and unspecified addresses must be excluded.
++	for _, blocked := range []string{"198.18.0.1", "198.19.255.254", "fc00::1", "0.0.0.0", "::"} {
++		if !isFakeOrUnspecifiedIP(net.ParseAddress(blocked)) {
++			t.Fatalf("%s must be excluded from OriginalTarget IP fallback", blocked)
++		}
++	}
++}
++
++type stubDialer struct {
++	dialFn func(ctx context.Context, dest net.Destination) (stat.Connection, error)
++}
++
++func (d stubDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
++	return d.dialFn(ctx, dest)
++}
++
++func TestFreedomTCPFallbackToOriginalIPOnDNSNotFound(t *testing.T) {
++	ln, err := stdnet.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("Listen: %v", err)
++	}
++	defer ln.Close()
++
++	srvDone := make(chan struct{})
++	go func() {
++		defer close(srvDone)
++		c, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer c.Close()
++		var tmp [4]byte
++		if _, err := io.ReadFull(c, tmp[:]); err == nil {
++			_, _ = c.Write([]byte("PONG"))
++		}
++	}()
++
++	srvAddr := ln.Addr().(*stdnet.TCPAddr)
++	var dialed []net.Destination
++
++	pm, err := policy.New(context.Background(), &policy.Config{})
++	if err != nil {
++		t.Fatalf("policy.New: %v", err)
++	}
++	h := &Handler{
++		config:        &Config{},
++		policyManager: pm,
++		parent: &proxyman.Handler{
++			StreamSettings: &internet.MemoryStreamConfig{},
++			Transport: stubDialer{dialFn: func(ctx context.Context, dest net.Destination) (stat.Connection, error) {
++				dialed = append(dialed, dest)
++				if dest.Address.Family().IsDomain() {
++					return nil, &stdnet.DNSError{Name: dest.Address.Domain(), IsNotFound: true, Err: "no such host"}
++				}
++				c, err := stdnet.Dial("tcp4", dest.NetAddr())
++				return c, err
++			}},
++		},
++	}
++
++	reqR, reqW := pipe.New()
++	respR, respW := pipe.New()
++	ob := &session.Outbound{
++		OriginalTarget: net.TCPDestination(net.IPAddress(srvAddr.IP), net.Port(srvAddr.Port)),
++		Target:         net.TCPDestination(net.DomainAddress("h2.cftunnel.invalid"), net.Port(srvAddr.Port)),
++	}
++	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob}), 5*time.Second)
++	defer cancel()
++
++	go func() {
++		b := buf.New()
++		_, _ = b.Write([]byte("PING"))
++		_ = reqW.WriteMultiBuffer(buf.MultiBuffer{b})
++		_ = reqW.Close()
++	}()
++
++	errCh := make(chan error, 1)
++	go func() {
++		errCh <- h.Process(ctx, &buf.Link{Reader: reqR, Writer: respW})
++	}()
++
++	mb, err := respR.ReadMultiBuffer()
++	if err != nil {
++		t.Fatalf("ReadMultiBuffer: %v (dialed=%v)", err, dialed)
++	}
++	got := string(mb[0].Bytes())
++	buf.ReleaseMulti(mb)
++	if got != "PONG" {
++		t.Fatalf("got %q, want PONG", got)
++	}
++	<-srvDone
++	if err := <-errCh; err != nil {
++		t.Fatalf("Process returned error: %v", err)
++	}
++	if len(dialed) != 2 || !dialed[0].Address.Family().IsDomain() || dialed[1].Address != ob.OriginalTarget.Address {
++		t.Fatalf("unexpected dial sequence: %+v", dialed)
++	}
++}
++
++func TestFreedomFallbackRespectsFirewallBlockRule(t *testing.T) {
++	pm, err := policy.New(context.Background(), &policy.Config{})
++	if err != nil {
++		t.Fatalf("policy.New: %v", err)
++	}
++	blockPrivate, err := buildRule(&FirewallConfig{
++		Action: RuleAction_Block,
++		Ip:     []*geodata.IPRule{{Value: &geodata.IPRule_Custom{Custom: &geodata.CIDRRule{Cidr: &geodata.CIDR{Ip: []byte{127, 0, 0, 0}, Prefix: 8}}}}},
++	})
++	if err != nil {
++		t.Fatalf("buildRule: %v", err)
++	}
++	dialCount := 0
++	h := &Handler{
++		config:        &Config{},
++		policyManager: pm,
++		firewall:      []*Firewall{blockPrivate},
++		parent: &proxyman.Handler{
++			StreamSettings: &internet.MemoryStreamConfig{},
++			Transport: stubDialer{dialFn: func(ctx context.Context, dest net.Destination) (stat.Connection, error) {
++				dialCount++
++				return nil, &stdnet.DNSError{Name: dest.Address.String(), IsNotFound: true, Err: "no such host"}
++			}},
++		},
++	}
++
++	reqR, reqW := pipe.New()
++	_ = reqW.Close()
++	_, respW := pipe.New()
++	ob := &session.Outbound{
++		OriginalTarget: net.TCPDestination(net.ParseAddress("127.0.0.1"), 7844),
++		Target:         net.TCPDestination(net.DomainAddress("invalid..host"), 7844),
++	}
++	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob}), 5*time.Second)
++	defer cancel()
++
++	if err := h.Process(ctx, &buf.Link{Reader: reqR, Writer: respW}); err != nil {
++		t.Fatalf("Process with firewall blackhole returned err: %v", err)
++	}
++	if dialCount != 0 {
++		t.Fatalf("blocked fallback IP must never be dialed; dialCount=%d", dialCount)
++	}
++}
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+index e6a11d1..772ab16 100644
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"crypto/rand"
++	goerrors "errors"
+ 	"io"
+ 	stdnet "net"
+ 	"net/http"
+@@ -13,6 +14,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	dns "github.com/xtls/xray-core/app/dns/types"
+ 	"github.com/xtls/xray-core/app/policy"
+ 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+ 	"github.com/xtls/xray-core/app/stats"
+@@ -314,6 +316,52 @@ func isValidAddress(addr *net.IPOrDomain) bool {
+ 	return a != net.AnyIP && a != net.AnyIPv6
+ }
+ 
++func isFakeOrUnspecifiedIP(addr net.Address) bool {
++	ip, ok := net.NetipAddr(addr)
++	if !ok {
++		return true
++	}
++	ip = ip.Unmap()
++	if !ip.IsValid() || ip.IsUnspecified() {
++		return true
++	}
++	// Exclude FakeDNS ranges (RFC 2544 198.18.0.0/15 and fc00::/18).
++	if ip.Is4() {
++		b := ip.As4()
++		if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
++			return true
++		}
++	} else {
++		b := ip.As16()
++		if b[0] == 0xfc && b[1] == 0x00 && (b[2]&0xc0) == 0 {
++			return true
++		}
++	}
++	return false
++}
++
++func isDNSNotFoundErr(err error) bool {
++	if err == nil {
++		return false
++	}
++	if goerrors.Is(err, dns.ErrEmptyResponse) || dns.RCodeFromError(err) == 3 {
++		return true
++	}
++	var dnsErr *stdnet.DNSError
++	if goerrors.As(err, &dnsErr) && dnsErr.IsNotFound {
++		return true
++	}
++	if cause := errors.Cause(err); cause != nil && cause != err {
++		if goerrors.Is(cause, dns.ErrEmptyResponse) || dns.RCodeFromError(cause) == 3 {
++			return true
++		}
++		if goerrors.As(cause, &dnsErr) && dnsErr.IsNotFound {
++			return true
++		}
++	}
++	return false
++}
++
+ // Process implements proxy.Outbound.
+ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 	outbounds := session.OutboundsFromContext(ctx)
+@@ -348,11 +396,13 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 	}
+ 	outGateway := ob.Gateway
+ 	UDPOverride := net.UDPDestination(nil, 0)
++	destAddrOverridden := false
+ 	if h.config.DestinationOverride != nil {
+ 		server := h.config.DestinationOverride.Server
+ 		if isValidAddress(server.Address) {
+ 			destination.Address = server.Address.AsAddress()
+ 			UDPOverride.Address = destination.Address
++			destAddrOverridden = true
+ 		}
+ 		if server.Port != 0 {
+ 			destination.Port = net.Port(server.Port)
+@@ -360,6 +410,16 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 		}
+ 	}
+ 
++	// If sniffing replaced an original real IP with a service SNI that has no
++	// public A/AAAA DNS records (e.g. cloudflared h2.cftunnel.com / quic.cftunnel.com),
++	// remember the original IP for safe fallback when DNS returns NODATA/NXDOMAIN.
++	var origFallbackAddr net.Address
++	if !destAddrOverridden && destination.Address.Family().IsDomain() &&
++		ob.OriginalTarget.IsValid() && ob.OriginalTarget.Address.Family().IsIP() &&
++		!isFakeOrUnspecifiedIP(ob.OriginalTarget.Address) {
++		origFallbackAddr = ob.OriginalTarget.Address
++	}
++
+ 	if h.resolveStrategy.HasStrategy() && session.SkipDNSResolveFromContext(ctx) {
+ 		errors.LogInfo(ctx, "DNS-origin connection to ", destination, " may recursively resolve with sockopt.domainStrategy ", h.resolveStrategy)
+ 	}
+@@ -371,6 +431,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 	var blockedDest *net.Destination
+ 	var blockedRule *Firewall
+ 	var preResolved bool
++	var usedOrigFallback bool
+ 	var sockopt *internet.SocketConfig
+ 	if h.parent != nil && h.parent.StreamSettings != nil {
+ 		sockopt = h.parent.StreamSettings.SocketSettings
+@@ -381,33 +442,47 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 		dialDest := destination
+ 		preResolved = false
+ 		fallbackDomain := false
++		usedOrigFallback = false
+ 		if destination.Address.Family().IsDomain() {
+ 			if defaultRule != nil || len(h.firewall) > 0 {
+ 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
+ 					ips, err := internet.LookupForIP(ctx, destination.Address.Domain(), strategy, outGateway)
+ 					if err != nil { // non-force may still dial with system DNS
+ 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
+-						if strategy.ForceIP() {
+-							return err // retry
+-						}
+-					}
+-					for _, ip := range ips {
+-						if addr := net.IPAddress(ip); addr != nil {
+-							if rule := h.matchRule(destination.Network, addr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
++						if origFallbackAddr != nil && isDNSNotFoundErr(err) {
++							if rule := h.matchRule(destination.Network, origFallbackAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+ 								blockedDest = &destination
+-								blockedDest.Address = addr
++								blockedDest.Address = origFallbackAddr
+ 								blockedRule = rule
+ 								return nil
+ 							}
++							dialDest.Address = origFallbackAddr
++							preResolved = true
++							usedOrigFallback = true
++							errors.LogInfo(ctx, "DNS returned no records for sniffed domain ", destination.Address.Domain(), ", falling back to original IP ", origFallbackAddr)
++						} else if strategy.ForceIP() {
++							return err // retry
+ 						}
+ 					}
+-					if canPreResolveTCP && len(ips) > 0 {
+-						happyEyeballs := sockopt != nil && sockopt.HappyEyeballs != nil &&
+-							sockopt.HappyEyeballs.TryDelayMs > 0 && sockopt.HappyEyeballs.MaxConcurrentTry > 0 && len(ips) >= 2
+-						if !happyEyeballs {
+-							if addr := net.IPAddress(ips[dice.Roll(len(ips))]); addr != nil {
+-								dialDest.Address = addr
+-								preResolved = true
++					if !usedOrigFallback {
++						for _, ip := range ips {
++							if addr := net.IPAddress(ip); addr != nil {
++								if rule := h.matchRule(destination.Network, addr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
++									blockedDest = &destination
++									blockedDest.Address = addr
++									blockedRule = rule
++									return nil
++								}
++							}
++						}
++						if canPreResolveTCP && len(ips) > 0 {
++							happyEyeballs := sockopt != nil && sockopt.HappyEyeballs != nil &&
++								sockopt.HappyEyeballs.TryDelayMs > 0 && sockopt.HappyEyeballs.MaxConcurrentTry > 0 && len(ips) >= 2
++							if !happyEyeballs {
++								if addr := net.IPAddress(ips[dice.Roll(len(ips))]); addr != nil {
++									dialDest.Address = addr
++									preResolved = true
++								}
+ 							}
+ 						}
+ 					}
+@@ -415,31 +490,45 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 					addrs, err := net.DefaultResolver.LookupIPAddr(ctx, destination.Address.Domain())
+ 					if err != nil { // dialer may retry DNS
+ 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
+-					}
+-					var firstAddr net.Address
+-					var hasV4, hasV6 bool
+-					for _, addr := range addrs {
+-						if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
+-							if rule := h.matchRule(destination.Network, ipAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
++						if len(addrs) == 0 && origFallbackAddr != nil && isDNSNotFoundErr(err) {
++							if rule := h.matchRule(destination.Network, origFallbackAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+ 								blockedDest = &destination
+-								blockedDest.Address = ipAddr
++								blockedDest.Address = origFallbackAddr
+ 								blockedRule = rule
+ 								return nil
+ 							}
+-							if firstAddr == nil {
+-								firstAddr = ipAddr
+-							}
+-							if ipAddr.Family().IsIPv4() {
+-								hasV4 = true
+-							} else {
+-								hasV6 = true
+-							}
++							dialDest.Address = origFallbackAddr
++							preResolved = true
++							usedOrigFallback = true
++							errors.LogInfo(ctx, "DNS returned no records for sniffed domain ", destination.Address.Domain(), ", falling back to original IP ", origFallbackAddr)
+ 						}
+ 					}
+-					if canPreResolveTCP && firstAddr != nil && !(hasV4 && hasV6) {
+-						dialDest.Address = firstAddr
+-						preResolved = true
+-						fallbackDomain = len(addrs) > 1
++					if !usedOrigFallback {
++						var firstAddr net.Address
++						var hasV4, hasV6 bool
++						for _, addr := range addrs {
++							if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
++								if rule := h.matchRule(destination.Network, ipAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
++									blockedDest = &destination
++									blockedDest.Address = ipAddr
++									blockedRule = rule
++									return nil
++								}
++								if firstAddr == nil {
++									firstAddr = ipAddr
++								}
++								if ipAddr.Family().IsIPv4() {
++									hasV4 = true
++								} else {
++									hasV6 = true
++								}
++							}
++						}
++						if canPreResolveTCP && firstAddr != nil && !(hasV4 && hasV6) {
++							dialDest.Address = firstAddr
++							preResolved = true
++							fallbackDomain = len(addrs) > 1
++						}
+ 					}
+ 				}
+ 			}
+@@ -454,13 +543,47 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 		var rawConn stat.Connection
+ 		var err error
+ 		if destination.Network == net.Network_UDP {
+-			rawConn, err = h.parent.StreamSettings.FinalMask.DialUDP(ctx, destination)
++			udpDialDest := destination
++			if usedOrigFallback {
++				udpDialDest = dialDest
++			}
++			rawConn, err = h.parent.StreamSettings.FinalMask.DialUDP(ctx, udpDialDest)
++			if err != nil && !usedOrigFallback && origFallbackAddr != nil && isDNSNotFoundErr(err) {
++				if defaultRule != nil || len(h.firewall) > 0 {
++					if rule := h.matchRule(destination.Network, origFallbackAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
++						blockedDest = &destination
++						blockedDest.Address = origFallbackAddr
++						blockedRule = rule
++						return nil
++					}
++				}
++				dialDest.Address = origFallbackAddr
++				preResolved = true
++				usedOrigFallback = true
++				errors.LogInfo(ctx, "UDP dial DNS returned no records for sniffed domain ", destination.Address.Domain(), ", falling back to original IP ", origFallbackAddr)
++				rawConn, err = h.parent.StreamSettings.FinalMask.DialUDP(ctx, dialDest)
++			}
+ 		} else {
+ 			rawConn, err = h.parent.Transport.Dial(ctx, dialDest)
+ 			if err != nil && fallbackDomain {
+ 				preResolved = false
+ 				rawConn, err = h.parent.Transport.Dial(ctx, destination)
+ 			}
++			if err != nil && !usedOrigFallback && origFallbackAddr != nil && isDNSNotFoundErr(err) {
++				if defaultRule != nil || len(h.firewall) > 0 {
++					if rule := h.matchRule(destination.Network, origFallbackAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
++						blockedDest = &destination
++						blockedDest.Address = origFallbackAddr
++						blockedRule = rule
++						return nil
++					}
++				}
++				dialDest.Address = origFallbackAddr
++				preResolved = true
++				usedOrigFallback = true
++				errors.LogInfo(ctx, "TCP dial DNS returned no records for sniffed domain ", destination.Address.Domain(), ", falling back to original IP ", origFallbackAddr)
++				rawConn, err = h.parent.Transport.Dial(ctx, dialDest)
++			}
+ 		}
+ 		if err != nil {
+ 			return err
+@@ -553,7 +676,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 		if destination.Network == net.Network_TCP {
+ 			reader = buf.NewReader(conn)
+ 		} else {
+-			reader = NewPacketReader(conn, h, defaultRule, UDPOverride, destination)
++			readerDest := destination
++			if usedOrigFallback && origFallbackAddr != nil {
++				readerDest.Address = origFallbackAddr
++			}
++			reader = NewPacketReader(conn, h, defaultRule, UDPOverride, readerDest)
+ 		}
+ 		if err := buf.Copy(reader, output, buf.UpdateActivity(timer)); err != nil {
+ 			return errors.New("failed to process response").Base(err)
