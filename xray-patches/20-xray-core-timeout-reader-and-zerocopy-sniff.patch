@@ -1,8 +1,8 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index d27cbd7..fee25a6 100644
+index aa02a35..4d7b7aa 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -94,6 +94,8 @@ type cachedReader struct {
+@@ -93,6 +93,8 @@ type cachedReader struct {
  	cache    buf.MultiBuffer
  }
  
@@ -11,7 +11,7 @@ index d27cbd7..fee25a6 100644
  func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
  	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
  	if err != nil {
-@@ -114,6 +116,44 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+@@ -113,6 +115,44 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
  	return nil
  }
  
@@ -56,7 +56,7 @@ index d27cbd7..fee25a6 100644
  func (r *cachedReader) holdsMoreThan(payload []byte) bool {
  	r.Lock()
  	defer r.Unlock()
-@@ -462,9 +502,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+@@ -459,9 +499,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
  }
  
  func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
@@ -66,7 +66,7 @@ index d27cbd7..fee25a6 100644
  	sniffer := NewSniffer(d.fdns)
  
  	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
-@@ -473,6 +510,13 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
+@@ -470,6 +507,13 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
  		return metaresult, metadataErr
  	}
  
@@ -80,7 +80,7 @@ index d27cbd7..fee25a6 100644
  	contentResult, contentErr := func() (SniffResult, error) {
  		cacheDeadline := 200 * time.Millisecond
  		totalAttempt := 0
-@@ -482,22 +526,22 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
+@@ -479,22 +523,22 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
  				return nil, ctx.Err()
  			default:
  				cachingStartingTimeStamp := time.Now()
@@ -263,7 +263,7 @@ index 29e03bf..fb6d212 100644
  	for _, si := range s.sniffer {
  		s := si.protocolSniffer
 diff --git a/common/buf/io.go b/common/buf/io.go
-index ddc6be0..17f4b11 100644
+index 8b6ce4e..0fd0461 100644
 --- a/common/buf/io.go
 +++ b/common/buf/io.go
 @@ -5,6 +5,7 @@ import (
@@ -274,7 +274,7 @@ index ddc6be0..17f4b11 100644
  	"syscall"
  	"time"
  
-@@ -13,6 +14,23 @@ import (
+@@ -14,6 +15,23 @@ import (
  	"github.com/xtls/xray-core/transport/internet/stat"
  )
  
@@ -298,7 +298,7 @@ index ddc6be0..17f4b11 100644
  // Reader extends io.Reader with MultiBuffer.
  type Reader interface {
  	// ReadMultiBuffer reads content from underlying reader, and put it into a MultiBuffer.
-@@ -40,39 +58,70 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
+@@ -51,39 +69,70 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
  	if r.done != nil {
  		<-r.done
  		r.done = nil
@@ -513,10 +513,10 @@ index 5f9507d..68ec923 100644
  	cryptoLen := int32(0)
  	cryptoDataBuf := buf.NewWithSize(32767)
 diff --git a/proxy/proxy.go b/proxy/proxy.go
-index 295222c..8830ba2 100644
+index 3d71fae..72168b7 100644
 --- a/proxy/proxy.go
 +++ b/proxy/proxy.go
-@@ -189,6 +189,15 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
+@@ -190,6 +190,15 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
  	}
  }
  

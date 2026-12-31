@@ -1,8 +1,8 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index 22ca219..03dde72 100644
+index 1f661e4..1f81f0d 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -22,15 +22,64 @@ import (
+@@ -21,15 +21,64 @@ import (
  	"github.com/xtls/xray-core/common/pipe"
  	"github.com/xtls/xray-core/common/protocol"
  	"github.com/xtls/xray-core/common/session"
@@ -68,17 +68,17 @@ index 22ca219..03dde72 100644
  // Native readers own attempted-input accounting, timeout and interruption.
  type nativeReader interface {
  	buf.TimeoutReader
-@@ -279,6 +328,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+@@ -278,6 +327,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
  	if !destination.IsValid() {
  		panic("Dispatcher: Invalid destination.")
  	}
 +	if email, _ := sessionEmailAndSource(ctx); email != "" && torrentblocker.IsBlocked(email) {
 +		return nil, errUserTorrentBlocked
 +	}
- 	outbounds := session.OutboundsFromContext(ctx)
- 	if len(outbounds) == 0 {
- 		outbounds = []*session.Outbound{{}}
-@@ -307,6 +359,11 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 	ob := session.OutboundFromContext(ctx)
+ 	if ob == nil {
+ 		ob = new(session.Outbound)
+@@ -305,6 +357,11 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
  			if err == nil {
  				content.Protocol = result.Protocol()
  			}
@@ -90,7 +90,7 @@ index 22ca219..03dde72 100644
  			if err == nil && d.shouldOverride(ctx, result, sniffingRequest, destination) {
  				domain := result.Domain()
  				errors.LogInfo(ctx, "sniffed domain: ", domain)
-@@ -336,6 +393,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+@@ -334,6 +391,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
  	if !destination.IsValid() {
  		return errors.New("Dispatcher: Invalid destination.")
  	}
@@ -99,10 +99,10 @@ index 22ca219..03dde72 100644
 +		common.Interrupt(outbound.Reader)
 +		return errUserTorrentBlocked
 +	}
- 	outbounds := session.OutboundsFromContext(ctx)
- 	if len(outbounds) == 0 {
- 		outbounds = []*session.Outbound{{}}
-@@ -362,6 +424,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 	ob := session.OutboundFromContext(ctx)
+ 	if ob == nil {
+ 		ob = new(session.Outbound)
+@@ -359,6 +421,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
  		if err == nil {
  			content.Protocol = result.Protocol()
  		}
@@ -1942,7 +1942,7 @@ index 0000000..8417f71
 +	}
 +}
 diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
-index 6bdbb46..ff75ef5 100644
+index 794b2ff..27d7d30 100644
 --- a/proxy/vless/inbound/inbound.go
 +++ b/proxy/vless/inbound/inbound.go
 @@ -29,6 +29,7 @@ import (

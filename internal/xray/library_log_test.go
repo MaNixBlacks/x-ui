@@ -116,8 +116,8 @@ func TestEmbeddedXrayWarningsCoalescedInPanelLogger(t *testing.T) {
 	logPath := filepath.Join(dir, "3xui.log")
 	raw := syntheticShadowsocksWSInbound(t)
 	for range 5 {
-		if _, err := buildAddInboundRequest(raw); err != nil {
-			t.Fatalf("buildAddInboundRequest: %v", err)
+		if err := ValidateInboundConfig(raw, true); err != nil {
+			t.Fatalf("ValidateInboundConfig: %v", err)
 		}
 	}
 	firstData, err := os.ReadFile(logPath)
@@ -146,8 +146,8 @@ func TestEmbeddedXrayWarningsCoalescedInPanelLogger(t *testing.T) {
 	}
 
 	clock.Advance(10 * time.Minute)
-	if _, err := buildAddInboundRequest(raw); err != nil {
-		t.Fatalf("buildAddInboundRequest after interval: %v", err)
+	if err := ValidateInboundConfig(raw, true); err != nil {
+		t.Fatalf("ValidateInboundConfig after interval: %v", err)
 	}
 	secondData, err := os.ReadFile(logPath)
 	if err != nil {

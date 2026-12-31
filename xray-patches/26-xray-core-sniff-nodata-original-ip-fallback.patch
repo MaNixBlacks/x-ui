@@ -31,10 +31,10 @@ index 0000000..928eede
 +	}
 +}
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index fee25a6..904efe6 100644
+index 4d7b7aa..bbbb661 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -337,6 +337,19 @@ func trackOnlineIPAddr(ctx context.Context, om stats.OnlineMap, addr net.Address
+@@ -336,6 +336,19 @@ func trackOnlineIPAddr(ctx context.Context, om stats.OnlineMap, addr net.Address
  	context.AfterFunc(ctx, func() { om.RemoveIP(ipStr) })
  }
  
@@ -54,7 +54,7 @@ index fee25a6..904efe6 100644
  func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResult, request session.SniffingRequest, destination net.Destination) bool {
  	domain := result.Domain()
  	if domain == "" {
-@@ -424,7 +437,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+@@ -422,7 +435,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
  				if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
  					isFakeIP = true
  				}
@@ -63,7 +63,7 @@ index fee25a6..904efe6 100644
  					ob.RouteTarget = destination
  				} else {
  					ob.Target = destination
-@@ -489,7 +502,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+@@ -486,7 +499,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
  			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
  				isFakeIP = true
  			}
@@ -74,7 +74,7 @@ index fee25a6..904efe6 100644
  				ob.Target = destination
 diff --git a/proxy/freedom/dns_fallback_test.go b/proxy/freedom/dns_fallback_test.go
 new file mode 100644
-index 0000000..94437d8
+index 0000000..87b5835
 --- /dev/null
 +++ b/proxy/freedom/dns_fallback_test.go
 @@ -0,0 +1,188 @@
@@ -190,7 +190,7 @@ index 0000000..94437d8
 +		OriginalTarget: net.TCPDestination(net.IPAddress(srvAddr.IP), net.Port(srvAddr.Port)),
 +		Target:         net.TCPDestination(net.DomainAddress("h2.cftunnel.invalid"), net.Port(srvAddr.Port)),
 +	}
-+	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob}), 5*time.Second)
++	ctx, cancel := context.WithTimeout(session.ContextWithOutbound(context.Background(), ob), 5*time.Second)
 +	defer cancel()
 +
 +	go func() {
@@ -256,7 +256,7 @@ index 0000000..94437d8
 +		OriginalTarget: net.TCPDestination(net.ParseAddress("127.0.0.1"), 7844),
 +		Target:         net.TCPDestination(net.DomainAddress("invalid..host"), 7844),
 +	}
-+	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob}), 5*time.Second)
++	ctx, cancel := context.WithTimeout(session.ContextWithOutbound(context.Background(), ob), 5*time.Second)
 +	defer cancel()
 +
 +	if err := h.Process(ctx, &buf.Link{Reader: reqR, Writer: respW}); err != nil {
@@ -267,7 +267,7 @@ index 0000000..94437d8
 +	}
 +}
 diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
-index e6a11d1..772ab16 100644
+index d7ded66..868ca04 100644
 --- a/proxy/freedom/freedom.go
 +++ b/proxy/freedom/freedom.go
 @@ -4,6 +4,7 @@ import (
@@ -286,8 +286,8 @@ index e6a11d1..772ab16 100644
  	"github.com/xtls/xray-core/app/policy"
  	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
  	"github.com/xtls/xray-core/app/stats"
-@@ -314,6 +316,52 @@ func isValidAddress(addr *net.IPOrDomain) bool {
- 	return a != net.AnyIP && a != net.AnyIPv6
+@@ -318,6 +320,52 @@ func (h *Handler) Name() string {
+ 	return "freedom"
  }
  
 +func isFakeOrUnspecifiedIP(addr net.Address) bool {
@@ -338,8 +338,8 @@ index e6a11d1..772ab16 100644
 +
  // Process implements proxy.Outbound.
  func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
- 	outbounds := session.OutboundsFromContext(ctx)
-@@ -348,11 +396,13 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 	ob := session.OutboundFromContext(ctx)
+@@ -349,11 +397,13 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  	}
  	outGateway := ob.Gateway
  	UDPOverride := net.UDPDestination(nil, 0)
@@ -353,7 +353,7 @@ index e6a11d1..772ab16 100644
  		}
  		if server.Port != 0 {
  			destination.Port = net.Port(server.Port)
-@@ -360,6 +410,16 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -361,6 +411,16 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  		}
  	}
  
@@ -370,7 +370,7 @@ index e6a11d1..772ab16 100644
  	if h.resolveStrategy.HasStrategy() && session.SkipDNSResolveFromContext(ctx) {
  		errors.LogInfo(ctx, "DNS-origin connection to ", destination, " may recursively resolve with sockopt.domainStrategy ", h.resolveStrategy)
  	}
-@@ -371,6 +431,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -372,6 +432,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  	var blockedDest *net.Destination
  	var blockedRule *Firewall
  	var preResolved bool
@@ -378,7 +378,7 @@ index e6a11d1..772ab16 100644
  	var sockopt *internet.SocketConfig
  	if h.parent != nil && h.parent.StreamSettings != nil {
  		sockopt = h.parent.StreamSettings.SocketSettings
-@@ -381,33 +442,47 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -382,33 +443,47 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  		dialDest := destination
  		preResolved = false
  		fallbackDomain := false
@@ -441,7 +441,7 @@ index e6a11d1..772ab16 100644
  							}
  						}
  					}
-@@ -415,31 +490,45 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -416,31 +491,45 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  					addrs, err := net.DefaultResolver.LookupIPAddr(ctx, destination.Address.Domain())
  					if err != nil { // dialer may retry DNS
  						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
@@ -506,7 +506,7 @@ index e6a11d1..772ab16 100644
  					}
  				}
  			}
-@@ -454,13 +543,47 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -455,13 +544,47 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  		var rawConn stat.Connection
  		var err error
  		if destination.Network == net.Network_UDP {
@@ -555,7 +555,7 @@ index e6a11d1..772ab16 100644
  		}
  		if err != nil {
  			return err
-@@ -553,7 +676,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -548,7 +671,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  		if destination.Network == net.Network_TCP {
  			reader = buf.NewReader(conn)
  		} else {

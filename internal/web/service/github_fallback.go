@@ -71,8 +71,8 @@ func (s *SettingService) GitHubProxyCandidates() []GitHubProxyCandidate {
 	}
 
 	if database.GetDB() != nil {
-		if egress := strings.TrimSpace(s.PanelEgressProxyURL()); egress != "" {
-			add("panel-outbound", egress)
+		if egress, err := s.PanelEgressProxyURL(); err == nil && strings.TrimSpace(egress) != "" {
+			add("panel-outbound", strings.TrimSpace(egress))
 		}
 	}
 	add("direct", "")

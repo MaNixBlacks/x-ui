@@ -1,8 +1,8 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index 3d6117c..cdd99e3 100644
+index 4b13075..eefd343 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -131,9 +131,9 @@ func (*DefaultDispatcher) Start() error {
+@@ -130,9 +130,9 @@ func (*DefaultDispatcher) Start() error {
  func (*DefaultDispatcher) Close() error { return nil }
  
  func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) {
@@ -421,10 +421,10 @@ index c9b0911..4b5c92c 100644
  
  type Balancer struct {
 diff --git a/app/router/condition.go b/app/router/condition.go
-index c4a0e91..499d740 100644
+index c1be533..ff7e40b 100644
 --- a/app/router/condition.go
 +++ b/app/router/condition.go
-@@ -157,12 +157,13 @@ func (v NetworkMatcher) Apply(ctx routing.Context) bool {
+@@ -172,12 +172,13 @@ func (v NetworkMatcher) Apply(ctx *Context) bool {
  
  type UserMatcher struct {
  	user    []string
@@ -439,7 +439,7 @@ index c4a0e91..499d740 100644
  	for _, user := range users {
  		if len(user) > 0 {
  			if len(user) > 7 && strings.HasPrefix(user, "regexp:") {
-@@ -175,8 +176,17 @@ func NewUserMatcher(users []string) *UserMatcher {
+@@ -190,8 +191,17 @@ func NewUserMatcher(users []string) *UserMatcher {
  			usersCopy = append(usersCopy, user)
  		}
  	}
@@ -457,7 +457,7 @@ index c4a0e91..499d740 100644
  		pattern: patternsCopy,
  	}
  }
-@@ -187,10 +197,16 @@ func (v *UserMatcher) Apply(ctx routing.Context) bool {
+@@ -202,10 +212,16 @@ func (v *UserMatcher) Apply(ctx *Context) bool {
  	if len(user) == 0 {
  		return false
  	}
@@ -476,7 +476,7 @@ index c4a0e91..499d740 100644
  	}
  	for _, re := range v.pattern {
  		if re.MatchString(user) {
-@@ -201,7 +217,8 @@ func (v *UserMatcher) Apply(ctx routing.Context) bool {
+@@ -216,7 +232,8 @@ func (v *UserMatcher) Apply(ctx *Context) bool {
  }
  
  type InboundTagMatcher struct {
@@ -486,7 +486,7 @@ index c4a0e91..499d740 100644
  }
  
  func NewInboundTagMatcher(tags []string) *InboundTagMatcher {
-@@ -211,8 +228,17 @@ func NewInboundTagMatcher(tags []string) *InboundTagMatcher {
+@@ -226,8 +243,17 @@ func NewInboundTagMatcher(tags []string) *InboundTagMatcher {
  			tagsCopy = append(tagsCopy, tag)
  		}
  	}
@@ -505,7 +505,7 @@ index c4a0e91..499d740 100644
  	}
  }
  
-@@ -222,6 +248,10 @@ func (v *InboundTagMatcher) Apply(ctx routing.Context) bool {
+@@ -237,6 +263,10 @@ func (v *InboundTagMatcher) Apply(ctx *Context) bool {
  	if len(tag) == 0 {
  		return false
  	}
@@ -517,10 +517,10 @@ index c4a0e91..499d740 100644
  		if t == tag {
  			return true
 diff --git a/app/router/condition_test.go b/app/router/condition_test.go
-index ea1ce44..8c8a4fe 100644
+index 178a161..28c9981 100644
 --- a/app/router/condition_test.go
 +++ b/app/router/condition_test.go
-@@ -429,3 +429,37 @@ func BenchmarkMultiGeoIPMatcher(b *testing.B) {
+@@ -484,3 +484,37 @@ func BenchmarkMultiGeoIPMatcher(b *testing.B) {
  		_ = matcher.Apply(ctx)
  	}
  }

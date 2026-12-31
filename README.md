@@ -8,13 +8,13 @@
 
 ## О проекте и зачем он нужен
 
-Кастомная сборка панели **3X-UI** со встроенным пропатченным **Xray-core `v26.12.22` (`Karing Compatible`)**, рассчитанная на стабильную работу со **100 000–200 000+ пользователей на одном сервере** исключительно на базе **PostgreSQL**.
+Кастомная сборка панели **3X-UI** со встроенным пропатченным **Xray-core `v26.12.31` (`Karing Compatible`)**, рассчитанная на стабильную работу со **100 000–200 000+ пользователей на одном сервере** исключительно на базе **PostgreSQL**.
 
-Нумерация версий привязана к базе официального 3X-UI: **`<версия_оригинала>.<наш_номер>`** (например, база `3.13.0` → наши сборки `v3.13.0.0`, `v3.13.0.1`, `v3.13.0.2`, `v3.13.0.3`, `v3.13.0.4`).
+Нумерация версий привязана к базе официального 3X-UI: **`<версия_оригинала>.<наш_номер>`** (например, база `3.13.5` → `v3.13.5.0`, `v3.13.5.1`, ...).
 
 **Зачем сделан этот форк:**
 - **Быстрая работа на 100k–200k+ клиентах (`O(1)` без JSON-блоба):** устранена проблема оригинального 3X-UI (`#7207`), когда при каждом добавлении, изменении, удалении клиента или тике трафика переписывался массив `clients` в `inbounds.settings` размером 40–80 МБ. Все операции выполняются напрямую по нормализованным таблицам PostgreSQL с частичными индексами, батчевым обновлением трафика и серверной сводкой на странице входящих.
-- **Пропатченный Xray-core `v26.12.22`:** сохранена поддержка старых клиентов Karing/sing-box (`X25519`) без отключения `X25519MLKEM768` и криптографической проверки REALITY, а также исправлены баги `padding: -4` (`#7243`) и `tls: bad record MAC` в `xtls-rprx-vision` (`#6794`).
+- **Пропатченный Xray-core `v26.12.31`:** сохранена поддержка старых клиентов Karing/sing-box (`X25519`) без отключения `X25519MLKEM768` и криптографической проверки REALITY, а также исправлены баги `padding: -4` (`#7243`) и `tls: bad record MAC` в `xtls-rprx-vision` (`#6794`), перенесены все 27 кастомных патчей оптимизации CPU/пинга (включая zero-copy gRPC поверх нового `net/http` HTTP/2, кэш роутера с `userLevel`, кэш шаблонов REALITY, Vision uplink `splice`, `recvmmsg`/`sendmmsg`, торрент-блокер и автофолбэк SNI для `cloudflared`).
 - **Только PostgreSQL + автотюнинг:** инсталлятор и апдейтер автоматически настраивают PostgreSQL под объём RAM сервера, а при обновлении старых серверов на SQLite выполняют перенос в PostgreSQL с бэкапом и откатом при ошибке.
 - **Полная автономность + фолбэк через исходящие прокси:** панель, Xray и базы GeoIP/GeoSite загружаются только из `MaNixBlacks/x-ui` с проверкой SHA-256. Если GitHub недоступен с основного сервера напрямую, запросы обновлений и скачивания автоматически поочерёдно пробуют все настроенные в Xray исходящие `socks`/`http` прокси.
 - **Без лишнего:** удалены спонсоры и Dependabot. Подписки (`suburl`), одиночные ссылки ключей (`vless://...` + QR), поле `subId` и оба API (`/panel/api/clients/*` и `/panel/api/inbounds/*Client`) полностью сохранены.
@@ -40,13 +40,13 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 Установка конкретной версии (опционально):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.0.19
+bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.sh) v3.13.5.0
 ```
 
 ### После установки
 
 - Меню управления в консоли: `x-ui`
-- Проверка встроенного Xray: `/usr/local/x-ui/bin/xray-linux-amd64 version` → `Xray 26.12.22+singbox (Xray-core v26.12.22 Karing Compatible)`
+- Проверка встроенного Xray: `/usr/local/x-ui/bin/xray-linux-amd64 version` → `Xray 26.12.31+singbox (Xray-core v26.12.31 Karing Compatible)`
 - Основные параметры в `/etc/default/x-ui`:
 
 | Переменная | По умолчанию | Назначение |
@@ -59,6 +59,17 @@ bash <(curl -Ls https://raw.githubusercontent.com/MaNixBlacks/x-ui/main/install.
 ---
 
 ## История изменений
+
+### `2026-12-31 11:45 (UTC+3)` — Релиз [`v3.13.5.0`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.5.0) — Слияние с `3X-UI v3.13.5` + апгрейд встроенного `Xray-core v26.12.31+singbox`
+- **Полный синхронизированный перенос `MHSanaei/3x-ui v3.13.0 → v3.13.5` с сохранением всех наших преимуществ:**
+  - **Многосерверность и учёт трафика:** единая консистентность статуса синхронизации нод, дренаж исходящего трафика при остановке/перезапуске Xray (`CollectOutgoingCore`), автоочистка осиротевших процессов ядра при рестарте, перенос всех фиксов IPv6/SSL (`ip_ssl_refresh_runner`), AmneziaWG (`RunningAmneziaWGOutbounds` с кэшированным `currentOutboundReach` + наш `presenceCache`), роутинга и валидации, выбор шифрования VLESS 0-RTT/1-RTT, Happ proxy ping mode, детекция шаринга подписок и JSON-стратегии роутинга, CLI/systemd-обслуживание PostgreSQL (`pg-maint-status` / `scripts/install-postgres-maintenance.sh`).
+  - **Сохранены все наши оптимизации там, где наш вариант лучше:** blobless `O(1)` PostgreSQL-движок (включая `jsonb_to_recordset` батч-апдейт трафика, коррелированный `EXISTS` в `autoRenewClients` + фикс мульти-нод, прямой `ObserveFolded` для blobless-сводки, быстрый режим сводки по умолчанию), `O(1)` `/proc/net/sockstat`, RAM-адаптивный `GOGC`/`GOMEMLIMIT`, `presenceCache` + idle fast-path в `NodeTrafficSyncJob`, 4-значные версии, торрент-блокер + UI/API, `MaNixBlacks/x-ui` для всех обновлений/Xray/GeoData с последовательным прокси-фолбэком, автоустановка/UTF8-фикс PostgreSQL и автотюнинг RPS/RFS/TCP в `install.sh`/`update.sh`/`x-ui.sh`.
+- **Апгрейд встроенного Xray-core `v26.12.22` → `v26.12.31+singbox` (`b1ed35b-karing-compat` / `-v3`):**
+  - Включены все новшества апстрима `XTLS/Xray-core v26.12.31`: нативный `net/http` HTTP/2 gRPC-транспорт (заменивший `google.golang.org/grpc`), собственный `common/websocket`, `userLevel`-маршрутизация (`#7790`), `tsudoku`, улучшения XDRIVE/DB/WAL и общие фиксы стабильности.
+  - Все 27 патчей (`01..03b` для REALITY + `04..26` для Xray-core) адаптированы под `v26.12.31` и прошли полный набор Go-тестов:
+    - Патч `15` и `17` переписаны под новый нативный `net/http` HTTP/2 gRPC-сервер: серверные `SendPingTimeout: 60s` / `PingTimeout: 30s`, `bufio.NewReaderSize(r.Body, 32 KiB)`, zero-copy пул буферов и прямая запись в `http.ResponseWriter` без лишних `bytespool.Alloc`/копий, 32 КБ коалесинг Hunk-фреймов и батч-чтение до 4 буферов.
+    - Патч `21` (64-шардовый кэш роутера) дополнен полем `userLevel` для полной совместимости с `UserLevelList` (`#7790`).
+    - Патчи `08`, `12`, `13`, `16`, `18`, `20`, `22`, `26` адаптированы к новым сигнатурам `v26.12.31` с сохранением 100% функциональности и боевого Go PGO (`default.pgo`).
 
 ### `2026-12-30 17:50 (UTC+3)` — Релиз [`v3.13.0.19`](https://github.com/MaNixBlacks/x-ui/releases/tag/v3.13.0.19) — Автофолбэк на исходный IP при нерезолвящемся SNI (фикс Cloudflare Tunnel / `cloudflared` TCP + QUIC)
 - **Умный фолбэк на исходный IP в `freedom` + поддержка каскадов в `dispatcher` (патч `26-xray-core-sniff-nodata-original-ip-fallback.patch`):**

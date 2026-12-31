@@ -1,5 +1,5 @@
 diff --git a/app/dns/dns.go b/app/dns/dns.go
-index 80fedd5..b8a24e0 100644
+index bdb2721..e269406 100644
 --- a/app/dns/dns.go
 +++ b/app/dns/dns.go
 @@ -14,6 +14,7 @@ import (
@@ -18,7 +18,7 @@ index 80fedd5..b8a24e0 100644
  	ctx                    context.Context
  	cancel                 context.CancelFunc
  	domainMatcher          geodata.DomainMatcher
-@@ -194,6 +196,25 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
+@@ -201,6 +203,25 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
  		checkSystem:            checkSystem,
  		script:                 script,
  	}
@@ -44,7 +44,7 @@ index 80fedd5..b8a24e0 100644
  	s.ctx, s.cancel = context.WithCancel(context.WithValue(ctx, dnsKey{}, s))
  	return s, nil
  }
-@@ -324,10 +345,24 @@ func (s *DNS) LookupIP(ctx context.Context, domain string, option dns.IPOption)
+@@ -331,10 +352,24 @@ func (s *DNS) LookupIP(ctx context.Context, domain string, option dns.IPOption)
  }
  
  func (s *DNS) sortClients(domain string) []*Client {
@@ -72,7 +72,7 @@ index 80fedd5..b8a24e0 100644
  
  	// Priority domain matching
  	hasMatch := false
-@@ -339,17 +374,22 @@ func (s *DNS) sortClients(domain string) []*Client {
+@@ -346,17 +381,22 @@ func (s *DNS) sortClients(domain string) []*Client {
  		for _, match := range matchSlice {
  			info := s.matcherInfos[match]
  			client := s.clients[info.clientIdx]
@@ -99,7 +99,7 @@ index 80fedd5..b8a24e0 100644
  				return clients
  			}
  		}
-@@ -363,21 +403,26 @@ func (s *DNS) sortClients(domain string) []*Client {
+@@ -370,21 +410,26 @@ func (s *DNS) sortClients(domain string) []*Client {
  			}
  			clientUsed[idx] = true
  			clients = append(clients, client)
@@ -178,17 +178,13 @@ index 89d6717..4593ce3 100644
  	return nil, 0, dns.ErrEmptyResponse
  }
 diff --git a/app/router/condition.go b/app/router/condition.go
-index 499d740..ae59451 100644
+index ff7e40b..fb0ddc7 100644
 --- a/app/router/condition.go
 +++ b/app/router/condition.go
-@@ -56,17 +56,41 @@ func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
+@@ -54,17 +54,27 @@ func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
  	return &DomainMatcher{DomainMatcher: m}, nil
  }
  
-+type targetDomainLowerGetter interface {
-+	GetTargetDomainLower() string
-+}
-+
 +func toLowerASCIIFast(s string) string {
 +	for i := 0; i < len(s); i++ {
 +		c := s[i]
@@ -205,31 +201,22 @@ index 499d740..ae59451 100644
  }
  
  // Apply implements Condition.
- func (m *DomainMatcher) Apply(ctx routing.Context) bool {
-+	if rc, ok := ctx.(*ResolvableContext); ok {
-+		ctx = rc.Context
-+	}
-+	if lc, ok := ctx.(targetDomainLowerGetter); ok {
-+		domain := lc.GetTargetDomainLower()
-+		if len(domain) == 0 {
-+			return false
-+		}
-+		return m.DomainMatcher.MatchAny(domain)
-+	}
- 	domain := ctx.GetTargetDomain()
+ func (m *DomainMatcher) Apply(ctx *Context) bool {
+-	domain := ctx.TargetDomain
++	domain := ctx.GetTargetDomainLower()
  	if len(domain) == 0 {
  		return false
  	}
 -	return m.DomainMatcher.MatchAny(strings.ToLower(domain))
-+	return m.DomainMatcher.MatchAny(toLowerASCIIFast(domain))
++	return m.DomainMatcher.MatchAny(domain)
  }
  
  type MatcherAsType byte
 diff --git a/app/router/config.go b/app/router/config.go
-index e2b63a1..8b466b6 100644
+index dddf42f..b98066d 100644
 --- a/app/router/config.go
 +++ b/app/router/config.go
-@@ -118,6 +118,9 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
+@@ -125,6 +125,9 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
  	if conds.Len() == 0 {
  		return nil, errors.New("this rule has no effective fields")
  	}
@@ -239,30 +226,22 @@ index e2b63a1..8b466b6 100644
  
  	return conds, nil
  }
-diff --git a/app/router/session/context.go b/app/router/session/context.go
-index b545f85..0737a4a 100644
---- a/app/router/session/context.go
-+++ b/app/router/session/context.go
-@@ -2,6 +2,7 @@ package session
+diff --git a/app/router/context.go b/app/router/context.go
+index cf67ddf..122f7bc 100644
+--- a/app/router/context.go
++++ b/app/router/context.go
+@@ -31,23 +31,29 @@ type Context struct {
+ 	UserLevel      uint16
+ 	SkipDNSResolve bool
  
- import (
- 	"context"
-+	"strings"
- 
- 	"github.com/xtls/xray-core/app/routing"
- 	"github.com/xtls/xray-core/common/net"
-@@ -10,10 +11,15 @@ import (
- 
- // Context is an implementation of routing.Context, which is a wrapper of context.context with session info.
- type Context struct {
--	Ctx      context.Context
--	Inbound  *session.Inbound
--	Outbound *session.Outbound
--	Content  *session.Content
-+	Ctx            context.Context
-+	Inbound        *session.Inbound
-+	Outbound       *session.Outbound
-+	Content        *session.Content
+-	ctx      context.Context
+-	inbound  *session.Inbound
+-	outbound *session.Outbound
+-	lookup   *targetLookup
++	ctx            context.Context
++	inbound        *session.Inbound
++	outbound       *session.Outbound
++	lookup         *targetLookup
 +	sourceIP       [1]net.IP
 +	targetIP       [1]net.IP
 +	localIP        [1]net.IP
@@ -270,70 +249,65 @@ index b545f85..0737a4a 100644
 +	lowerDomainVal string
  }
  
- // GetInboundTag implements routing.Context.
-@@ -31,7 +37,8 @@ func (ctx *Context) GetSourceIPs() []net.IP {
+ // Session addresses are converted only when a rule requests them.
+-func endpointIPs(d net.Destination) []net.IP {
++func endpointIPs(d net.Destination, dst *[1]net.IP) []net.IP {
+ 	if d.IsValid() && d.Address != nil && d.Address.Family().IsIP() {
+-		return []net.IP{d.Address.IP()}
++		dst[0] = d.Address.IP()
++		return dst[:]
  	}
- 
- 	if ctx.Inbound.Source.Address.Family().IsIP() {
--		return []net.IP{ctx.Inbound.Source.Address.IP()}
-+		ctx.sourceIP[0] = ctx.Inbound.Source.Address.IP()
-+		return ctx.sourceIP[:]
- 	}
- 
  	return nil
-@@ -52,7 +59,8 @@ func (ctx *Context) GetTargetIPs() []net.IP {
- 	}
+ }
  
- 	if ctx.Outbound.Target.Address.Family().IsIP() {
--		return []net.IP{ctx.Outbound.Target.Address.IP()}
-+		ctx.targetIP[0] = ctx.Outbound.Target.Address.IP()
-+		return ctx.targetIP[:]
+ func (c *Context) GetSourceIPs() []net.IP {
+ 	if in := c.inbound; in != nil {
+-		return endpointIPs(in.Source)
++		return endpointIPs(in.Source, &c.sourceIP)
  	}
+ 	if c.IPs != nil {
+ 		return c.IPs.Source
+@@ -57,7 +63,7 @@ func (c *Context) GetSourceIPs() []net.IP {
  
+ func (c *Context) GetLocalIPs() []net.IP {
+ 	if in := c.inbound; in != nil {
+-		return endpointIPs(in.Local)
++		return endpointIPs(in.Local, &c.localIP)
+ 	}
+ 	if c.IPs != nil {
+ 		return c.IPs.Local
+@@ -67,7 +73,7 @@ func (c *Context) GetLocalIPs() []net.IP {
+ 
+ func (c *Context) originalIPs() []net.IP {
+ 	if c.outbound != nil {
+-		return endpointIPs(c.outbound.Target)
++		return endpointIPs(c.outbound.Target, &c.targetIP)
+ 	}
+ 	if c.IPs != nil {
+ 		return c.IPs.Target
+@@ -75,6 +81,22 @@ func (c *Context) originalIPs() []net.IP {
  	return nil
-@@ -73,7 +81,8 @@ func (ctx *Context) GetLocalIPs() []net.IP {
- 	}
- 
- 	if ctx.Inbound.Local.Address.Family().IsIP() {
--		return []net.IP{ctx.Inbound.Local.Address.IP()}
-+		ctx.localIP[0] = ctx.Inbound.Local.Address.IP()
-+		return ctx.localIP[:]
- 	}
- 
- 	return nil
-@@ -104,6 +113,32 @@ func (ctx *Context) GetTargetDomain() string {
- 	return dest.Address.Domain()
  }
  
 +// GetTargetDomainLower returns the lowercased target domain, cached across domain rules
 +// in the same PickRoute pass and allocation-free for already-lowercase ASCII domains.
-+func (ctx *Context) GetTargetDomainLower() string {
-+	domain := ctx.GetTargetDomain()
++func (c *Context) GetTargetDomainLower() string {
++	domain := c.TargetDomain
 +	if len(domain) == 0 {
 +		return ""
 +	}
-+	if domain == ctx.lowerDomainRaw {
-+		return ctx.lowerDomainVal
++	if domain == c.lowerDomainRaw {
++		return c.lowerDomainVal
 +	}
 +	lower := toLowerASCIIFast(domain)
-+	ctx.lowerDomainRaw = domain
-+	ctx.lowerDomainVal = lower
++	c.lowerDomainRaw = domain
++	c.lowerDomainVal = lower
 +	return lower
 +}
 +
-+func toLowerASCIIFast(s string) string {
-+	for i := 0; i < len(s); i++ {
-+		c := s[i]
-+		if c >= 0x80 || ('A' <= c && c <= 'Z') {
-+			return strings.ToLower(s)
-+		}
-+	}
-+	return s
-+}
-+
- // GetNetwork implements routing.Context.
- func (ctx *Context) GetNetwork() net.Network {
- 	if ctx.Outbound == nil {
+ // ContextFromSession collects the fields used during route selection.
+ func ContextFromSession(ctx context.Context) *Context {
+ 	c := &Context{ctx: ctx, inbound: session.InboundFromContext(ctx), outbound: session.OutboundFromContext(ctx)}
 diff --git a/common/buf/copy.go b/common/buf/copy.go
 index c997843..9a70bc0 100644
 --- a/common/buf/copy.go
@@ -892,10 +866,10 @@ index 997c32c..5e93186 100644
  	reader, writer := New(WithoutSizeLimit())
  	a := buf.New()
 diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
-index e163b1d..a9c1697 100644
+index e580c12..185ce09 100644
 --- a/proxy/freedom/freedom.go
 +++ b/proxy/freedom/freedom.go
-@@ -362,7 +362,17 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -363,7 +363,17 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  	var conn stat.Connection
  	var blockedDest *net.Destination
  	var blockedRule *Firewall
@@ -913,7 +887,7 @@ index e163b1d..a9c1697 100644
  		if destination.Address.Family().IsDomain() {
  			if defaultRule != nil || len(h.firewall) > 0 {
  				if strategy := h.resolveStrategy; strategy.HasStrategy() {
-@@ -383,11 +393,23 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -384,11 +394,23 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  							}
  						}
  					}
@@ -937,7 +911,7 @@ index e163b1d..a9c1697 100644
  					for _, addr := range addrs {
  						if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
  							if rule := h.matchRule(destination.Network, ipAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-@@ -396,8 +418,21 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -397,8 +419,21 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  								blockedRule = rule
  								return nil
  							}
@@ -959,7 +933,7 @@ index e163b1d..a9c1697 100644
  				}
  			}
  		} else {
-@@ -413,7 +448,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -414,7 +449,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  		if destination.Network == net.Network_UDP {
  			rawConn, err = h.parent.StreamSettings.FinalMask.DialUDP(ctx, destination)
  		} else {
@@ -972,7 +946,7 @@ index e163b1d..a9c1697 100644
  		}
  		if err != nil {
  			return err
-@@ -428,7 +467,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -429,7 +468,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  	if blockedDest != nil {
  		return h.blackhole(ctx, input, output, blockedRule, blockedDest)
  	}

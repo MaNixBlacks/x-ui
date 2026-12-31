@@ -1,8 +1,8 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index 03dde72..d27cbd7 100644
+index 1f81f0d..aa02a35 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -165,6 +165,14 @@ func (r *cachedReader) Interrupt() {
+@@ -164,6 +164,14 @@ func (r *cachedReader) Interrupt() {
  	common.Interrupt(r.reader)
  }
  
@@ -18,10 +18,10 @@ index 03dde72..d27cbd7 100644
  type DefaultDispatcher struct {
  	ohm    outbound.Manager
 diff --git a/common/buf/io.go b/common/buf/io.go
-index 5d78002..ddc6be0 100644
+index a6631d0..8b6ce4e 100644
 --- a/common/buf/io.go
 +++ b/common/buf/io.go
-@@ -77,6 +77,18 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
+@@ -88,6 +88,18 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
  	}
  }
  
@@ -41,7 +41,7 @@ index 5d78002..ddc6be0 100644
  type Writer interface {
  	// WriteMultiBuffer writes a MultiBuffer into underlying writer.
 diff --git a/common/session/session.go b/common/session/session.go
-index 7de17d0..a8c99c8 100644
+index 700a9ff..cc6b183 100644
 --- a/common/session/session.go
 +++ b/common/session/session.go
 @@ -3,6 +3,7 @@ package session // import "github.com/xtls/xray-core/common/session"
@@ -67,27 +67,23 @@ index 7de17d0..a8c99c8 100644
  }
  
  // Outbound is the metadata of an outbound connection.
-@@ -59,9 +64,11 @@ type Outbound struct {
+@@ -59,6 +64,8 @@ type Outbound struct {
  	Tag string
  	// Name of the outbound proxy that handles the connection.
  	Name string
--	// CanSpliceCopy is a property for this connection
-+	// CanSpliceCopy is a property for this connection (downlink)
- 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
- 	CanSpliceCopy int
 +	// CanUplinkSpliceCopy tracks uplink splice eligibility independently of downlink.
 +	CanUplinkSpliceCopy atomic.Int32
  }
  
  // SniffingRequest controls the behavior of content sniffing. They are from inbound config. Read-only
 diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
-index 8a21b44..696b1f8 100644
+index 822b4ea..c2d36b7 100644
 --- a/proxy/freedom/freedom.go
 +++ b/proxy/freedom/freedom.go
-@@ -320,6 +320,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -321,6 +321,11 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+ 	if !ob.Target.IsValid() {
+ 		return errors.New("target not specified.")
  	}
- 	ob.Name = "freedom"
- 	ob.CanSpliceCopy = 1
 +	if h.config.Fragment == nil {
 +		ob.CanUplinkSpliceCopy.Store(1)
 +	} else {
@@ -96,7 +92,7 @@ index 8a21b44..696b1f8 100644
  
  	if !h.usesDialerProxy && len(h.firewall) > 0 {
  		rule := h.firewall[0]
-@@ -512,6 +517,17 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+@@ -513,6 +518,17 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
  			}
  		}
  
@@ -115,10 +111,10 @@ index 8a21b44..696b1f8 100644
  			return errors.New("failed to process request").Base(err)
  		}
 diff --git a/proxy/proxy.go b/proxy/proxy.go
-index 771c47b..295222c 100644
+index 24bd490..3d71fae 100644
 --- a/proxy/proxy.go
 +++ b/proxy/proxy.go
-@@ -246,6 +246,13 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+@@ -247,6 +247,13 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
  	}
  
  	if *switchToDirectCopy {
@@ -132,20 +128,19 @@ index 771c47b..295222c 100644
  		// XTLS Vision processes TLS-like conn's input and rawInput
  		if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
  			buffer, _ = buf.MergeMulti(buffer, inputBuffer)
-@@ -262,9 +269,9 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+@@ -262,6 +269,11 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 		}
  		w.rawInput = nil
  
- 		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
--			// if w.isUplink && inbound.CanSpliceCopy == 2 { // TODO: enable uplink splice
--			// 	inbound.CanSpliceCopy = 1
--			// }
++		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
 +			if w.isUplink && inbound.CanUplinkSpliceCopy.Load() == 2 {
 +				inbound.CanUplinkSpliceCopy.Store(1)
 +			}
- 			if !w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // ob need to be passed in due to context can have more than one ob
- 				w.ob.CanSpliceCopy = 1
- 			}
-@@ -319,6 +326,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++		}
+ 		SuppressOuterCloseNotify(w.conn)
+ 		readerConn, readCounter, _ := UnwrapRawConn(w.conn)
+ 		w.directReadCounter = readCounter
+@@ -310,6 +322,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  	var isPadding *bool
  	var switchToDirectCopy *bool
  	var spliceReadyInbound *session.Inbound
@@ -153,20 +148,19 @@ index 771c47b..295222c 100644
  	var rest buf.MultiBuffer
  	if w.isUplink {
  		isPadding = &w.trafficState.Outbound.IsPadding
-@@ -333,9 +341,9 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -324,6 +337,11 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  			if !w.isUplink && inbound.CanSpliceCopy == 2 {
  				spliceReadyInbound = inbound
  			}
--			// if w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // TODO: enable uplink splice
--			// 	w.ob.CanSpliceCopy = 1
--			// }
-+			if w.isUplink && w.ob != nil && w.ob.CanUplinkSpliceCopy.Load() == 2 {
-+				spliceReadyOutbound = w.ob
++			if w.isUplink {
++				if ob := session.OutboundFromContext(w.ctx); ob != nil && ob.CanUplinkSpliceCopy.Load() == 2 {
++					spliceReadyOutbound = ob
++				}
 +			}
  		}
  		SuppressOuterCloseNotify(w.conn)
  		rawConn, _, writerCounter := UnwrapRawConn(w.conn)
-@@ -421,6 +429,9 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -409,6 +427,9 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  		// concurrent direct writes to the same TCP connection.
  		spliceReadyInbound.CanSpliceCopy = 1
  	}
@@ -176,7 +170,7 @@ index 771c47b..295222c 100644
  	return nil
  }
  
-@@ -835,6 +846,164 @@ func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer sign
+@@ -810,6 +831,158 @@ func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer sign
  	return nil
  }
  
@@ -229,15 +223,12 @@ index 771c47b..295222c 100644
 +	if inState == 0 || inState == 3 {
 +		return buf.Copy(input, writer, buf.UpdateActivity(timer))
 +	}
-+	outbounds := session.OutboundsFromContext(ctx)
-+	if len(outbounds) == 0 {
++	ob := session.OutboundFromContext(ctx)
++	if ob == nil {
 +		return buf.Copy(input, writer, buf.UpdateActivity(timer))
 +	}
-+	for _, ob := range outbounds {
-+		s := ob.CanUplinkSpliceCopy.Load()
-+		if s == 0 || s == 3 {
-+			return buf.Copy(input, writer, buf.UpdateActivity(timer))
-+		}
++	if s := ob.CanUplinkSpliceCopy.Load(); s == 0 || s == 3 {
++		return buf.Copy(input, writer, buf.UpdateActivity(timer))
 +	}
 +
 +	// Inspect wrapper chain once outside the hot loop.
@@ -268,15 +259,12 @@ index 771c47b..295222c 100644
 +		}
 +		splice := inReady == 1
 +		if splice {
-+			for _, ob := range outbounds {
-+				s := ob.CanUplinkSpliceCopy.Load()
-+				if s == 3 {
-+					return buf.Copy(input, writer, buf.UpdateActivity(timer))
-+				}
-+				if s != 1 {
-+					splice = false
-+					break
-+				}
++			s := ob.CanUplinkSpliceCopy.Load()
++			if s == 3 {
++				return buf.Copy(input, writer, buf.UpdateActivity(timer))
++			}
++			if s != 1 {
++				splice = false
 +			}
 +		}
 +		if splice && bufCheck != nil && bufCheck.HasBufferedData() {
@@ -342,10 +330,10 @@ index 771c47b..295222c 100644
  	iConn := stat.TryUnwrapStatsConn(conn)
  	iConn = internet.UnwrapTcpMask(iConn)
 diff --git a/proxy/socks/client.go b/proxy/socks/client.go
-index 57b5bdf..8398ebd 100644
+index 823f046..b261b12 100644
 --- a/proxy/socks/client.go
 +++ b/proxy/socks/client.go
-@@ -146,9 +146,18 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
+@@ -148,9 +148,18 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
  	var requestFunc func() error
  	var responseFunc func() error
  	if request.Command == protocol.RequestCommandTCP {
@@ -364,10 +352,10 @@ index 57b5bdf..8398ebd 100644
 +			return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
  		}
  		responseFunc = func() error {
- 			ob.CanSpliceCopy = 1
+ 			defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 diff --git a/proxy/uplink_splice_test.go b/proxy/uplink_splice_test.go
 new file mode 100644
-index 0000000..a93994b
+index 0000000..4603f65
 --- /dev/null
 +++ b/proxy/uplink_splice_test.go
 @@ -0,0 +1,207 @@
@@ -476,13 +464,13 @@ index 0000000..a93994b
 +	}
 +	inbound.CanUplinkSpliceCopy.Store(2)
 +
-+	ob := &session.Outbound{CanSpliceCopy: 1}
++	ob := &session.Outbound{}
 +	ob.CanUplinkSpliceCopy.Store(1)
 +
 +	ctx, cancel := context.WithCancel(context.Background())
 +	defer cancel()
 +	ctx = session.ContextWithInbound(ctx, inbound)
-+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
++	ctx = session.ContextWithOutbound(ctx, ob)
 +	timer := signal.CancelAfterInactivity(ctx, cancel, 5*time.Second)
 +
 +	twr := &buf.TimeoutWrapperReader{
@@ -561,7 +549,7 @@ index 0000000..a93994b
 +
 +	ctx, cancel := context.WithCancel(context.Background())
 +	ctx = session.ContextWithInbound(ctx, inbound)
-+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
++	ctx = session.ContextWithOutbound(ctx, ob)
 +	timer := signal.CancelAfterInactivity(ctx, cancel, 5*time.Second)
 +
 +	done := make(chan error, 1)
@@ -579,7 +567,7 @@ index 0000000..a93994b
 +	}
 +}
 diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
-index ff75ef5..af55bf6 100644
+index 27d7d30..5ebd8f3 100644
 --- a/proxy/vless/inbound/inbound.go
 +++ b/proxy/vless/inbound/inbound.go
 @@ -609,17 +609,20 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
@@ -612,13 +600,13 @@ index ff75ef5..af55bf6 100644
  			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
  		}
 diff --git a/proxy/vless/outbound/outbound.go b/proxy/vless/outbound/outbound.go
-index 3b89697..89e5c27 100644
+index af020be..29c9e5f 100644
 --- a/proxy/vless/outbound/outbound.go
 +++ b/proxy/vless/outbound/outbound.go
-@@ -287,13 +287,16 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+@@ -284,11 +284,16 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+ 		requestAddons.Flow = requestAddons.Flow[:16]
  		fallthrough
  	case vless.XRV:
- 		ob.CanSpliceCopy = 2
 +		ob.CanUplinkSpliceCopy.Store(2)
  		switch request.Command {
  		case protocol.RequestCommandUDP:
@@ -626,21 +614,22 @@ index 3b89697..89e5c27 100644
  		case protocol.RequestCommandTCP, protocol.RequestCommandMux, protocol.RequestCommandRvs:
  			var target net.Conn
  			if commonConn, ok := conn.(*encryption.CommonConn); ok {
- 				if _, ok := commonConn.Conn.(*encryption.XorConn); ok || !proxy.IsRAWTransportWithoutSecurity(iConn) {
- 					ob.CanSpliceCopy = 3 // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
-+					ob.CanUplinkSpliceCopy.Store(3)
- 				}
++				if _, ok := commonConn.Conn.(*encryption.XorConn); ok || !proxy.IsRAWTransportWithoutSecurity(iConn) {
++					ob.CanUplinkSpliceCopy.Store(3) // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
++				}
  				target = commonConn
  			} else if tlsConn, ok := iConn.(*tls.Conn); ok {
-@@ -311,6 +314,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+ 				target = tlsConn.Conn
+@@ -303,6 +308,8 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+ 		default:
+ 			panic("unknown VLESS request command")
  		}
- 	default:
- 		ob.CanSpliceCopy = 3
++	default:
 +		ob.CanUplinkSpliceCopy.Store(3)
  	}
  
  	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
-@@ -417,7 +421,16 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+@@ -409,7 +416,16 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
  			return errors.New("failed to write A request payload").Base(err)
  		}
  

@@ -1,8 +1,8 @@
 diff --git a/app/router/config.go b/app/router/config.go
-index 8b466b6..c479b91 100644
+index b98066d..3955466 100644
 --- a/app/router/config.go
 +++ b/app/router/config.go
-@@ -17,6 +17,7 @@ type Rule struct {
+@@ -16,6 +16,7 @@ type Rule struct {
  	Balancer  *Balancer
  	Condition Condition
  	Webhook   *WebhookNotifier
@@ -10,14 +10,14 @@ index 8b466b6..c479b91 100644
  }
  
  func (r *Rule) GetTag() (string, error) {
-@@ -31,6 +32,22 @@ func (r *Rule) Apply(ctx routing.Context) bool {
+@@ -30,6 +31,22 @@ func (r *Rule) Apply(ctx *Context) bool {
  	return r.Condition.Apply(ctx)
  }
  
 +// isCacheable reports whether this rule's condition depends solely on the
 +// fields captured in routeCacheKey (inboundTag, network, protocol, targetPort,
-+// targetDomain, targetIP). Rules using per-user, source/local IP or port,
-+// vlessRoute, HTTP attributes, process name, or local OS bypass the cache.
++// targetDomain, targetIP, userLevel). Rules using per-user email, source/local
++// IP or port, vlessRoute, HTTP attributes, process name, or local OS bypass the cache.
 +func (rr *RoutingRule) isCacheable() bool {
 +	return len(rr.LocalOs) == 0 &&
 +		rr.SourcePortList == nil &&
@@ -35,17 +35,16 @@ index 8b466b6..c479b91 100644
  
 diff --git a/app/router/route_cache.go b/app/router/route_cache.go
 new file mode 100644
-index 0000000..7937dc4
+index 0000000..db544e3
 --- /dev/null
 +++ b/app/router/route_cache.go
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,203 @@
 +package router
 +
 +import (
 +	"sync"
 +	"time"
 +
-+	"github.com/xtls/xray-core/app/routing"
 +	"github.com/xtls/xray-core/common/net"
 +)
 +
@@ -64,6 +63,7 @@ index 0000000..7937dc4
 +	targetIPLen uint8
 +	network     net.Network
 +	targetPort  net.Port
++	userLevel   uint16
 +	skipDNS     bool
 +}
 +
@@ -91,24 +91,20 @@ index 0000000..7937dc4
 +	return &routeDecisionCache{}
 +}
 +
-+func buildRouteCacheKey(ctx routing.Context) (routeCacheKey, bool) {
-+	var domain string
-+	if lc, ok := ctx.(targetDomainLowerGetter); ok {
-+		domain = lc.GetTargetDomainLower()
-+	} else if raw := ctx.GetTargetDomain(); len(raw) > 0 {
-+		domain = toLowerASCIIFast(raw)
-+	}
++func buildRouteCacheKey(ctx *Context) (routeCacheKey, bool) {
++	domain := ctx.GetTargetDomainLower()
 +	if len(domain) > routeCacheMaxDomain {
 +		return routeCacheKey{}, false
 +	}
 +
 +	key := routeCacheKey{
-+		inboundTag: ctx.GetInboundTag(),
-+		protocol:   ctx.GetProtocol(),
++		inboundTag: ctx.InboundTag,
++		protocol:   ctx.Protocol,
 +		domain:     domain,
-+		network:    ctx.GetNetwork(),
-+		targetPort: ctx.GetTargetPort(),
-+		skipDNS:    ctx.GetSkipDNSResolve(),
++		network:    ctx.Network,
++		targetPort: ctx.TargetPort,
++		userLevel:  ctx.UserLevel,
++		skipDNS:    ctx.SkipDNSResolve,
 +	}
 +
 +	ips := ctx.GetTargetIPs()
@@ -146,6 +142,8 @@ index 0000000..7937dc4
 +		h *= prime32
 +	}
 +	h ^= uint32(k.targetPort)
++	h *= prime32
++	h ^= uint32(k.userLevel)
 +	h *= prime32
 +	h ^= uint32(k.network)
 +	h *= prime32
@@ -246,10 +244,10 @@ index 0000000..7937dc4
 +}
 diff --git a/app/router/route_cache_test.go b/app/router/route_cache_test.go
 new file mode 100644
-index 0000000..8c454cd
+index 0000000..539291b
 --- /dev/null
 +++ b/app/router/route_cache_test.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,152 @@
 +package router
 +
 +import (
@@ -258,7 +256,6 @@ index 0000000..8c454cd
 +	"testing"
 +
 +	"github.com/xtls/xray-core/app/outbound"
-+	routing_session "github.com/xtls/xray-core/app/router/session"
 +	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/geodata"
 +	"github.com/xtls/xray-core/common/net"
@@ -315,25 +312,25 @@ index 0000000..8c454cd
 +	}
 +
 +	mkCtx := func(domain string) context.Context {
-+		return session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		return session.ContextWithOutbound(context.Background(), &session.Outbound{
 +			Target: net.TCPDestination(net.DomainAddress(domain), 443),
-+		}})
++		})
 +	}
 +
 +	// Cache hit must still invoke round-robin balancer live on every PickRoute!
-+	r1, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("api.yandex.ru")))
++	r1, err := r.PickRoute(ContextFromSession(mkCtx("api.yandex.ru")))
 +	common.Must(err)
-+	r2, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("API.YANDEX.RU")))
++	r2, err := r.PickRoute(ContextFromSession(mkCtx("API.YANDEX.RU")))
 +	common.Must(err)
-+	if r1.GetOutboundTag() == r2.GetOutboundTag() {
-+		t.Fatalf("balancer did not rotate across cached route hits: %q vs %q", r1.GetOutboundTag(), r2.GetOutboundTag())
++	if r1.OutboundTag == r2.OutboundTag {
++		t.Fatalf("balancer did not rotate across cached route hits: %q vs %q", r1.OutboundTag, r2.OutboundTag)
 +	}
 +	if snap.cache.len() != 1 {
 +		t.Fatalf("expected 1 normalized cache entry for case-insensitive domain, got %d", snap.cache.len())
 +	}
 +
 +	// No-match result should also be cached as -1.
-+	if _, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("unmatched.example.org"))); err != common.ErrNoClue {
++	if _, err := r.PickRoute(ContextFromSession(mkCtx("unmatched.example.org"))); err != common.ErrNoClue {
 +		t.Fatalf("got err=%v, want ErrNoClue", err)
 +	}
 +	if snap.cache.len() != 2 {
@@ -346,7 +343,7 @@ index 0000000..8c454cd
 +	if snapAfter.cache == nil || snapAfter.cache.len() != 0 {
 +		t.Fatalf("expected fresh empty cache after RemoveRule")
 +	}
-+	if _, err := r.PickRoute(routing_session.AsRoutingContext(mkCtx("ads.example"))); err != common.ErrNoClue {
++	if _, err := r.PickRoute(ContextFromSession(mkCtx("ads.example"))); err != common.ErrNoClue {
 +		t.Fatalf("expected ErrNoClue after removing rule-block, got %v", err)
 +	}
 +}
@@ -368,24 +365,24 @@ index 0000000..8c454cd
 +	}
 +
 +	ctxAlice := session.ContextWithInbound(
-+		session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		session.ContextWithOutbound(context.Background(), &session.Outbound{
 +			Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-+		}}),
++		}),
 +		&session.Inbound{User: &protocol.MemoryUser{Email: "alice@example.com"}},
 +	)
 +	ctxBob := session.ContextWithInbound(
-+		session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		session.ContextWithOutbound(context.Background(), &session.Outbound{
 +			Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-+		}}),
++		}),
 +		&session.Inbound{User: &protocol.MemoryUser{Email: "bob@example.com"}},
 +	)
 +
-+	route, err := r.PickRoute(routing_session.AsRoutingContext(ctxAlice))
++	route, err := r.PickRoute(ContextFromSession(ctxAlice))
 +	common.Must(err)
-+	if route.GetOutboundTag() != "vip" {
-+		t.Fatalf("alice tag = %q, want vip", route.GetOutboundTag())
++	if route.OutboundTag != "vip" {
++		t.Fatalf("alice tag = %q, want vip", route.OutboundTag)
 +	}
-+	if _, err := r.PickRoute(routing_session.AsRoutingContext(ctxBob)); err != common.ErrNoClue {
++	if _, err := r.PickRoute(ContextFromSession(ctxBob)); err != common.ErrNoClue {
 +		t.Fatalf("bob err = %v, want ErrNoClue", err)
 +	}
 +}
@@ -404,7 +401,7 @@ index 0000000..8c454cd
 +	}
 +}
 diff --git a/app/router/router.go b/app/router/router.go
-index a7b9e56..aa44d60 100644
+index 361e2cd..26f5826 100644
 --- a/app/router/router.go
 +++ b/app/router/router.go
 @@ -5,6 +5,7 @@ import (
@@ -415,7 +412,7 @@ index a7b9e56..aa44d60 100644
  
  	"github.com/xtls/xray-core/app/dns/types"
  	"github.com/xtls/xray-core/app/observatory"
-@@ -18,7 +19,7 @@ import (
+@@ -17,7 +18,7 @@ import (
  // Router selects an outbound handler for a request. Its zero value disables routing rules.
  type Router struct {
  	domainStrategy Config_DomainStrategy
@@ -424,7 +421,7 @@ index a7b9e56..aa44d60 100644
  	script         *scriptEngine
  	balancers      atomic.Pointer[map[string]*Balancer]
  	dns            dns.Client
-@@ -53,7 +54,7 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
+@@ -52,7 +53,7 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
  		r.script = script
  	}
  
@@ -433,7 +430,7 @@ index a7b9e56..aa44d60 100644
  	r.balancers.Store(&map[string]*Balancer{})
  	return r.ReloadRules(config, false)
  }
-@@ -102,7 +103,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+@@ -101,7 +102,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
  	r.mu.Lock()
  	defer r.mu.Unlock()
  
@@ -442,7 +439,7 @@ index a7b9e56..aa44d60 100644
  	oldBalancers := *r.balancers.Load()
  
  	var newRules []*Rule
-@@ -136,6 +137,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+@@ -135,6 +136,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
  			Condition: cond,
  			Tag:       rule.GetTag(),
  			RuleTag:   rule.GetRuleTag(),
@@ -450,7 +447,7 @@ index a7b9e56..aa44d60 100644
  		}
  		if rr.RuleTag != "" && existTags[rr.RuleTag] {
  			return errors.New("duplicate ruleTag ", rr.RuleTag)
-@@ -159,7 +161,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+@@ -158,7 +160,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
  	}
  
  	r.balancers.Store(&newBalancers)
@@ -459,7 +456,7 @@ index a7b9e56..aa44d60 100644
  	if !shouldAppend {
  		closeWebhooks(oldRules)
  	}
-@@ -177,7 +179,7 @@ func (r *Router) RemoveRule(tag string) error {
+@@ -176,7 +178,7 @@ func (r *Router) RemoveRule(tag string) error {
  	r.mu.Lock()
  	defer r.mu.Unlock()
  
@@ -468,7 +465,7 @@ index a7b9e56..aa44d60 100644
  	newRules := make([]*Rule, 0, len(oldRules))
  	var removed []*Rule
  	for _, rule := range oldRules {
-@@ -187,16 +189,17 @@ func (r *Router) RemoveRule(tag string) error {
+@@ -186,16 +188,17 @@ func (r *Router) RemoveRule(tag string) error {
  			removed = append(removed, rule)
  		}
  	}
@@ -478,7 +475,7 @@ index a7b9e56..aa44d60 100644
  	return nil
  }
  
- func (r *Router) ListRule() []routing.Route {
+ func (r *Router) ListRule() []*Route {
 -	if r.rules.Load() == nil {
 +	snap := r.rules.Load()
 +	if snap == nil {
@@ -486,12 +483,12 @@ index a7b9e56..aa44d60 100644
  	}
 -	rules := *r.rules.Load()
 +	rules := snap.rules
- 	ruleList := make([]routing.Route, 0, len(rules))
+ 	ruleList := make([]*Route, 0, len(rules))
  	for _, rule := range rules {
  		ruleList = append(ruleList, &Route{
-@@ -213,31 +216,68 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
+@@ -212,31 +215,68 @@ func (r *Router) pickRouteInternal(ctx *Context) (*Rule, *Context, error) {
  	// this prevents cycle resolving dead loop
- 	skipDNSResolve := ctx.GetSkipDNSResolve()
+ 	skipDNSResolve := ctx.SkipDNSResolve
  
 +	snap := r.rules.Load()
 +	rules := snap.rules
@@ -535,7 +532,7 @@ index a7b9e56..aa44d60 100644
  		}
  	}
  
- 	if r.domainStrategy != Config_IpIfNonMatch || len(ctx.GetTargetDomain()) == 0 || skipDNSResolve {
+ 	if r.domainStrategy != Config_IpIfNonMatch || len(ctx.TargetDomain) == 0 || skipDNSResolve {
 +		if canCache {
 +			cache.put(cacheKey, -1, cacheTTL)
 +		}
@@ -562,7 +559,7 @@ index a7b9e56..aa44d60 100644
  	return nil, ctx, common.ErrNoClue
  }
  
-@@ -267,8 +307,8 @@ func (r *Router) Close() error {
+@@ -266,8 +306,8 @@ func (r *Router) Close() error {
  	}
  	r.mu.Lock()
  	defer r.mu.Unlock()

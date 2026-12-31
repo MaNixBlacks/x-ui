@@ -1,5 +1,5 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index b15de52..3d6117c 100644
+index 10743f6..4b13075 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
 @@ -4,6 +4,7 @@ import (
@@ -10,7 +10,7 @@ index b15de52..3d6117c 100644
  	"time"
  
  	"github.com/xtls/xray-core/app/dns/types"
-@@ -33,8 +34,9 @@ type nativeReader interface {
+@@ -32,8 +33,9 @@ type nativeReader interface {
  
  type cachedReader struct {
  	sync.Mutex
@@ -22,7 +22,7 @@ index b15de52..3d6117c 100644
  }
  
  func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
-@@ -46,6 +48,9 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+@@ -45,6 +47,9 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
  	if !mb.IsEmpty() {
  		r.cache, _ = buf.MergeMulti(r.cache, mb)
  	}
@@ -32,7 +32,7 @@ index b15de52..3d6117c 100644
  	b.Clear()
  	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
  	n := r.cache.Copy(rawBytes)
-@@ -61,25 +66,29 @@ func (r *cachedReader) readInternal() buf.MultiBuffer {
+@@ -60,25 +65,29 @@ func (r *cachedReader) readInternal() buf.MultiBuffer {
  	if r.cache != nil && !r.cache.IsEmpty() {
  		mb := r.cache
  		r.cache = nil
@@ -68,7 +68,7 @@ index b15de52..3d6117c 100644
  	}
  
  	return r.reader.ReadMultiBufferTimeout(timeout)
-@@ -90,6 +99,7 @@ func (r *cachedReader) Interrupt() {
+@@ -89,6 +98,7 @@ func (r *cachedReader) Interrupt() {
  	if r.cache != nil {
  		r.cache = buf.ReleaseMulti(r.cache)
  	}
@@ -76,7 +76,7 @@ index b15de52..3d6117c 100644
  	r.Unlock()
  	common.Interrupt(r.reader)
  }
-@@ -463,19 +473,21 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+@@ -459,19 +469,21 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
  	}
  
  	ob.Tag = handler.Tag()
@@ -392,7 +392,7 @@ index ffc26fc..9940b5f 100644
  	}
  	timer.SetTimeout(timeout)
 diff --git a/proxy/proxy.go b/proxy/proxy.go
-index 065a468..771c47b 100644
+index dca0c4d..24bd490 100644
 --- a/proxy/proxy.go
 +++ b/proxy/proxy.go
 @@ -8,9 +8,8 @@ package proxy
@@ -414,7 +414,7 @@ index 065a468..771c47b 100644
  	"github.com/xtls/xray-core/common/net"
  	"github.com/xtls/xray-core/common/protocol"
  	"github.com/xtls/xray-core/common/session"
-@@ -430,8 +430,13 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -418,8 +418,13 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  // record), how many bytes of the last record are still to come (-1 if mb is not
  // TLS records or ends inside a record header) and the type of that record.
  func tlsRecordEnd(mb buf.MultiBuffer, skip int32, typ byte) (end int32, remaining int32, lastType byte) {
@@ -430,7 +430,7 @@ index 065a468..771c47b 100644
  	i := int(skip)
  	handshake := skip > 0 && typ == 0x16
  	if skip > 0 && typ == 0x17 && i <= len(b) {
-@@ -470,6 +475,7 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
+@@ -458,6 +463,7 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
  		return buffer
  	}
  	mb2 := make(buf.MultiBuffer, 0, len(buffer)+needReshape)
@@ -438,7 +438,7 @@ index 065a468..771c47b 100644
  	toPrint := ""
  	for i, buffer1 := range buffer {
  		if buffer1.Len() >= buf.Size-21 {
-@@ -481,15 +487,21 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
+@@ -469,15 +475,21 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
  			buffer2.Write(buffer1.BytesFrom(index))
  			buffer1.Resize(0, index)
  			mb2 = append(mb2, buffer1, buffer2)
@@ -463,7 +463,7 @@ index 065a468..771c47b 100644
  	return mb2
  }
  
-@@ -501,17 +513,14 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
+@@ -489,17 +501,14 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
  		contentLen = b.Len()
  	}
  	if contentLen < int32(testseed[0]) && longPadding {
@@ -486,7 +486,7 @@ index 065a468..771c47b 100644
  	}
  	if paddingLen > buf.Size-21-contentLen {
  		paddingLen = buf.Size - 21 - contentLen
-@@ -776,16 +785,20 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
+@@ -751,16 +760,20 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writer buf.Wri
  			}
  			// splice in chunks so stats move during the transfer, not only when it ends.
  			// net.TCPConn.ReadFrom still splices through an *io.LimitedReader.
@@ -517,7 +517,7 @@ index 065a468..771c47b 100644
  				if err != nil && errors.Cause(err) != io.EOF {
  					return err
 diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
-index 2a1cf27..a09dde4 100644
+index e76f500..e134673 100644
 --- a/proxy/vless/inbound/inbound.go
 +++ b/proxy/vless/inbound/inbound.go
 @@ -158,14 +158,14 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
@@ -609,7 +609,7 @@ index 2a1cf27..a09dde4 100644
 +	readerOwned = false
  	clientReader := encoding.DecodeBodyAddons(reader, request, requestAddons)
  	if requestAddons.Flow == vless.XRV {
- 		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, connection, input, rawInput, nil)
+ 		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, connection, input, rawInput)
 diff --git a/transport/internet/stat/connection.go b/transport/internet/stat/connection.go
 index e3d5b84..c8bcd89 100644
 --- a/transport/internet/stat/connection.go

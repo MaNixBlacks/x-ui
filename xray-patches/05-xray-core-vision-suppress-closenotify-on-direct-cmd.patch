@@ -1,8 +1,8 @@
 diff --git a/proxy/proxy.go b/proxy/proxy.go
-index cb5314d..065a468 100644
+index 0ee870b..dca0c4d 100644
 --- a/proxy/proxy.go
 +++ b/proxy/proxy.go
-@@ -376,6 +376,10 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -364,6 +364,10 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  				if isComplete {
  					if w.trafficState.EnableXtls {
  						*switchToDirectCopy = true
@@ -13,7 +13,7 @@ index cb5314d..065a468 100644
  					}
  					var command byte = CommandPaddingContinue
  					if i == len(mb)-1 {
-@@ -398,6 +402,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -386,6 +390,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  					command = CommandPaddingEnd
  					if w.trafficState.EnableXtls {
  						command = CommandPaddingDirect

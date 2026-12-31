@@ -158,7 +158,7 @@ index 0000000..ae688d0
 +	}
 +}
 diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
-index af55bf6..4f9edeb 100644
+index 5ebd8f3..8dea9fc 100644
 --- a/proxy/vless/inbound/inbound.go
 +++ b/proxy/vless/inbound/inbound.go
 @@ -279,6 +279,17 @@ func (h *Handler) RemoveUser(ctx context.Context, e string) error {

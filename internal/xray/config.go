@@ -29,6 +29,8 @@ type Config struct {
 	Env              json_util.RawMessage `json:"env,omitempty"`
 	OpenVPN          *openvpn.Plan        `json:"-"`
 	ExtraEnv         []string             `json:"-"`
+	// LostTargets are the outbound and balancer tags a disabled outbound kept out of this config.
+	LostTargets map[string]bool `json:"-"`
 }
 
 // Redacted removes process-local bridge credentials from exported snapshots.

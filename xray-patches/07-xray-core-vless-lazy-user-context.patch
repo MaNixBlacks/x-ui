@@ -1,5 +1,5 @@
 diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
-index fc5fede..2a1cf27 100644
+index b134774..e76f500 100644
 --- a/proxy/vless/inbound/inbound.go
 +++ b/proxy/vless/inbound/inbound.go
 @@ -183,12 +183,13 @@ func (h *Handler) GetReverse(a *vless.MemoryAccount) (*reverse.PublicEndpoint, e

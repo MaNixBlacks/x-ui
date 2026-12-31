@@ -1,8 +1,8 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index cdd99e3..c86de20 100644
+index eefd343..4c4cdab 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -23,7 +23,12 @@ import (
+@@ -22,7 +22,12 @@ import (
  	"github.com/xtls/xray-core/common/session"
  )
  
@@ -16,7 +16,7 @@ index cdd99e3..c86de20 100644
  
  // Native readers own attempted-input accounting, timeout and interruption.
  type nativeReader interface {
-@@ -59,6 +64,12 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+@@ -58,6 +63,12 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
  	return nil
  }
  
@@ -29,7 +29,7 @@ index cdd99e3..c86de20 100644
  func (r *cachedReader) readInternal() buf.MultiBuffer {
  	r.Lock()
  	defer r.Unlock()
-@@ -394,6 +405,10 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
+@@ -391,6 +402,10 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
  						totalAttempt++
  					case protocol.ErrProtoNeedMoreData: // Protocol Need More Data: protocol matches, but need more data to complete sniffing
  						// in this case, do not add totalAttempt(allow to read until timeout)
@@ -40,9 +40,9 @@ index cdd99e3..c86de20 100644
  					default:
  						return result, err
  					}
-@@ -424,11 +439,14 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
- 	routingLink := routing_session.AsRoutingContext(ctx)
- 	inTag := routingLink.GetInboundTag()
+@@ -420,11 +435,14 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+ 	routingLink := router.ContextFromSession(ctx)
+ 	inTag := routingLink.InboundTag
  	isPickRoute := 0
 +	infoLog := log.GetSeverity() >= log.Severity_Info
  	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
@@ -56,24 +56,24 @@ index cdd99e3..c86de20 100644
  			handler = h
  		} else {
  			errors.LogError(ctx, "non existing tag for platform initialized detour: ", forcedOutboundTag)
-@@ -441,10 +459,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
- 			outTag := route.GetOutboundTag()
+@@ -437,10 +455,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+ 			outTag := route.OutboundTag
  			if h := d.ohm.GetHandler(outTag); h != nil {
  				isPickRoute = 2
--				if route.GetRuleTag() == "" {
+-				if route.RuleTag == "" {
 -					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
 -				} else {
--					errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
+-					errors.LogInfo(ctx, "Hit route rule: [", route.RuleTag, "] so taking detour [", outTag, "] for [", destination, "]")
 +				if infoLog {
-+					if route.GetRuleTag() == "" {
++					if route.RuleTag == "" {
 +						errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
 +					} else {
-+						errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
++						errors.LogInfo(ctx, "Hit route rule: [", route.RuleTag, "] so taking detour [", outTag, "] for [", destination, "]")
 +					}
  				}
  				handler = h
  			} else {
-@@ -457,7 +477,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
+@@ -453,7 +473,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link,
  			if err != common.ErrNoClue {
  				errors.LogErrorInner(ctx, err, "failed to pick route for ", destination)
  			}
@@ -84,50 +84,8 @@ index cdd99e3..c86de20 100644
  		}
  	}
  
-diff --git a/app/dns/dns.go b/app/dns/dns.go
-index b8a24e0..4d17e4a 100644
---- a/app/dns/dns.go
-+++ b/app/dns/dns.go
-@@ -99,11 +99,23 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
- 		defaultTag = generateRandomTag()
- 	}
- 
--	clients := make([]*Client, 0, len(config.NameServer))
-+	// If no name servers are specified, use the local DNS server as the default.
-+	nameServers := config.NameServer
-+	if len(nameServers) == 0 {
-+		nameServers = []*NameServer{{
-+			Id: "localhost",
-+			Address: &net.Endpoint{
-+				Network: net.Network_UDP,
-+				Address: net.NewIPOrDomain(net.DomainAddress("localhost")),
-+			},
-+		}}
-+	}
-+
-+	clients := make([]*Client, 0, len(nameServers))
- 	matcherInfos := make([]*DomainMatcherInfo, 0)
- 	effectiveRules := make([]*geodata.DomainRule, 0)
- 
--	for _, ns := range config.NameServer {
-+	for _, ns := range nameServers {
- 		clientIdx := len(clients)
- 		updateRules := func(isLocalNameServer bool) {
- 			// Prioritize local domains with specific TLDs or those without any dot for the local DNS
-@@ -172,11 +184,6 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
- 		}
- 	}
- 
--	// If there is no DNS client in config, add a `localhost` DNS client
--	if len(clients) == 0 {
--		clients = append(clients, NewLocalDNSClient(ipOption))
--	}
--
- 	var script *scriptEngine
- 	if config.Script != "" {
- 		if script, err = newScriptEngine(config.Script); err != nil {
 diff --git a/app/dns/nameserver_local.go b/app/dns/nameserver_local.go
-index f67352f..1a3484d 100644
+index 866986b..1a3484d 100644
 --- a/app/dns/nameserver_local.go
 +++ b/app/dns/nameserver_local.go
 @@ -22,7 +22,9 @@ func (s *LocalNameServer) QueryIP(ctx context.Context, domain string, option dns
@@ -141,17 +99,8 @@ index f67352f..1a3484d 100644
  		log.Record(&log.DNSLog{Server: s.Name(), Domain: domain, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
  	}
  
-@@ -46,8 +48,3 @@ func NewLocalNameServer() *LocalNameServer {
- 		client: localdns.New(),
- 	}
- }
--
--// NewLocalDNSClient creates localdns client object for directly lookup in system DNS.
--func NewLocalDNSClient(ipOption dns.IPOption) *Client {
--	return &Client{id: "localhost", server: NewLocalNameServer(), ipOption: &ipOption}
--}
 diff --git a/common/buf/buffer.go b/common/buf/buffer.go
-index 927f2e4..f86a408 100644
+index 9a21836..daa897f 100644
 --- a/common/buf/buffer.go
 +++ b/common/buf/buffer.go
 @@ -2,6 +2,8 @@ package buf
@@ -200,8 +149,8 @@ index 927f2e4..f86a408 100644
 +	return &m.buffer
  }
  
- // NewExisted creates a standard size Buffer with an existed bytearray, managed.
-@@ -91,6 +113,10 @@ func (b *Buffer) Release() {
+ // FromBytes creates a Buffer with an existed bytearray, unmanaged.
+@@ -74,6 +96,10 @@ func (b *Buffer) Release() {
  	b.Clear()
  
  	switch b.ownership {
@@ -212,7 +161,7 @@ index 927f2e4..f86a408 100644
  	case managed:
  		if cap(p) == Size {
  			bytespool.Free(p)
-@@ -264,7 +290,12 @@ func (b *Buffer) WriteByte(v byte) error {
+@@ -247,7 +273,12 @@ func (b *Buffer) WriteByte(v byte) error {
  
  // WriteString implements io.StringWriter.
  func (b *Buffer) WriteString(s string) (int, error) {
@@ -654,24 +603,11 @@ index 0000000..0731ca4
 +		t.Fatal("expected reversed 10.20.0.0/16 to match ::ffff:192.168.1.1")
 +	}
 +}
-diff --git a/infra/conf/socks.go b/infra/conf/socks.go
-index a491773..48e48ec 100644
---- a/infra/conf/socks.go
-+++ b/infra/conf/socks.go
-@@ -59,7 +59,7 @@ func (v *SocksServerConfig) Build() (proto.Message, error) {
- 	}
- 
- 	config.UdpEnabled = v.UDP
--	if v.Host != nil {
-+	if v.Host != nil && v.Host.Family().IsIP() {
- 		config.Address = v.Host.Build()
- 	}
- 
 diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
-index a9c1697..8a21b44 100644
+index 185ce09..822b4ea 100644
 --- a/proxy/freedom/freedom.go
 +++ b/proxy/freedom/freedom.go
-@@ -669,6 +669,27 @@ type PacketWriter struct {
+@@ -664,6 +664,27 @@ type PacketWriter struct {
  	// So, cache and keep the resolve result
  	ResolvedUDPAddr *utils.TypedSyncMap[string, net.Address]
  	OutGateway      net.Address
@@ -699,7 +635,7 @@ index a9c1697..8a21b44 100644
  }
  
  func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-@@ -723,7 +744,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -718,7 +739,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  				b.Release()
  				continue
  			}
@@ -764,7 +700,7 @@ index 0000000..6937f0e
 +	}
 +}
 diff --git a/proxy/vless/encoding/addons.go b/proxy/vless/encoding/addons.go
-index 724de77..94c2c0e 100644
+index 78f935a..68a7152 100644
 --- a/proxy/vless/encoding/addons.go
 +++ b/proxy/vless/encoding/addons.go
 @@ -1,9 +1,11 @@
@@ -779,7 +715,7 @@ index 724de77..94c2c0e 100644
  
  	"github.com/xtls/xray-core/common/buf"
  	"github.com/xtls/xray-core/common/errors"
-@@ -14,17 +16,76 @@ import (
+@@ -13,17 +15,76 @@ import (
  	"google.golang.org/protobuf/proto"
  )
  
@@ -861,7 +797,7 @@ index 724de77..94c2c0e 100644
  			return errors.New("failed to write addons protobuf value").Base(err)
  		}
  	default:
-@@ -37,25 +98,25 @@ func EncodeHeaderAddons(buffer *buf.Buffer, addons *Addons) error {
+@@ -36,25 +97,25 @@ func EncodeHeaderAddons(buffer *buf.Buffer, addons *Addons) error {
  }
  
  func DecodeHeaderAddons(buffer *buf.Buffer, reader io.Reader) (*Addons, error) {
@@ -1042,7 +978,7 @@ index a653fa4..e18b0c3 100644
  		b := b[n:]
  		if len(b) > 8192 {
 diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
-index a09dde4..6bdbb46 100644
+index e134673..794b2ff 100644
 --- a/proxy/vless/inbound/inbound.go
 +++ b/proxy/vless/inbound/inbound.go
 @@ -45,6 +45,7 @@ import (
@@ -1419,7 +1355,7 @@ index 2f58ee8..5b579ab 100644
  	}
  	return &Client{
 diff --git a/transport/internet/finalmask/xdns/resolver_doh.go b/transport/internet/finalmask/xdns/resolver_doh.go
-index b856582..fce6365 100644
+index 9ed0ffe..2991a5e 100644
 --- a/transport/internet/finalmask/xdns/resolver_doh.go
 +++ b/transport/internet/finalmask/xdns/resolver_doh.go
 @@ -68,7 +68,7 @@ func NewDOHResolver(ctx context.Context, config *ResolverProto, dialer *internet
@@ -1441,24 +1377,24 @@ index b856582..fce6365 100644
  			dest, err := net.ParseDestination("tcp:" + addr)
  			if err != nil {
 diff --git a/transport/internet/grpc/dial.go b/transport/internet/grpc/dial.go
-index 941c57f..582bfbc 100644
+index a1cd785..ff10ee9 100644
 --- a/transport/internet/grpc/dial.go
 +++ b/transport/internet/grpc/dial.go
-@@ -157,7 +157,7 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*grpc
- 			c, err := streamSettings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
- 			if err == nil {
- 				if tlsConfig != nil {
--					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
-+					config := tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
- 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
- 						conn := tls.UClient(c, config, fingerprint).(*tls.UConn)
- 						if err := conn.HandshakeContext(gctx); err != nil {
+@@ -97,7 +97,7 @@ func (d *dialer) dialTLS(ctx context.Context, _, addr string, _ *gotls.Config) (
+ 		return reality.UClient(conn, d.realityConfig, ctx, dest)
+ 	}
+ 	if d.tlsConfig != nil {
+-		gotlsConfig := d.tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++		gotlsConfig := d.tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
+ 		if fingerprint := tls.GetFingerprint(d.tlsConfig.Fingerprint); fingerprint != nil {
+ 			conn = tls.UClient(conn, gotlsConfig, fingerprint)
+ 		} else {
 diff --git a/transport/internet/httpupgrade/dialer.go b/transport/internet/httpupgrade/dialer.go
-index 53eb45c..2d0a841 100644
+index 1b40810..fe10e8f 100644
 --- a/transport/internet/httpupgrade/dialer.go
 +++ b/transport/internet/httpupgrade/dialer.go
-@@ -69,7 +69,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
- 	var requestURL url.URL
+@@ -70,7 +70,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
+ 	variant := "ws"
  	tConfig := tls.ConfigFromStreamSettings(streamSettings)
  	if tConfig != nil {
 -		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
@@ -1493,7 +1429,7 @@ index 9b33b39..d3bfc58 100644
  
  	return iConn, nil
 diff --git a/transport/internet/masque/dialer.go b/transport/internet/masque/dialer.go
-index 8599d85..fc17bfb 100644
+index 7b6be73..0e203c0 100644
 --- a/transport/internet/masque/dialer.go
 +++ b/transport/internet/masque/dialer.go
 @@ -40,7 +40,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
@@ -1573,18 +1509,18 @@ index bf49b7d..cce2aa6 100644
  		}
  		conn = realityConn
 diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
-index bc26d09..ccbf0b7 100644
+index 5591ac5..7dcf5eb 100644
 --- a/transport/internet/splithttp/dialer.go
 +++ b/transport/internet/splithttp/dialer.go
-@@ -148,7 +148,7 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
- 	var gotlsConfig *gotls.Config
+@@ -149,7 +149,7 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
+ 	browser, userAgent := http2.Chromium, "chrome"
  
  	if tlsConfig != nil {
 -		gotlsConfig = tlsConfig.GetTLSConfig(tls.WithDestination(dest))
 +		gotlsConfig = tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
+ 		browser, userAgent = tls.GetBrowser(tlsConfig.Fingerprint)
  	}
- 
- 	transportConfig := streamSettings.ProtocolSettings.(*Config)
+ 	if realityConfig != nil {
 diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
 index 6089803..ab7dfbd 100644
 --- a/transport/internet/system_dialer.go
@@ -1650,23 +1586,23 @@ index f2105fe..8dd35e3 100644
  
  	if sn := c.parseServerName(); len(sn) > 0 {
 diff --git a/transport/internet/websocket/dialer.go b/transport/internet/websocket/dialer.go
-index bc10099..71509ae 100644
+index 7f0c188..5965f28 100644
 --- a/transport/internet/websocket/dialer.go
 +++ b/transport/internet/websocket/dialer.go
-@@ -60,7 +60,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
- 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
+@@ -81,7 +81,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
  	if tConfig != nil {
- 		protocol = "wss"
--		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
-+		tlsConfig := tConfig.GetClientTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
- 		dialer.TLSClientConfig = tlsConfig
- 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
- 			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+ 		origin, variant = "https://"+host, "wss"
+ 		_, userAgent = tls.GetBrowser(tConfig.Fingerprint)
+-		tlsConfig = tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1")) // may take a DNS query for ECH
++		tlsConfig = tConfig.GetClientTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1")) // may take a DNS query for ECH
+ 	}
+ 	header := wsSettings.GetRequestHeader(userAgent, variant)
+ 	header.Set("Host", host)
 diff --git a/transport/internet/xdrive/client.go b/transport/internet/xdrive/client.go
-index 27126ae..38e7df9 100644
+index 2220aa7..54b44b1 100644
 --- a/transport/internet/xdrive/client.go
 +++ b/transport/internet/xdrive/client.go
-@@ -250,7 +250,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
+@@ -251,7 +251,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
  			if !secure {
  				return conn, nil
  			}
@@ -1675,7 +1611,7 @@ index 27126ae..38e7df9 100644
  			ctx, cancel := context.WithTimeout(ctx, stall)
  			defer cancel()
  			if err := tlsConn.HandshakeContext(ctx); err != nil {
-@@ -322,7 +322,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
+@@ -326,7 +326,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
  			}
  
  			// Set SNI before pinning/ECH.

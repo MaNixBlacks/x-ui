@@ -1,8 +1,8 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index f7811ab..b15de52 100644
+index 19e17bd..10743f6 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -143,27 +143,21 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link)
+@@ -142,27 +142,21 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link)
  
  	if user != nil && len(user.Email) > 0 {
  		p := d.policy.ForLevel(user.Level)
@@ -41,7 +41,7 @@ index f7811ab..b15de52 100644
  		}
  	}
  
-@@ -181,21 +175,16 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
+@@ -180,21 +174,16 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
  
  	if user != nil && len(user.Email) > 0 {
  		p := policyManager.ForLevel(user.Level)
@@ -71,7 +71,7 @@ index f7811ab..b15de52 100644
  		}
  	}
  
-@@ -207,9 +196,8 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
+@@ -206,9 +195,8 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
  	return link
  }
  

@@ -52,6 +52,7 @@ const PromptModal = lazy(() => import('@/components/feedback/PromptModal'));
 import { useInbounds } from './useInbounds';
 import { summaryTableState } from './summaryQuery';
 import { InboundList } from './list';
+import HeldInboundsNotice from './HeldInboundsNotice';
 import { LazyMount } from '@/components/utility';
 const InboundFormModal = lazy(() => import('./form/InboundFormModal'));
 const CloneInboundModal = lazy(() => import('./CloneInboundModal'));
@@ -85,6 +86,38 @@ const subscriptionExportBatchSize = 4;
 // Default to server-side summaryMode so blobless 100k–200k+ inbounds render
 // accurate client & online counts without shipping all clientStats rows to the browser.
 export default function InboundsPage({ summaryMode = true }: { summaryMode?: boolean }) {
+  const generation = useRef(0);
+  const [viewGeneration, setViewGeneration] = useState(0);
+  const resetView = useCallback(() => {
+    setViewGeneration(++generation.current);
+  }, []);
+  const inbounds = useInbounds(summaryMode, resetView);
+  const isCurrentView = useCallback(() => generation.current === viewGeneration, [viewGeneration]);
+  useWebSocket({
+    traffic: inbounds.applyTrafficEvent,
+    client_stats: inbounds.applyClientStatsEvent,
+  });
+
+  // Discard selections and dialogs with the read model. Inbound IDs can be reused.
+  return (
+    <InboundsPageView
+      key={viewGeneration}
+      summaryMode={summaryMode}
+      inbounds={inbounds}
+      isCurrentView={isCurrentView}
+    />
+  );
+}
+
+function InboundsPageView({
+  summaryMode,
+  inbounds,
+  isCurrentView,
+}: {
+  summaryMode: boolean;
+  inbounds: ReturnType<typeof useInbounds>;
+  isCurrentView: () => boolean;
+}) {
   const { t } = useTranslation();
   const { isDark, isUltra, antdThemeConfig } = useTheme();
   const { isMobile } = useMediaQuery();
@@ -116,9 +149,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
     refresh,
     hydrateInbound,
     loadLastOnline,
-    applyTrafficEvent,
-    applyClientStatsEvent,
-  } = useInbounds(summaryMode);
+  } = inbounds;
 
   const [modal, modalContextHolder] = Modal.useModal();
   const [messageApi, messageContextHolder] = message.useMessage();
@@ -173,11 +204,6 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
     }
     return map;
   }, [dbInbounds]);
-
-  useWebSocket({
-    traffic: applyTrafficEvent,
-    client_stats: applyClientStatsEvent,
-  });
 
   const [formOpen, setFormOpen] = useState(false);
   const [formMode, setFormMode] = useState<'add' | 'edit'>('add');
@@ -312,6 +338,10 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
       const parent = dbInbound?.fallbackParent;
       if (parent?.masterId) return fetchInboundDetail(parent.masterId, { silent: true });
       if (!dbInbound?.listen?.startsWith?.('@')) return null;
+      if (summaryMode) {
+        const masterId = dbInbound.legacyFallbackMasterId;
+        return masterId ? fetchInboundDetail(masterId, { silent: true }) : null;
+      }
       for (const candidate of dbInbounds) {
         if (candidate.id === dbInbound.id) continue;
         if ((candidate.nodeId ?? 0) !== (dbInbound.nodeId ?? 0)) continue;
@@ -327,7 +357,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
       }
       return null;
     },
-    [dbInbounds],
+    [dbInbounds, summaryMode],
   );
 
   const exportInboundLinks = useCallback(
@@ -482,7 +512,10 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
     });
   }, [openPrompt, refresh, t]);
 
+  // An inbound still loading for Edit must not replace a form opened after that click.
+  const formRequest = useRef(0);
   const onAddInbound = useCallback(() => {
+    formRequest.current += 1;
     setFormMode('add');
     setFormDbInbound(null);
     setFormOpen(true);
@@ -503,18 +536,19 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
         okType: 'danger',
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(`/panel/api/inbounds/del/${dbInbound.id}`);
           if (msg?.success) await refresh();
         },
       });
     },
-    [modal, refresh, t],
+    [isCurrentView, modal, refresh, t],
   );
 
   const confirmBulkDelete = useCallback(
     (ids: number[]) =>
       new Promise<boolean>((resolve) => {
-        if (ids.length === 0) {
+        if (!isCurrentView() || ids.length === 0) {
           resolve(false);
           return;
         }
@@ -525,6 +559,10 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
           okType: 'danger',
           cancelText: t('cancel'),
           onOk: async () => {
+            if (!isCurrentView()) {
+              resolve(false);
+              return;
+            }
             const msg = await HttpUtil.post(
               '/panel/api/inbounds/bulkDel',
               { ids },
@@ -552,7 +590,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
           onCancel: () => resolve(false),
         });
       }),
-    [modal, refresh, t, messageApi],
+    [isCurrentView, modal, refresh, t, messageApi],
   );
 
   const confirmResetTraffic = useCallback(
@@ -563,12 +601,13 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
         okText: t('reset'),
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(`/panel/api/inbounds/${dbInbound.id}/resetTraffic`);
           if (msg?.success) await refresh();
         },
       });
     },
-    [modal, refresh, t],
+    [isCurrentView, modal, refresh, t],
   );
 
   const confirmDelAllClients = useCallback(
@@ -582,12 +621,13 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
         okType: 'danger',
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(`/panel/api/inbounds/${dbInbound.id}/delAllClients`);
           if (msg?.success) await refresh();
         },
       });
     },
-    [modal, refresh, t, clientCount],
+    [isCurrentView, modal, refresh, t, clientCount],
   );
 
   const confirmClone = useCallback(
@@ -608,6 +648,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
         okText: t('pages.inbounds.clone'),
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(
             '/panel/api/inbounds/add',
             buildClonePayload(dbInbound, RandomUtil.randomInteger(10000, 60000), null),
@@ -616,7 +657,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
         },
       });
     },
-    [modal, nodesList, refresh, t],
+    [isCurrentView, modal, nodesList, refresh, t],
   );
 
   const onGeneralAction = useCallback(
@@ -662,6 +703,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
 
   const onRowAction = useCallback(
     async ({ key, dbInbound }: { key: RowAction; dbInbound: DBInbound }) => {
+      if (!isCurrentView()) return;
       // The backend renders a non-tunnel export from the inbound id alone.
       const backendExport =
         key === 'export' && !dbInbound.isWireguard && dbInbound.protocol !== Protocols.AMNEZIAWG;
@@ -690,9 +732,10 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
         'detachClients',
       ];
       let target = dbInbound;
+      const request = key === 'edit' ? ++formRequest.current : 0;
       if (hydratingKeys.includes(key) && !backendExport) {
         const hydrated = await hydrateInbound(dbInbound.id);
-        if (!hydrated) return;
+        if (!hydrated || (key === 'edit' && request !== formRequest.current)) return;
         target = hydrated;
       }
       let master: DBInbound | null = null;
@@ -704,6 +747,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
           return;
         }
       }
+      if (!isCurrentView()) return;
       switch (key) {
         case 'edit':
           openEdit(target);
@@ -763,6 +807,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
       }
     },
     [
+      isCurrentView,
       hydrateInbound,
       resolveFallbackMaster,
       projectChildThroughMaster,
@@ -909,6 +954,8 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
                     </Col>
                   )}
 
+                  <HeldInboundsNotice />
+
                   <Col span={24} aria-busy={clientCountsPending}>
                     <InboundList
                       dbInbounds={dbInbounds}
@@ -944,6 +991,7 @@ export default function InboundsPage({ summaryMode = true }: { summaryMode?: boo
             open={formOpen}
             onClose={() => setFormOpen(false)}
             onSaved={refresh}
+            isCurrentView={isCurrentView}
             mode={formMode}
             dbInbound={formDbInbound}
             dbInbounds={dbInbounds}

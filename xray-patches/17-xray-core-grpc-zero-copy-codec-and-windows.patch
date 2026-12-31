@@ -1,970 +1,225 @@
-diff --git a/transport/internet/grpc/dial.go b/transport/internet/grpc/dial.go
-index 582bfbc..56dab65 100644
---- a/transport/internet/grpc/dial.go
-+++ b/transport/internet/grpc/dial.go
-@@ -80,7 +80,7 @@ func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn,
- 		if err != nil {
- 			return nil, errors.New("Cannot dial gRPC").Base(err)
- 		}
--		return encoding.NewMultiHunkConn(grpcService, nil, nil), nil
-+		return encoding.NewFastMultiHunkConn(grpcService, nil, nil), nil
- 	}
- 
- 	errors.LogDebug(ctx, "using gRPC tun mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunStreamName()+"`")
-@@ -89,7 +89,7 @@ func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn,
- 		return nil, errors.New("Cannot dial gRPC").Base(err)
- 	}
- 
--	return encoding.NewHunkConn(grpcService, nil, nil), nil
-+	return encoding.NewFastHunkConn(grpcService, nil, nil), nil
- }
- 
- func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*grpc.ClientConn, error) {
-@@ -196,9 +196,14 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*grpc
- 		}))
- 	}
- 
--	if grpcSettings.InitialWindowsSize > 0 {
--		dialOptions = append(dialOptions, grpc.WithInitialWindowSize(grpcSettings.InitialWindowsSize))
--	}
-+	streamWin, connWin := buildGRPCServerWindows(grpcSettings)
-+	dialOptions = append(dialOptions,
-+		grpc.WithDefaultCallOptions(grpc.ForceCodecV2(encoding.HunkCodecV2())),
-+		grpc.WithReadBufferSize(defaultGRPCReadBufferSize),
-+		grpc.WithWriteBufferSize(defaultGRPCWriteBufferSize),
-+		grpc.WithInitialWindowSize(streamWin),
-+		grpc.WithInitialConnWindowSize(connWin),
-+	)
- 
- 	var grpcDestHost string
- 	if dest.Address.Family().IsDomain() {
-diff --git a/transport/internet/grpc/encoding/codec.go b/transport/internet/grpc/encoding/codec.go
-new file mode 100644
-index 0000000..b8038ec
---- /dev/null
-+++ b/transport/internet/grpc/encoding/codec.go
-@@ -0,0 +1,373 @@
-+package encoding
-+
-+import (
-+	"fmt"
-+
-+	"github.com/xtls/xray-core/common/buf"
-+	grpcencoding "google.golang.org/grpc/encoding"
-+	grpcproto "google.golang.org/grpc/encoding/proto"
-+	"google.golang.org/grpc/mem"
-+	"google.golang.org/protobuf/encoding/protowire"
-+	goproto "google.golang.org/protobuf/proto"
+diff --git a/transport/internet/grpc/conn.go b/transport/internet/grpc/conn.go
+index 94ec592..2605c9b 100644
+--- a/transport/internet/grpc/conn.go
++++ b/transport/internet/grpc/conn.go
+@@ -13,18 +13,87 @@ import (
+ //
+ //	message Hunk { bytes data = 1; }
+ //	message MultiHunk { repeated bytes data = 1; }
+-const dataTag = 1<<3 | 2
++const (
++	dataTag              = 1<<3 | 2
++	maxCoalescedFrameLen = 32 * 1024
++	maxReadBatchBuffers  = 4
 +)
 +
-+const hunkFieldTag = 0x0a // field 1, wire type 2 (bytes)
-+
-+// hunkSendMsg is an internal zero-reflection send wrapper for Hunk frames that
-+// serializes a slice of *buf.Buffer directly into a single pooled mem.Buffer.
-+type hunkSendMsg struct {
-+	mb buf.MultiBuffer
++func appendGRPCFrameHeader(dst []byte, payloadLen int) []byte {
++	dst = append(dst, 0, 0, 0, 0, 0, dataTag)
++	dst = binary.AppendUvarint(dst, uint64(payloadLen))
++	binary.BigEndian.PutUint32(dst[1:], uint32(len(dst)-5)+uint32(payloadLen))
++	return dst
 +}
-+
-+// hunkRecvMsg is an internal zero-reflection receive target for Hunk frames
-+// that decodes directly from mem.BufferSlice into Xray's pooled *buf.Buffer.
-+type hunkRecvMsg struct {
-+	bufs buf.MultiBuffer
-+}
-+
-+// multiHunkSendMsg is an internal zero-reflection send wrapper for MultiHunk.
-+type multiHunkSendMsg struct {
-+	mb buf.MultiBuffer
-+}
-+
-+// multiHunkRecvMsg is an internal zero-reflection receive target for MultiHunk.
-+type multiHunkRecvMsg struct {
-+	bufs buf.MultiBuffer
-+}
-+
-+type hunkCodecV2 struct {
-+	fallback grpcencoding.CodecV2
-+}
-+
-+var defaultHunkCodecV2 = &hunkCodecV2{
-+	fallback: grpcencoding.GetCodecV2(grpcproto.Name),
-+}
-+
-+// HunkCodecV2 returns a thread-safe gRPC CodecV2 with Name() == "proto" that
-+// encodes/decodes Hunk and MultiHunk messages directly on pooled mem.Buffer /
-+// buf.Buffer without protobuf reflection or intermediate Materialize() copies.
-+// Any unknown fields, non-canonical encodings, or non-Hunk protobuf types fall
-+// back transparently to the standard grpc-go proto CodecV2.
-+func HunkCodecV2() grpcencoding.CodecV2 {
-+	return defaultHunkCodecV2
-+}
-+
-+func (c *hunkCodecV2) Name() string {
-+	return grpcproto.Name
-+}
-+
-+func (c *hunkCodecV2) Marshal(v any) (mem.BufferSlice, error) {
-+	switch m := v.(type) {
-+	case *hunkSendMsg:
-+		total := 0
-+		for _, b := range m.mb {
-+			if b != nil && b.Len() > 0 {
-+				total += int(b.Len())
-+			}
-+		}
-+		if total == 0 {
-+			return nil, nil
-+		}
-+		hdrLen := 1 + protowire.SizeVarint(uint64(total))
-+		pool := mem.DefaultBufferPool()
-+		p := pool.Get(hdrLen + total)
-+		dst := (*p)[:0]
-+		dst = append(dst, hunkFieldTag)
-+		dst = protowire.AppendVarint(dst, uint64(total))
-+		for _, b := range m.mb {
-+			if b != nil && b.Len() > 0 {
-+				dst = append(dst, b.Bytes()...)
-+			}
-+		}
-+		*p = dst
-+		return mem.BufferSlice{mem.NewBuffer(p, pool)}, nil
-+
-+	case *Hunk:
-+		if m == nil || len(m.Data) == 0 {
-+			return nil, nil
-+		}
-+		n := len(m.Data)
-+		hdrLen := 1 + protowire.SizeVarint(uint64(n))
-+		pool := mem.DefaultBufferPool()
-+		p := pool.Get(hdrLen + n)
-+		dst := (*p)[:0]
-+		dst = append(dst, hunkFieldTag)
-+		dst = protowire.AppendVarint(dst, uint64(n))
-+		dst = append(dst, m.Data...)
-+		*p = dst
-+		return mem.BufferSlice{mem.NewBuffer(p, pool)}, nil
-+
-+	case *multiHunkSendMsg:
-+		total := 0
-+		for _, b := range m.mb {
-+			if b != nil && b.Len() > 0 {
-+				n := int(b.Len())
-+				total += 1 + protowire.SizeVarint(uint64(n)) + n
-+			}
-+		}
-+		if total == 0 {
-+			return nil, nil
-+		}
-+		pool := mem.DefaultBufferPool()
-+		p := pool.Get(total)
-+		dst := (*p)[:0]
-+		for _, b := range m.mb {
-+			if b != nil && b.Len() > 0 {
-+				raw := b.Bytes()
-+				dst = append(dst, hunkFieldTag)
-+				dst = protowire.AppendVarint(dst, uint64(len(raw)))
-+				dst = append(dst, raw...)
-+			}
-+		}
-+		*p = dst
-+		return mem.BufferSlice{mem.NewBuffer(p, pool)}, nil
-+
-+	case *MultiHunk:
-+		if m == nil || len(m.Data) == 0 {
-+			return nil, nil
-+		}
-+		total := 0
-+		for _, seg := range m.Data {
-+			total += 1 + protowire.SizeVarint(uint64(len(seg))) + len(seg)
-+		}
-+		if total == 0 {
-+			return nil, nil
-+		}
-+		pool := mem.DefaultBufferPool()
-+		p := pool.Get(total)
-+		dst := (*p)[:0]
-+		for _, seg := range m.Data {
-+			dst = append(dst, hunkFieldTag)
-+			dst = protowire.AppendVarint(dst, uint64(len(seg)))
-+			dst = append(dst, seg...)
-+		}
-+		*p = dst
-+		return mem.BufferSlice{mem.NewBuffer(p, pool)}, nil
-+	}
-+
-+	if c.fallback != nil {
-+		return c.fallback.Marshal(v)
-+	}
-+	return nil, fmt.Errorf("grpc hunk codec: unsupported marshal type %T", v)
-+}
-+
-+func (c *hunkCodecV2) Unmarshal(data mem.BufferSlice, v any) error {
-+	switch m := v.(type) {
-+	case *hunkRecvMsg:
-+		m.bufs = nil
-+		total := data.Len()
-+		if total == 0 {
-+			return nil
-+		}
-+		var hdr [11]byte
-+		hdrN := copyPrefixFromBufferSlice(data, hdr[:])
-+		if hdrN >= 2 && hdr[0] == hunkFieldTag {
-+			payloadLen, varN := protowire.ConsumeVarint(hdr[1:hdrN])
-+			if varN > 0 && uint64(1+varN)+payloadLen == uint64(total) {
-+				if payloadLen > 0 {
-+					m.bufs = copySliceRangeToMultiBuffer(data, 1+varN, int(payloadLen))
-+				}
-+				return nil
-+			}
-+		}
-+		// Fallback for non-canonical / multi-field / unknown-field protobuf frames.
-+		var h Hunk
-+		if err := goproto.Unmarshal(data.Materialize(), &h); err != nil {
-+			return err
-+		}
-+		if len(h.Data) > 0 {
-+			m.bufs = buf.MergeBytes(nil, h.Data)
-+		}
-+		return nil
-+
-+	case *Hunk:
-+		if m == nil {
-+			return fmt.Errorf("grpc hunk codec: nil *Hunk")
-+		}
-+		m.Reset()
-+		total := data.Len()
-+		if total == 0 {
-+			return nil
-+		}
-+		var hdr [11]byte
-+		hdrN := copyPrefixFromBufferSlice(data, hdr[:])
-+		if hdrN >= 2 && hdr[0] == hunkFieldTag {
-+			payloadLen, varN := protowire.ConsumeVarint(hdr[1:hdrN])
-+			if varN > 0 && uint64(1+varN)+payloadLen == uint64(total) {
-+				if payloadLen > 0 {
-+					out := make([]byte, int(payloadLen))
-+					copySliceRangeToBytes(data, 1+varN, out)
-+					m.Data = out
-+				}
-+				return nil
-+			}
-+		}
-+		if c.fallback != nil {
-+			return c.fallback.Unmarshal(data, v)
-+		}
-+		return goproto.Unmarshal(data.Materialize(), m)
-+
-+	case *multiHunkRecvMsg:
-+		m.bufs = nil
-+		total := data.Len()
-+		if total == 0 {
-+			return nil
-+		}
-+		if len(data) == 1 {
-+			if mb, ok := unmarshalMultiHunkFastToMB(data[0].ReadOnlyData()); ok {
-+				m.bufs = mb
-+				return nil
-+			}
-+		}
-+		var mh MultiHunk
-+		if err := goproto.Unmarshal(data.Materialize(), &mh); err != nil {
-+			return err
-+		}
-+		var mb buf.MultiBuffer
-+		for _, seg := range mh.Data {
-+			if len(seg) > 0 {
-+				mb = buf.MergeBytes(mb, seg)
-+			}
-+		}
-+		m.bufs = mb
-+		return nil
-+
-+	case *MultiHunk:
-+		if m == nil {
-+			return fmt.Errorf("grpc hunk codec: nil *MultiHunk")
-+		}
-+		if len(data) == 0 {
-+			m.Reset()
-+			return nil
-+		}
-+		if len(data) == 1 {
-+			if chunks, ok := unmarshalMultiHunkFastToSlices(data[0].ReadOnlyData()); ok {
-+				m.Reset()
-+				m.Data = chunks
-+				return nil
-+			}
-+		}
-+		if c.fallback != nil {
-+			return c.fallback.Unmarshal(data, v)
-+		}
-+		return goproto.Unmarshal(data.Materialize(), m)
-+	}
-+
-+	if c.fallback != nil {
-+		return c.fallback.Unmarshal(data, v)
-+	}
-+	return fmt.Errorf("grpc hunk codec: unsupported unmarshal type %T", v)
-+}
-+
-+func copyPrefixFromBufferSlice(data mem.BufferSlice, dst []byte) int {
-+	n := 0
-+	for _, b := range data {
-+		if n >= len(dst) {
-+			break
-+		}
-+		n += copy(dst[n:], b.ReadOnlyData())
-+	}
-+	return n
-+}
-+
-+func copySliceRangeToBytes(data mem.BufferSlice, offset int, dst []byte) {
-+	skip := offset
-+	pos := 0
-+	for _, b := range data {
-+		if pos >= len(dst) {
-+			break
-+		}
-+		seg := b.ReadOnlyData()
-+		if skip >= len(seg) {
-+			skip -= len(seg)
-+			continue
-+		}
-+		seg = seg[skip:]
-+		skip = 0
-+		pos += copy(dst[pos:], seg)
-+	}
-+}
-+
-+func copySliceRangeToMultiBuffer(data mem.BufferSlice, offset, length int) buf.MultiBuffer {
-+	if length <= 0 {
-+		return nil
-+	}
-+	chunks := (length + buf.Size - 1) / buf.Size
-+	mb := make(buf.MultiBuffer, 0, chunks)
-+	var cur *buf.Buffer
-+	skip := offset
-+	rem := length
-+
-+	for _, segBuf := range data {
-+		if rem <= 0 {
-+			break
-+		}
-+		seg := segBuf.ReadOnlyData()
-+		if skip >= len(seg) {
-+			skip -= len(seg)
-+			continue
-+		}
-+		seg = seg[skip:]
-+		skip = 0
-+		if len(seg) > rem {
-+			seg = seg[:rem]
-+		}
-+		rem -= len(seg)
-+
-+		for len(seg) > 0 {
-+			if cur == nil || cur.IsFull() {
-+				cur = buf.New()
-+				mb = append(mb, cur)
-+			}
-+			n, _ := cur.Write(seg)
-+			seg = seg[n:]
-+		}
-+	}
-+	return mb
-+}
-+
-+func unmarshalMultiHunkFastToMB(raw []byte) (buf.MultiBuffer, bool) {
-+	var mb buf.MultiBuffer
-+	pos := 0
-+	for pos < len(raw) {
-+		if raw[pos] != hunkFieldTag {
-+			buf.ReleaseMulti(mb)
-+			return nil, false
-+		}
-+		pos++
-+		segLen, varN := protowire.ConsumeVarint(raw[pos:])
-+		if varN <= 0 || segLen > uint64(len(raw)-pos-varN) {
-+			buf.ReleaseMulti(mb)
-+			return nil, false
-+		}
-+		pos += varN
-+		end := pos + int(segLen)
-+		if segLen > 0 {
-+			mb = buf.MergeBytes(mb, raw[pos:end])
-+		}
-+		pos = end
-+	}
-+	return mb, true
-+}
-+
-+func unmarshalMultiHunkFastToSlices(raw []byte) ([][]byte, bool) {
-+	var chunks [][]byte
-+	pos := 0
-+	for pos < len(raw) {
-+		if raw[pos] != hunkFieldTag {
-+			return nil, false
-+		}
-+		pos++
-+		segLen, varN := protowire.ConsumeVarint(raw[pos:])
-+		if varN <= 0 || segLen > uint64(len(raw)-pos-varN) {
-+			return nil, false
-+		}
-+		pos += varN
-+		end := pos + int(segLen)
-+		cp := make([]byte, int(segLen))
-+		copy(cp, raw[pos:end])
-+		chunks = append(chunks, cp)
-+		pos = end
-+	}
-+	return chunks, true
-+}
-diff --git a/transport/internet/grpc/encoding/codec_test.go b/transport/internet/grpc/encoding/codec_test.go
-new file mode 100644
-index 0000000..2c77ee8
---- /dev/null
-+++ b/transport/internet/grpc/encoding/codec_test.go
-@@ -0,0 +1,217 @@
-+package encoding
-+
-+import (
-+	"bytes"
-+	"context"
-+	"io"
-+	stdnet "net"
-+	"testing"
-+
-+	"github.com/xtls/xray-core/common/buf"
-+	"google.golang.org/grpc"
-+	"google.golang.org/grpc/credentials/insecure"
-+	"google.golang.org/grpc/mem"
-+	goproto "google.golang.org/protobuf/proto"
-+)
-+
-+func TestHunkCodecV2WireCompatibility(t *testing.T) {
-+	codec := HunkCodecV2()
-+	if codec.Name() != "proto" {
-+		t.Fatalf("codec Name() = %q, want proto", codec.Name())
-+	}
-+
-+	// 1. Test Hunk marshal byte-for-byte against standard protobuf across sizes.
-+	sizes := []int{0, 1, 127, 128, 1400, 8192, 16384, 32768, 65536}
-+	for _, sz := range sizes {
-+		payload := make([]byte, sz)
-+		for i := range payload {
-+			payload[i] = byte(i*31 + 7)
-+		}
-+		stdWire, err := goproto.Marshal(&Hunk{Data: payload})
-+		if err != nil {
-+			t.Fatalf("std proto marshal (sz=%d): %v", sz, err)
-+		}
-+
-+		// *Hunk marshal
-+		gotSlice, err := codec.Marshal(&Hunk{Data: payload})
-+		if err != nil {
-+			t.Fatalf("codec marshal *Hunk (sz=%d): %v", sz, err)
-+		}
-+		gotWire := gotSlice.Materialize()
-+		gotSlice.Free()
-+		if !bytes.Equal(gotWire, stdWire) {
-+			t.Fatalf("*Hunk wire mismatch (sz=%d): got %d bytes, want %d bytes", sz, len(gotWire), len(stdWire))
-+		}
-+
-+		// *hunkSendMsg marshal from MultiBuffer
-+		mb := buf.MergeBytes(nil, payload)
-+		sendSlice, err := codec.Marshal(&hunkSendMsg{mb: mb})
-+		buf.ReleaseMulti(mb)
-+		if err != nil {
-+			t.Fatalf("codec marshal *hunkSendMsg (sz=%d): %v", sz, err)
-+		}
-+		sendWire := sendSlice.Materialize()
-+		sendSlice.Free()
-+		if !bytes.Equal(sendWire, stdWire) {
-+			t.Fatalf("*hunkSendMsg wire mismatch (sz=%d): got %d bytes, want %d bytes", sz, len(sendWire), len(stdWire))
-+		}
-+
-+		// Unmarshal into *hunkRecvMsg from fragmented mem.BufferSlice (testing multi-segment boundary!)
-+		var fragSlice mem.BufferSlice
-+		if len(stdWire) > 3 {
-+			fragSlice = mem.BufferSlice{
-+				mem.SliceBuffer(stdWire[:2]),
-+				mem.SliceBuffer(stdWire[2:3]),
-+				mem.SliceBuffer(stdWire[3:]),
-+			}
-+		} else if len(stdWire) > 0 {
-+			fragSlice = mem.BufferSlice{mem.SliceBuffer(stdWire)}
-+		}
-+		var recv hunkRecvMsg
-+		if err := codec.Unmarshal(fragSlice, &recv); err != nil {
-+			t.Fatalf("codec unmarshal *hunkRecvMsg (sz=%d): %v", sz, err)
-+		}
-+		gotData := make([]byte, recv.bufs.Len())
-+		recv.bufs.Copy(gotData)
-+		buf.ReleaseMulti(recv.bufs)
-+		if !bytes.Equal(gotData, payload) {
-+			t.Fatalf("*hunkRecvMsg data mismatch (sz=%d)", sz)
-+		}
-+
-+		// Unmarshal into *Hunk
-+		var h Hunk
-+		if err := codec.Unmarshal(fragSlice, &h); err != nil {
-+			t.Fatalf("codec unmarshal *Hunk (sz=%d): %v", sz, err)
-+		}
-+		if !bytes.Equal(h.Data, payload) {
-+			t.Fatalf("*Hunk data mismatch (sz=%d)", sz)
-+		}
-+	}
-+
-+	// 2. Test MultiHunk byte-for-byte against standard protobuf.
-+	chunks := [][]byte{
-+		bytes.Repeat([]byte("A"), 500),
-+		bytes.Repeat([]byte("B"), 8192),
-+		bytes.Repeat([]byte("C"), 1300),
-+	}
-+	stdMulti, err := goproto.Marshal(&MultiHunk{Data: chunks})
-+	if err != nil {
-+		t.Fatalf("std proto marshal MultiHunk: %v", err)
-+	}
-+	ms, err := codec.Marshal(&MultiHunk{Data: chunks})
-+	if err != nil {
-+		t.Fatalf("codec marshal *MultiHunk: %v", err)
-+	}
-+	gotMulti := ms.Materialize()
-+	ms.Free()
-+	if !bytes.Equal(gotMulti, stdMulti) {
-+		t.Fatalf("*MultiHunk wire mismatch")
-+	}
-+
-+	var mhRecv multiHunkRecvMsg
-+	if err := codec.Unmarshal(mem.BufferSlice{mem.SliceBuffer(stdMulti)}, &mhRecv); err != nil {
-+		t.Fatalf("codec unmarshal *multiHunkRecvMsg: %v", err)
-+	}
-+	var joined []byte
-+	for _, c := range chunks {
-+		joined = append(joined, c...)
-+	}
-+	gotJoined := make([]byte, mhRecv.bufs.Len())
-+	mhRecv.bufs.Copy(gotJoined)
-+	buf.ReleaseMulti(mhRecv.bufs)
-+	if !bytes.Equal(gotJoined, joined) {
-+		t.Fatalf("*multiHunkRecvMsg payload mismatch")
-+	}
-+}
-+
-+type echoGRPCServer struct {
-+	UnimplementedGRPCServiceServer
-+}
-+
-+func (echoGRPCServer) Tun(stream GRPCService_TunServer) error {
-+	conn := NewFastHunkConn(stream, nil, nil)
-+	defer conn.Close()
-+	_, _ = io.Copy(conn, conn)
-+	return nil
-+}
-+
-+func (echoGRPCServer) TunMulti(stream GRPCService_TunMultiServer) error {
-+	conn := NewFastMultiHunkConn(stream, nil, nil)
-+	defer conn.Close()
-+	_, _ = io.Copy(conn, conn)
-+	return nil
-+}
-+
-+func TestFastHunkServerInteropWithStandardProtoClient(t *testing.T) {
-+	ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer ln.Close()
-+
-+	srv := grpc.NewServer(
-+		grpc.ReadBufferSize(16*1024),
-+		grpc.WriteBufferSize(16*1024),
-+		grpc.InitialWindowSize(256*1024),
-+		grpc.InitialConnWindowSize(1024*1024),
-+		grpc.ForceServerCodecV2(HunkCodecV2()),
-+	)
-+	RegisterGRPCServiceServer(srv, echoGRPCServer{})
-+	go srv.Serve(ln)
-+	defer srv.Stop()
-+
-+	// Standard protobuf client (simulating Karing / sing-box / stock Xray client).
-+	cc, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer cc.Close()
-+
-+	client := NewGRPCServiceClient(cc)
-+	payload := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
-+
-+	// Tun (single Hunk mode)
-+	stream, err := client.Tun(context.Background())
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	cConn := NewHunkConn(stream, nil, nil)
-+	errCh := make(chan error, 1)
-+	go func() {
-+		_, werr := cConn.Write(payload)
-+		errCh <- werr
-+	}()
-+	echoed := make([]byte, len(payload))
-+	if _, err := io.ReadFull(cConn, echoed); err != nil {
-+		t.Fatalf("Tun ReadFull: %v", err)
-+	}
-+	if werr := <-errCh; werr != nil {
-+		t.Fatalf("Tun Write: %v", werr)
-+	}
-+	if !bytes.Equal(echoed, payload) {
-+		t.Fatalf("Tun echo mismatch")
-+	}
-+	_ = cConn.Close()
-+
-+	// TunMulti (multiMode)
-+	mStream, err := client.TunMulti(context.Background())
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	mConn := NewMultiHunkConn(mStream, nil, nil)
-+	go func() {
-+		_, werr := mConn.Write(payload)
-+		errCh <- werr
-+	}()
-+	mEchoed := make([]byte, len(payload))
-+	if _, err := io.ReadFull(mConn, mEchoed); err != nil {
-+		t.Fatalf("TunMulti ReadFull: %v", err)
-+	}
-+	if werr := <-errCh; werr != nil {
-+		t.Fatalf("TunMulti Write: %v", werr)
-+	}
-+	if !bytes.Equal(mEchoed, payload) {
-+		t.Fatalf("TunMulti echo mismatch")
-+	}
-+	_ = mConn.Close()
-+}
-diff --git a/transport/internet/grpc/encoding/hunkconn.go b/transport/internet/grpc/encoding/hunkconn.go
-index e076239..a730a33 100644
---- a/transport/internet/grpc/encoding/hunkconn.go
-+++ b/transport/internet/grpc/encoding/hunkconn.go
-@@ -11,6 +11,8 @@ import (
- 	"github.com/xtls/xray-core/common/signal/done"
- )
  
-+const maxFastHunkWriteBytes = 32 * 1024
-+
- type HunkConn interface {
- 	Context() context.Context
- 	Send(*Hunk) error
-@@ -30,10 +32,14 @@ type HunkReaderWriter struct {
- 
- 	buf   []byte
- 	index int
-+
-+	fastCodec bool
-+	recv      hunkRecvMsg
-+	send      hunkSendMsg
+ type writer struct {
+ 	*pipe.Writer
  }
  
- func NewHunkReadWriter(hc HunkConn, cancel context.CancelFunc) *HunkReaderWriter {
--	return &HunkReaderWriter{hc, cancel, done.New(), nil, 0}
-+	return &HunkReaderWriter{hc: hc, cancel: cancel, done: done.New()}
- }
- 
- func NewHunkConn(hc HunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
-@@ -49,6 +55,26 @@ func NewHunkConn(hc HunkConn, cancel context.CancelFunc, trustedXForwardedFor []
- 	)
- }
- 
-+// NewFastHunkConn creates a net.Conn backed by HunkCodecV2 for zero-reflection
-+// pooled MultiBuffer reads and coalesced MultiBuffer writes.
-+func NewFastHunkConn(hc HunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
-+	rAddr := remoteAddrFromContext(hc.Context(), trustedXForwardedFor)
-+	lAddr := localAddrFromContext(hc.Context())
-+	wrc := &HunkReaderWriter{
-+		hc:        hc,
-+		cancel:    cancel,
-+		done:      done.New(),
-+		fastCodec: true,
-+	}
-+	return cnc.NewConnection(
-+		cnc.ConnectionInputMulti(wrc),
-+		cnc.ConnectionOutputMulti(wrc),
-+		cnc.ConnectionOnClose(wrc),
-+		cnc.ConnectionRemoteAddr(rAddr),
-+		cnc.ConnectionLocalAddr(lAddr),
-+	)
-+}
-+
- func (h *HunkReaderWriter) forceFetch() error {
- 	hunk, err := h.hc.Recv()
- 	if err != nil {
-@@ -85,6 +111,28 @@ func (h *HunkReaderWriter) ReadMultiBuffer() (buf.MultiBuffer, error) {
- 	if h.done.Done() {
- 		return nil, io.EOF
- 	}
-+	if h.fastCodec {
-+		for {
-+			h.recv.bufs = nil
-+			err := h.hc.RecvMsg(&h.recv)
-+			if err != nil {
-+				if !h.recv.bufs.IsEmpty() {
-+					buf.ReleaseMulti(h.recv.bufs)
-+					h.recv.bufs = nil
-+				}
-+				if err == io.EOF {
-+					return nil, err
-+				}
-+				return nil, errors.New("failed to fetch hunk from gRPC tunnel").Base(err)
-+			}
-+			if !h.recv.bufs.IsEmpty() {
-+				mb := h.recv.bufs
-+				h.recv.bufs = nil
-+				return mb, nil
-+			}
-+		}
-+	}
-+
- 	if h.index >= len(h.buf) {
- 		if err := h.forceFetch(); err != nil {
- 			return nil, err
-@@ -105,6 +153,56 @@ func (h *HunkReaderWriter) ReadMultiBuffer() (buf.MultiBuffer, error) {
- 	return buf.MultiBuffer{b}, nil
- }
- 
-+func (h *HunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-+	defer buf.ReleaseMulti(mb)
-+	if h.done.Done() {
-+		return io.ErrClosedPipe
-+	}
+ func (w *writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
+-	out := make(buf.MultiBuffer, 0, 2*len(mb))
+-	for _, b := range mb {
+-		header := binary.AppendUvarint([]byte{0, 0, 0, 0, 0, dataTag}, uint64(b.Len()))
+-		binary.BigEndian.PutUint32(header[1:], uint32(len(header)-5)+uint32(b.Len()))
+-		out = append(out, buf.FromBytes(header), b)
 +	if mb.IsEmpty() {
-+		return nil
-+	}
-+	if !h.fastCodec {
-+		for _, b := range mb {
-+			if b != nil && b.Len() > 0 {
-+				if err := h.hc.Send(&Hunk{Data: b.Bytes()}); err != nil {
-+					return errors.New("failed to send data over gRPC tunnel").Base(err)
-+				}
-+			}
-+		}
++		buf.ReleaseMulti(mb)
 +		return nil
 +	}
 +
-+	// Send contiguous batches up to maxFastHunkWriteBytes per gRPC message so we
-+	// coalesce ReadV MultiBuffers while staying friendly to 64 KiB client windows.
++	// Fast path: single buffer that fits with its 6..10-byte gRPC header inside
++	// one pooled buf.Buffer. Avoids MultiBuffer/header heap allocations and lets
++	// ServeHTTP write mb[0].Bytes() directly without bytespool copy.
++	if len(mb) == 1 {
++		b := mb[0]
++		if b == nil || b.IsEmpty() {
++			buf.ReleaseMulti(mb)
++			return nil
++		}
++		if b.Len() <= buf.Size-16 {
++			var hdrBuf [16]byte
++			hdr := appendGRPCFrameHeader(hdrBuf[:0], int(b.Len()))
++			frame := buf.New()
++			_, _ = frame.Write(hdr)
++			_, _ = frame.Write(b.Bytes())
++			b.Release()
++			return w.Writer.WriteMultiBuffer(buf.MultiBuffer{frame})
++		}
++	}
++
++	// Coalesce contiguous buffers up to maxCoalescedFrameLen into one gRPC Hunk
++	// message using a pooled header buffer (eliminates per-buffer heap headers).
++	out := make(buf.MultiBuffer, 0, len(mb)+2)
++	var hdrBuf [16]byte
 +	start := 0
 +	for start < len(mb) {
 +		batchBytes := int32(0)
 +		end := start
 +		for end < len(mb) {
 +			b := mb[end]
-+			if b == nil || b.Len() == 0 {
++			if b == nil || b.IsEmpty() {
++				if b != nil {
++					b.Release()
++					mb[end] = nil
++				}
 +				end++
 +				continue
 +			}
-+			if batchBytes > 0 && batchBytes+b.Len() > maxFastHunkWriteBytes {
++			if batchBytes > 0 && batchBytes+b.Len() > maxCoalescedFrameLen {
 +				break
 +			}
 +			batchBytes += b.Len()
 +			end++
 +		}
 +		if batchBytes > 0 {
-+			h.send.mb = mb[start:end]
-+			err := h.hc.SendMsg(&h.send)
-+			h.send.mb = nil
-+			if err != nil {
-+				return errors.New("failed to send data over gRPC tunnel").Base(err)
++			hdr := buf.New()
++			_, _ = hdr.Write(appendGRPCFrameHeader(hdrBuf[:0], int(batchBytes)))
++			out = append(out, hdr)
++			for i := start; i < end; i++ {
++				if mb[i] != nil {
++					out = append(out, mb[i])
++				}
 +			}
 +		}
 +		start = end
 +	}
-+	return nil
-+}
-+
- func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
- 	if h.done.Done() {
- 		return 0, io.ErrClosedPipe
-diff --git a/transport/internet/grpc/encoding/multiconn.go b/transport/internet/grpc/encoding/multiconn.go
-index 8f1dda6..3af8054 100644
---- a/transport/internet/grpc/encoding/multiconn.go
-+++ b/transport/internet/grpc/encoding/multiconn.go
-@@ -25,10 +25,14 @@ type MultiHunkReaderWriter struct {
- 	done   *done.Instance
- 
- 	buf [][]byte
-+
-+	fastCodec bool
-+	recv      multiHunkRecvMsg
-+	send      multiHunkSendMsg
- }
- 
- func NewMultiHunkReadWriter(hc MultiHunkConn, cancel context.CancelFunc) *MultiHunkReaderWriter {
--	return &MultiHunkReaderWriter{hc, cancel, done.New(), nil}
-+	return &MultiHunkReaderWriter{hc: hc, cancel: cancel, done: done.New()}
- }
- 
- func NewMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
-@@ -44,6 +48,26 @@ func NewMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwa
- 	)
- }
- 
-+// NewFastMultiHunkConn creates a MultiHunk net.Conn backed by HunkCodecV2 for
-+// zero-reflection pooled MultiBuffer I/O.
-+func NewFastMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
-+	rAddr := remoteAddrFromContext(hc.Context(), trustedXForwardedFor)
-+	lAddr := localAddrFromContext(hc.Context())
-+	wrc := &MultiHunkReaderWriter{
-+		hc:        hc,
-+		cancel:    cancel,
-+		done:      done.New(),
-+		fastCodec: true,
-+	}
-+	return cnc.NewConnection(
-+		cnc.ConnectionInputMulti(wrc),
-+		cnc.ConnectionOutputMulti(wrc),
-+		cnc.ConnectionOnClose(wrc),
-+		cnc.ConnectionRemoteAddr(rAddr),
-+		cnc.ConnectionLocalAddr(lAddr),
-+	)
-+}
-+
- func (h *MultiHunkReaderWriter) forceFetch() error {
- 	hunk, err := h.hc.Recv()
- 	if err != nil {
-@@ -63,6 +87,27 @@ func (h *MultiHunkReaderWriter) ReadMultiBuffer() (buf.MultiBuffer, error) {
- 	if h.done.Done() {
- 		return nil, io.EOF
++	if len(out) == 0 {
++		return nil
  	}
-+	if h.fastCodec {
-+		for {
-+			h.recv.bufs = nil
-+			err := h.hc.RecvMsg(&h.recv)
-+			if err != nil {
-+				if !h.recv.bufs.IsEmpty() {
-+					buf.ReleaseMulti(h.recv.bufs)
-+					h.recv.bufs = nil
-+				}
-+				if err == io.EOF {
-+					return nil, err
-+				}
-+				return nil, errors.New("failed to fetch hunk from gRPC tunnel").Base(err)
-+			}
-+			if !h.recv.bufs.IsEmpty() {
-+				mb := h.recv.bufs
-+				h.recv.bufs = nil
-+				return mb, nil
-+			}
-+		}
-+	}
- 
- 	if err := h.forceFetch(); err != nil {
+ 	return w.Writer.WriteMultiBuffer(out)
+ }
+@@ -59,5 +128,28 @@ func (r *reader) ReadMultiBuffer() (buf.MultiBuffer, error) {
  		return nil, err
-@@ -89,6 +134,15 @@ func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
- 	if h.done.Done() {
- 		return io.ErrClosedPipe
  	}
-+	if h.fastCodec {
-+		if mb.IsEmpty() {
-+			return nil
-+		}
-+		h.send.mb = mb
-+		err := h.hc.SendMsg(&h.send)
-+		h.send.mb = nil
-+		return err
+ 	r.left -= uint64(n)
+-	return buf.MultiBuffer{b}, nil
++	if r.left == 0 || r.Reader.Buffered() == 0 {
++		return buf.MultiBuffer{b}, nil
 +	}
++
++	// Drain additional already-buffered bytes from the same gRPC frame without
++	// blocking on further network I/O.
++	mb := make(buf.MultiBuffer, 1, maxReadBatchBuffers)
++	mb[0] = b
++	for len(mb) < maxReadBatchBuffers && r.left > 0 {
++		avail := r.Reader.Buffered()
++		if avail <= 0 {
++			break
++		}
++		want := int32(min(r.left, uint64(min(avail, int(buf.Size)))))
++		next := buf.New()
++		n2, err2 := next.ReadFullFrom(r.Reader, want)
++		if err2 != nil {
++			next.Release()
++			return mb, nil
++		}
++		r.left -= uint64(n2)
++		mb = append(mb, next)
++	}
++	return mb, nil
+ }
+diff --git a/transport/internet/grpc/conn_test.go b/transport/internet/grpc/conn_test.go
+index 836d1d6..46c3ce2 100644
+--- a/transport/internet/grpc/conn_test.go
++++ b/transport/internet/grpc/conn_test.go
+@@ -3,6 +3,7 @@ package grpc
+ import (
+ 	"bufio"
+ 	"bytes"
++	"encoding/binary"
+ 	"testing"
+ 	"testing/iotest"
  
- 	hunks := make([][]byte, 0, len(mb))
- 
+@@ -23,3 +24,57 @@ func TestMessages(t *testing.T) {
+ 		t.Fatalf("%d bytes of %d, %v", len(got), len(want), err)
+ 	}
+ }
++
++func TestWriterSingleFastPathAndCoalescedWireFormat(t *testing.T) {
++	sizes := []int{1, 127, 128, 1400, buf.Size - 16, buf.Size, 16384, 32768, 65536}
++	for _, sz := range sizes {
++		payload := make([]byte, sz)
++		for i := range payload {
++			payload[i] = byte(i*31 + 7)
++		}
++		pipeReader, pipeWriter := pipe.New()
++		mb := buf.MergeBytes(nil, payload)
++		if err := (&writer{pipeWriter}).WriteMultiBuffer(mb); err != nil {
++			t.Fatalf("size=%d WriteMultiBuffer: %v", sz, err)
++		}
++		pipeWriter.Close()
++
++		wire, err := buf.ReadAllToBytes(&buf.BufferedReader{Reader: pipeReader})
++		if err != nil {
++			t.Fatalf("size=%d ReadAllToBytes: %v", sz, err)
++		}
++
++		// Verify exact gRPC length-prefixed protobuf wire framing.
++		pos := 0
++		var decoded []byte
++		for pos < len(wire) {
++			if pos+5 > len(wire) || wire[pos] != 0 {
++				t.Fatalf("size=%d bad grpc frame header at %d", sz, pos)
++			}
++			msgLen := int(binary.BigEndian.Uint32(wire[pos+1 : pos+5]))
++			pos += 5
++			if pos+msgLen > len(wire) {
++				t.Fatalf("size=%d truncated grpc message", sz)
++			}
++			msg := wire[pos : pos+msgLen]
++			pos += msgLen
++			if len(msg) < 2 || msg[0] != dataTag {
++				t.Fatalf("size=%d bad protobuf tag: %x", sz, msg)
++			}
++			fieldLen, vn := binary.Uvarint(msg[1:])
++			if vn <= 0 || 1+vn+int(fieldLen) != len(msg) {
++				t.Fatalf("size=%d bad protobuf length", sz)
++			}
++			decoded = append(decoded, msg[1+vn:]...)
++		}
++		if !bytes.Equal(decoded, payload) {
++			t.Fatalf("size=%d wire decode mismatch", sz)
++		}
++
++		// Verify batched reader round-trip as well.
++		got, err := buf.ReadAllToBytes(&buf.BufferedReader{Reader: &reader{Reader: bufio.NewReaderSize(bytes.NewReader(wire), 32<<10)}})
++		if err != nil || !bytes.Equal(got, payload) {
++			t.Fatalf("size=%d reader roundtrip mismatch: err=%v len=%d", sz, err, len(got))
++		}
++	}
++}
 diff --git a/transport/internet/grpc/hub.go b/transport/internet/grpc/hub.go
-index c3bb74c..b8c9b41 100644
+index 5afc0d1..5d8a1fd 100644
 --- a/transport/internet/grpc/hub.go
 +++ b/transport/internet/grpc/hub.go
-@@ -30,7 +30,7 @@ type Listener struct {
- func (l Listener) Tun(server encoding.GRPCService_TunServer) error {
- 	tunCtx, cancel := xctx.ContextWithParents(l.ctx, server.Context())
- 	defer cancel()
--	l.handler(tunCtx, encoding.NewHunkConn(server, cancel, l.trustedXForwardedFor))
-+	l.handler(tunCtx, encoding.NewFastHunkConn(server, cancel, l.trustedXForwardedFor))
- 	<-tunCtx.Done()
- 	return nil
- }
-@@ -38,7 +38,7 @@ func (l Listener) Tun(server encoding.GRPCService_TunServer) error {
- func (l Listener) TunMulti(server encoding.GRPCService_TunMultiServer) error {
- 	tunCtx, cancel := xctx.ContextWithParents(l.ctx, server.Context())
- 	defer cancel()
--	l.handler(tunCtx, encoding.NewMultiHunkConn(server, cancel, l.trustedXForwardedFor))
-+	l.handler(tunCtx, encoding.NewFastMultiHunkConn(server, cancel, l.trustedXForwardedFor))
- 	<-tunCtx.Done()
- 	return nil
- }
-@@ -54,13 +54,28 @@ func (l Listener) Addr() net.Addr {
- }
- 
- const (
--	defaultGRPCKeepaliveTime      = 60 * time.Second
--	defaultGRPCKeepaliveTimeout   = 30 * time.Second
--	defaultGRPCMaxConnectionIdle  = 5 * time.Minute
--	defaultGRPCEnforcementMinTime = 10 * time.Second
--	defaultGRPCReadBufferSize     = 16 * 1024
-+	defaultGRPCKeepaliveTime         = 60 * time.Second
-+	defaultGRPCKeepaliveTimeout      = 30 * time.Second
-+	defaultGRPCMaxConnectionIdle     = 5 * time.Minute
-+	defaultGRPCEnforcementMinTime    = 10 * time.Second
-+	defaultGRPCReadBufferSize        = 16 * 1024
-+	defaultGRPCWriteBufferSize       = 16 * 1024
-+	defaultGRPCInitialWindowSize     = 256 * 1024
-+	defaultGRPCInitialConnWindowSize = 1024 * 1024
- )
- 
-+func buildGRPCServerWindows(grpcSettings *Config) (streamWin, connWin int32) {
-+	streamWin = defaultGRPCInitialWindowSize
-+	if grpcSettings != nil && grpcSettings.InitialWindowsSize > 0 {
-+		streamWin = grpcSettings.InitialWindowsSize
-+	}
-+	connWin = defaultGRPCInitialConnWindowSize
-+	if streamWin > connWin {
-+		connWin = streamWin
-+	}
-+	return streamWin, connWin
-+}
-+
- func buildGRPCServerKeepalive(grpcSettings *Config) (keepalive.ServerParameters, keepalive.EnforcementPolicy) {
- 	kaTime := defaultGRPCKeepaliveTime
- 	if grpcSettings != nil && grpcSettings.IdleTimeout > 0 {
-@@ -116,10 +131,15 @@ func Listen(ctx context.Context, address net.Address, port net.Port, settings *i
- 		options = append(options, grpc.Creds(credentials.NewTLS(config.GetTLSConfig(tls.WithNextProto("h2")))))
- 	}
- 	kp, kep := buildGRPCServerKeepalive(grpcSettings)
-+	streamWin, connWin := buildGRPCServerWindows(grpcSettings)
- 	options = append(options,
- 		grpc.KeepaliveParams(kp),
- 		grpc.KeepaliveEnforcementPolicy(kep),
- 		grpc.ReadBufferSize(defaultGRPCReadBufferSize),
-+		grpc.WriteBufferSize(defaultGRPCWriteBufferSize),
-+		grpc.InitialWindowSize(streamWin),
-+		grpc.InitialConnWindowSize(connWin),
-+		grpc.ForceServerCodecV2(encoding.HunkCodecV2()),
- 	)
- 
- 	s := grpc.NewServer(options...)
-diff --git a/transport/internet/grpc/hub_keepalive_test.go b/transport/internet/grpc/hub_keepalive_test.go
-index d9d084a..f9b179c 100644
---- a/transport/internet/grpc/hub_keepalive_test.go
-+++ b/transport/internet/grpc/hub_keepalive_test.go
-@@ -31,3 +31,18 @@ func TestBuildGRPCServerKeepaliveDefaultsAndOverrides(t *testing.T) {
- 		t.Fatalf("custom MaxConnectionIdle = %v, want 15m", kp2.MaxConnectionIdle)
- 	}
- }
-+
-+func TestBuildGRPCServerWindows(t *testing.T) {
-+	sw, cw := buildGRPCServerWindows(&Config{})
-+	if sw != 256*1024 || cw != 1024*1024 {
-+		t.Fatalf("default windows = (%d, %d), want (262144, 1048576)", sw, cw)
-+	}
-+	sw2, cw2 := buildGRPCServerWindows(&Config{InitialWindowsSize: 512 * 1024})
-+	if sw2 != 512*1024 || cw2 != 1024*1024 {
-+		t.Fatalf("custom 512KiB windows = (%d, %d), want (524288, 1048576)", sw2, cw2)
-+	}
-+	sw3, cw3 := buildGRPCServerWindows(&Config{InitialWindowsSize: 2 * 1024 * 1024})
-+	if sw3 != 2*1024*1024 || cw3 != 2*1024*1024 {
-+		t.Fatalf("large 2MiB windows = (%d, %d), want (2097152, 2097152)", sw3, cw3)
-+	}
-+}
+@@ -63,11 +63,17 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		if err != nil {
+ 			break
+ 		}
+-		b := bytespool.Alloc(mb.Len()) // one Write is much faster than many small ones
+-		n := mb.Copy(b)
+-		buf.ReleaseMulti(mb)
+-		_, err = w.Write(b[:n])
+-		bytespool.Free(b)
++		if len(mb) == 1 {
++			b := mb[0]
++			_, err = w.Write(b.Bytes())
++			b.Release()
++		} else {
++			b := bytespool.Alloc(mb.Len()) // one Write is much faster than many small ones
++			n := mb.Copy(b)
++			buf.ReleaseMulti(mb)
++			_, err = w.Write(b[:n])
++			bytespool.Free(b)
++		}
+ 		if err != nil {
+ 			break
+ 		}

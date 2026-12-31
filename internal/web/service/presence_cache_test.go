@@ -49,8 +49,8 @@ func TestPresenceCache_CachesEmptyAndInvalidatesOnWrite(t *testing.T) {
 	if hasAWG, err := hasEnabledLocalAmneziaWG(db); err != nil || hasAWG {
 		t.Fatalf("initial hasEnabledLocalAmneziaWG = (%v, %v), want (false, nil)", hasAWG, err)
 	}
-	if out, err := subSvc.ActiveAmneziaWGOutbounds(); err != nil || len(out) != 0 {
-		t.Fatalf("initial ActiveAmneziaWGOutbounds = (%d, %v), want (0, nil)", len(out), err)
+	if out, err := subSvc.RunningAmneziaWGOutbounds(); err != nil || len(out) != 0 {
+		t.Fatalf("initial RunningAmneziaWGOutbounds = (%d, %v), want (0, nil)", len(out), err)
 	}
 	if r, c, err := subSvc.RefreshAllEnabled(); err != nil || r != 0 || c != 0 {
 		t.Fatalf("initial RefreshAllEnabled = (%d, %d, %v), want (0, 0, nil)", r, c, err)
@@ -76,8 +76,8 @@ func TestPresenceCache_CachesEmptyAndInvalidatesOnWrite(t *testing.T) {
 	if hasAWG, err := hasEnabledLocalAmneziaWG(db); err != nil || hasAWG {
 		t.Fatalf("cached hasEnabledLocalAmneziaWG = (%v, %v)", hasAWG, err)
 	}
-	if out, err := subSvc.ActiveAmneziaWGOutbounds(); err != nil || len(out) != 0 {
-		t.Fatalf("cached ActiveAmneziaWGOutbounds = (%d, %v)", len(out), err)
+	if out, err := subSvc.RunningAmneziaWGOutbounds(); err != nil || len(out) != 0 {
+		t.Fatalf("cached RunningAmneziaWGOutbounds = (%d, %v)", len(out), err)
 	}
 	if r, c, err := subSvc.RefreshAllEnabled(); err != nil || r != 0 || c != 0 {
 		t.Fatalf("cached RefreshAllEnabled = (%d, %d, %v)", r, c, err)

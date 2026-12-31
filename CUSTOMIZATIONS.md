@@ -4,6 +4,16 @@
 
 ---
 
+## `2026-12-31 11:45 (UTC+3)` — `v3.13.5.0` — Слияние с `MHSanaei/3x-ui v3.13.5` + апгрейд `Xray-core v26.12.31+singbox`
+
+- **База панели обновлена с `3X-UI v3.13.0` → `v3.13.5` (`internal/config/version = 3.13.5.0`):**
+  - Влиты все исправления и функции `v3.13.1..v3.13.5` (мульти-нодная консистентность, `CollectOutgoingCore` при остановке Xray, очистка осиротевших процессов ядра, `RunningAmneziaWGOutbounds` + кэш `currentOutboundReach`, `ip_ssl_refresh_runner` в `install.sh`/`update.sh`/`x-ui.sh`, CLI/systemd-обслуживание PostgreSQL, VLESS 0-RTT/1-RTT шифрование, Happ proxy ping, детекция шаринга подписок, улучшения UI/валидации/IPv6/роутинга).
+  - В каждом конфликтном узле сохранён наш более быстрый/надёжный вариант: blobless `O(1)` PostgreSQL (`client_bulk*`, `client_inbound_apply`, `inbound_summary` с `ObserveFolded`, `inbound_traffic` с `jsonb_to_recordset` + `#7804` scoped first-use + `EXISTS` в `autoRenewClients`, `inbound_badge_clients` с `buildInboundDisplayTrafficIndex`), `presenceCache` + idle fast-path в `node_traffic_sync_job.go` (`cleanups`) и `activeOutboundsSplitOn`, 4-значные версии + dev/channel хелперы (`version.go`), торрент-блокер + UI/API, `MaNixBlacks/x-ui` + прокси-фолбэк в `panel.go`/`server.go`/`install.sh`/`update.sh`/`x-ui.sh`, авто-PostgreSQL UTF8/55P03 и RPS/RFS/TCP-тюнинг.
+- **Апгрейд встроенного `XTLS/Xray-core v26.12.22` → `v26.12.31` (`b1ed35b-karing-compat` / `-v3`):**
+  - Все 4 патча REALITY (`01..03b`) и 23 патча Xray-core (`04..26`) перенесены и адаптированы на `v26.12.31` (нативный `net/http` HTTP/2 gRPC в патчах `15`/`17`, `userLevel` в 64-шардовом кэше роутера `21`, конкретный `*router.Context` в `12`, `common/websocket` в `13`, `session.OutboundFromContext` в `16`/`18`/`26`, `NewDialContext` в `22`, `TimeoutWrapperReader.Interrupt/Close` в `20`, `CopyRawConnIfExist` 4-arg в `08`, Go PGO `default.pgo` в CI).
+
+---
+
 ## `2026-12-29 00:55 (UTC+3)` — `v3.13.0.15` — Торрент-блокер выкл. по умолчанию, выбор длительности, `/panel/api/xray/update` и фикс i18n `{count}`
 
 - **По умолчанию `torrentBlockerMode = "off"`** (`setting.go`, `xray_perf.go`, `torrent_blocker.go`, `frontend/src/models/setting.ts`, `GeneralTab.tsx`).

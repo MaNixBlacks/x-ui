@@ -1,5 +1,5 @@
 diff --git a/common/version/version.go b/common/version/version.go
-index 246f61f..a4e10d5 100644
+index 93de7fb..3a26f82 100644
 --- a/common/version/version.go
 +++ b/common/version/version.go
 @@ -9,5 +9,5 @@ const (
@@ -10,7 +10,7 @@ index 246f61f..a4e10d5 100644
 +	return fmt.Sprintf("%d.%d.%d+singbox", Major, Minor, Patch)
  }
 diff --git a/core/core.go b/core/core.go
-index 6cf50ea..a3e0692 100644
+index 6cf50ea..d9fda54 100644
 --- a/core/core.go
 +++ b/core/core.go
 @@ -24,8 +24,8 @@ const (
@@ -19,16 +19,16 @@ index 6cf50ea..a3e0692 100644
  var (
 -	build    = "Custom"
 -	codename = "Xray, Penetrates Everything."
-+	build    = "cb0b20e-karing-compat"
-+	codename = "Xray-core v26.12.22 Karing Compatible"
++	build    = "b1ed35b-karing-compat"
++	codename = "Xray-core v26.12.31 Karing Compatible"
  	intro    = "A unified platform for anti-censorship."
  )
  
 diff --git a/go.mod b/go.mod
-index 75418e9..15631e9 100644
+index a3580a3..3e01306 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -81,3 +81,5 @@ tool (
+@@ -80,3 +80,5 @@ tool (
  	google.golang.org/protobuf/cmd/protoc-gen-go
  	gotest.tools/gotestsum
  )

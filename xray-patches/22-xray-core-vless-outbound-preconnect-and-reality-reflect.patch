@@ -1,5 +1,5 @@
 diff --git a/proxy/vless/outbound/outbound.go b/proxy/vless/outbound/outbound.go
-index 89e5c27..44badfe 100644
+index 29c9e5f..7b371d3 100644
 --- a/proxy/vless/outbound/outbound.go
 +++ b/proxy/vless/outbound/outbound.go
 @@ -46,9 +46,10 @@ type Handler struct {
@@ -35,7 +35,7 @@ index 89e5c27..44badfe 100644
  	if h.closeReverse != nil {
  		h.closeReverse()
  	}
-@@ -232,6 +238,10 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
+@@ -230,6 +236,10 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
  		}
  	}
  
@@ -48,10 +48,10 @@ index 89e5c27..44badfe 100644
  			var err error
 diff --git a/proxy/vless/outbound/preconnect.go b/proxy/vless/outbound/preconnect.go
 new file mode 100644
-index 0000000..c30cfe2
+index 0000000..45ee56d
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect.go
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,331 @@
 +package outbound
 +
 +import (
@@ -137,9 +137,7 @@ index 0000000..c30cfe2
 +		aliveFn:      isPreConnAlive,
 +		dialFn: func(dialCtx context.Context) (stat.Connection, error) {
 +			dCtx := xctx.ContextWithID(dialCtx, session.NewID())
-+			ob := &session.Outbound{Target: dest}
-+			h.parent.SetOutboundGateway(dCtx, ob)
-+			dCtx = session.ContextWithOutbounds(dCtx, []*session.Outbound{ob})
++			dCtx = h.parent.NewDialContext(dCtx, h, dest)
 +			conn, err := h.parent.Transport.Dial(dCtx, dest)
 +			if err != nil {
 +				return nil, err
@@ -642,7 +640,7 @@ index 0000000..1e72543
 +	}
 +}
 diff --git a/transport/internet/reality/reality.go b/transport/internet/reality/reality.go
-index 358a5c5..a74e459 100644
+index caad2b2..0e87a49 100644
 --- a/transport/internet/reality/reality.go
 +++ b/transport/internet/reality/reality.go
 @@ -90,14 +90,29 @@ func (c *UConn) HandshakeAddress() net.Address {

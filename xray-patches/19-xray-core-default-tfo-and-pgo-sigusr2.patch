@@ -97,10 +97,10 @@ index 0000000..a808c9b
 +	fmt.Fprintf(os.Stderr, "PGO CPU profile saved to %s\n", outPath)
 +}
 diff --git a/main/run.go b/main/run.go
-index 6ca9afb..02daaf1 100644
+index de64e34..9110a18 100644
 --- a/main/run.go
 +++ b/main/run.go
-@@ -97,6 +97,7 @@ func executeRun(cmd *base.Command, args []string) {
+@@ -104,6 +104,7 @@ func executeRun(cmd *base.Command, args []string) {
  		os.Exit(-1)
  	}
  	defer server.Close()

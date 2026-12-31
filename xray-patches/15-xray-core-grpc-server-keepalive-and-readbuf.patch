@@ -1,70 +1,67 @@
 diff --git a/transport/internet/grpc/hub.go b/transport/internet/grpc/hub.go
-index 0e870af..c3bb74c 100644
+index 57ab82d..5afc0d1 100644
 --- a/transport/internet/grpc/hub.go
 +++ b/transport/internet/grpc/hub.go
-@@ -53,6 +53,37 @@ func (l Listener) Addr() net.Addr {
+@@ -52,7 +52,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	l.handler(ctx, cnc.NewConnection(
+ 		cnc.ConnectionInputMulti(&writer{pipeWriter}),
+-		cnc.ConnectionOutputMulti(&reader{Reader: bufio.NewReaderSize(r.Body, 16<<10)}),
++		cnc.ConnectionOutputMulti(&reader{Reader: bufio.NewReaderSize(r.Body, 32<<10)}),
+ 		cnc.ConnectionOnClose(r.Body),
+ 		cnc.ConnectionRemoteAddr(http_proto.ApplyTrustedXForwardedFor(r.Header, l.trustedXForwardedFor, remoteAddr)),
+ 		cnc.ConnectionLocalAddr(r.Context().Value(http.LocalAddrContextKey).(net.Addr)),
+@@ -87,6 +87,29 @@ func (l *Listener) Addr() net.Addr {
  	return l.listener.Addr()
  }
  
 +const (
-+	defaultGRPCKeepaliveTime      = 60 * time.Second
-+	defaultGRPCKeepaliveTimeout   = 30 * time.Second
-+	defaultGRPCMaxConnectionIdle  = 5 * time.Minute
-+	defaultGRPCEnforcementMinTime = 10 * time.Second
-+	defaultGRPCReadBufferSize     = 16 * 1024
++	defaultGRPCSendPingTimeout = 60 * time.Second
++	defaultGRPCPingTimeout     = 30 * time.Second
 +)
 +
-+func buildGRPCServerKeepalive(grpcSettings *Config) (keepalive.ServerParameters, keepalive.EnforcementPolicy) {
-+	kaTime := defaultGRPCKeepaliveTime
++func buildGRPCHTTP2Config(grpcSettings *Config) *http.HTTP2Config {
++	sendPing := defaultGRPCSendPingTimeout
 +	if grpcSettings != nil && grpcSettings.IdleTimeout > 0 {
-+		kaTime = time.Second * time.Duration(grpcSettings.IdleTimeout)
++		sendPing = time.Duration(grpcSettings.IdleTimeout) * time.Second
 +	}
-+	kaTimeout := defaultGRPCKeepaliveTimeout
++	pingTimeout := defaultGRPCPingTimeout
 +	if grpcSettings != nil && grpcSettings.HealthCheckTimeout > 0 {
-+		kaTimeout = time.Second * time.Duration(grpcSettings.HealthCheckTimeout)
++		pingTimeout = time.Duration(grpcSettings.HealthCheckTimeout) * time.Second
 +	}
-+	maxIdle := defaultGRPCMaxConnectionIdle
-+	if kaTime*3 > maxIdle {
-+		maxIdle = kaTime * 3
++	return &http.HTTP2Config{
++		MaxConcurrentStreams:          1 << 20, // old clients have only one connection
++		MaxReceiveBufferPerStream:     6 << 20, // same as the client, 1 MiB per RTT is slow
++		MaxReceiveBufferPerConnection: 1 << 30, // so that stalled uploads don't stop the others
++		SendPingTimeout:               sendPing,
++		PingTimeout:                   pingTimeout,
 +	}
-+	return keepalive.ServerParameters{
-+			MaxConnectionIdle: maxIdle,
-+			Time:              kaTime,
-+			Timeout:           kaTimeout,
-+		}, keepalive.EnforcementPolicy{
-+			MinTime:             defaultGRPCEnforcementMinTime,
-+			PermitWithoutStream: true,
-+		}
 +}
 +
  func Listen(ctx context.Context, address net.Address, port net.Port, settings *internet.MemoryStreamConfig, handler internet.ConnHandler) (internet.Listener, error) {
  	grpcSettings := settings.ProtocolSettings.(*Config)
  	var addr net.Addr
-@@ -84,12 +115,12 @@ func Listen(ctx context.Context, address net.Address, port net.Port, settings *i
- 		// gRPC server may silently ignore TLS errors
- 		options = append(options, grpc.Creds(credentials.NewTLS(config.GetTLSConfig(tls.WithNextProto("h2")))))
+@@ -131,13 +154,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, settings *i
+ 		Protocols:         protocols,
+ 		ReadHeaderTimeout: 4 * time.Second,
+ 		IdleTimeout:       net.ConnIdleTimeout,
+-		HTTP2: &http.HTTP2Config{
+-			MaxConcurrentStreams:          1 << 20, // old clients have only one connection
+-			MaxReceiveBufferPerStream:     6 << 20, // same as the client, 1 MiB per RTT is slow
+-			MaxReceiveBufferPerConnection: 1 << 30, // so that stalled uploads don't stop the others
+-			SendPingTimeout:               time.Duration(grpcSettings.IdleTimeout) * time.Second,
+-			PingTimeout:                   time.Duration(grpcSettings.HealthCheckTimeout) * time.Second,
+-		},
++		HTTP2:             buildGRPCHTTP2Config(grpcSettings),
  	}
--	if grpcSettings.IdleTimeout > 0 || grpcSettings.HealthCheckTimeout > 0 {
--		options = append(options, grpc.KeepaliveParams(keepalive.ServerParameters{
--			Time:    time.Second * time.Duration(grpcSettings.IdleTimeout),
--			Timeout: time.Second * time.Duration(grpcSettings.HealthCheckTimeout),
--		}))
--	}
-+	kp, kep := buildGRPCServerKeepalive(grpcSettings)
-+	options = append(options,
-+		grpc.KeepaliveParams(kp),
-+		grpc.KeepaliveEnforcementPolicy(kep),
-+		grpc.ReadBufferSize(defaultGRPCReadBufferSize),
-+	)
  
- 	s := grpc.NewServer(options...)
- 	listener.s = s
+ 	errors.LogDebug(ctx, "gRPC listen for tun `", l.tun, "` multi tun `", l.tunMulti, "`")
 diff --git a/transport/internet/grpc/hub_keepalive_test.go b/transport/internet/grpc/hub_keepalive_test.go
 new file mode 100644
-index 0000000..d9d084a
+index 0000000..03ceb34
 --- /dev/null
 +++ b/transport/internet/grpc/hub_keepalive_test.go
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,27 @@
 +package grpc
 +
 +import (
@@ -72,29 +69,23 @@ index 0000000..d9d084a
 +	"time"
 +)
 +
-+func TestBuildGRPCServerKeepaliveDefaultsAndOverrides(t *testing.T) {
-+	// Default (zero) grpcSettings must enable keepalive + MaxConnectionIdle so
-+	// idle/zombie HTTP/2 connections don't accumulate indefinitely.
-+	kp, kep := buildGRPCServerKeepalive(&Config{})
-+	if kp.Time != 60*time.Second {
-+		t.Fatalf("default Time = %v, want 60s", kp.Time)
++func TestBuildGRPCHTTP2ConfigDefaultsAndOverrides(t *testing.T) {
++	// Default (zero) grpcSettings must enable HTTP/2 keepalive PING so dead/zombie
++	// TCP connections with abandoned streams don't accumulate indefinitely.
++	h2 := buildGRPCHTTP2Config(&Config{})
++	if h2.SendPingTimeout != 60*time.Second {
++		t.Fatalf("default SendPingTimeout = %v, want 60s", h2.SendPingTimeout)
 +	}
-+	if kp.Timeout != 30*time.Second {
-+		t.Fatalf("default Timeout = %v, want 30s", kp.Timeout)
++	if h2.PingTimeout != 30*time.Second {
++		t.Fatalf("default PingTimeout = %v, want 30s", h2.PingTimeout)
 +	}
-+	if kp.MaxConnectionIdle != 5*time.Minute {
-+		t.Fatalf("default MaxConnectionIdle = %v, want 5m", kp.MaxConnectionIdle)
-+	}
-+	if kep.MinTime != 10*time.Second || !kep.PermitWithoutStream {
-+		t.Fatalf("default EnforcementPolicy = %+v, want MinTime=10s PermitWithoutStream=true", kep)
++	if h2.MaxReceiveBufferPerStream != 6<<20 {
++		t.Fatalf("MaxReceiveBufferPerStream = %d, want %d", h2.MaxReceiveBufferPerStream, 6<<20)
 +	}
 +
-+	// Explicit larger IdleTimeout / HealthCheckTimeout must be honored and scale MaxConnectionIdle.
-+	kp2, _ := buildGRPCServerKeepalive(&Config{IdleTimeout: 300, HealthCheckTimeout: 45})
-+	if kp2.Time != 300*time.Second || kp2.Timeout != 45*time.Second {
-+		t.Fatalf("custom keepalive = (%v, %v), want (300s, 45s)", kp2.Time, kp2.Timeout)
-+	}
-+	if kp2.MaxConnectionIdle != 15*time.Minute {
-+		t.Fatalf("custom MaxConnectionIdle = %v, want 15m", kp2.MaxConnectionIdle)
++	// Explicit IdleTimeout / HealthCheckTimeout overrides must be honored.
++	h2Custom := buildGRPCHTTP2Config(&Config{IdleTimeout: 300, HealthCheckTimeout: 45})
++	if h2Custom.SendPingTimeout != 300*time.Second || h2Custom.PingTimeout != 45*time.Second {
++		t.Fatalf("custom keepalive = (%v, %v), want (300s, 45s)", h2Custom.SendPingTimeout, h2Custom.PingTimeout)
 +	}
 +}

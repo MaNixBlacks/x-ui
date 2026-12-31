@@ -47,6 +47,7 @@ type bulkDeletePlan struct {
 	// Only the serialized writer advances revisions, after this request's own commits.
 	targets map[string]clientRecordVersion
 	links   map[int]map[string]string
+	rows    nodeDeleteIdentities
 }
 
 func (p *bulkDeletePlan) staleReason() string {
@@ -351,6 +352,7 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 		if len(detach) == 0 {
 			return errBulkDeleteChanged
 		}
+		var raw string
 		if isBloblessInbound(inbound) {
 			enabledCandidates := make([]string, 0, len(detach))
 			for _, em := range detach {
@@ -369,7 +371,6 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 				}
 			}
 		} else {
-			var raw string
 			if err := tx.Model(&model.Inbound{}).Where("id = ?", inboundID).Pluck("settings", &raw).Error; err != nil {
 				return err
 			}
@@ -387,7 +388,11 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 			return err
 		}
 		slices.Sort(detach)
-		pending, err = queueNodeClientDeletes(tx, inbound.NodeID, detach)
+		var rowIdentities map[string][]string
+		if inbound.NodeID != nil {
+			rowIdentities = plan.rows.add(*inbound.NodeID, detach, inboundRowDeleteIdentities(inboundID, raw, detach))
+		}
+		pending, err = queueNodeClientDeletes(tx, inbound.NodeID, detach, rowIdentities)
 		if err != nil {
 			return err
 		}

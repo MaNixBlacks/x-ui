@@ -1,5 +1,5 @@
 diff --git a/proxy/socks/client.go b/proxy/socks/client.go
-index 8d4498e..57b5bdf 100644
+index fd05096..823f046 100644
 --- a/proxy/socks/client.go
 +++ b/proxy/socks/client.go
 @@ -2,6 +2,7 @@ package socks
@@ -46,19 +46,11 @@ index 8d4498e..57b5bdf 100644
  // Client is a Socks5 client.
  type Client struct {
  	parent        *proxyman.Handler
-@@ -132,6 +153,15 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
+@@ -133,6 +154,7 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
+ 		}
  		responseFunc = func() error {
- 			ob.CanSpliceCopy = 1
  			defer timer.SetTimeout(p.Timeouts.UplinkOnly)
-+			if useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) {
-+				var writeConn net.Conn
-+				var inTimer *signal.ActivityTimer
-+				if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
-+					writeConn = inbound.Conn
-+					inTimer = inbound.Timer
-+				}
-+				return proxy.CopyRawConnIfExist(ctx, conn, writeConn, link.Writer, timer, inTimer)
-+			}
++			if useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) {\n\t\t\t\treturn proxy.CopyRawConnIfExist(ctx, conn, link.Writer, timer)\n\t\t\t}
  			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
  		}
  	} else if request.Command == protocol.RequestCommandUDP {

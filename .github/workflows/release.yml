@@ -48,7 +48,7 @@ jobs:
           go-version-file: go.mod
           check-latest: true
 
-      - name: Clone, patch, test, and build Xray-core v26.12.22+singbox
+      - name: Clone, patch, test, and build Xray-core v26.12.31+singbox
         run: |
           set -euo pipefail
           WORK="/tmp/xray-build"
@@ -67,7 +67,7 @@ jobs:
           git -C "$WORK/REALITY" apply --check "$PATCH_DIR/03b-reality-aesgcm-preference-and-read-buffering.patch"
           git -C "$WORK/REALITY" apply "$PATCH_DIR/03b-reality-aesgcm-preference-and-read-buffering.patch"
 
-          git clone --depth 1 --branch v26.12.22 https://github.com/XTLS/Xray-core.git "$WORK/Xray-core"
+          git clone --depth 1 --branch v26.12.31 https://github.com/XTLS/Xray-core.git "$WORK/Xray-core"
           for p in \
             04-xray-core-local-reality-and-build-id.patch \
             05-xray-core-vision-suppress-closenotify-on-direct-cmd.patch \
@@ -122,14 +122,14 @@ jobs:
             -trimpath \
             -buildvcs=false \
             -gcflags="all=-l=4" \
-            -ldflags="-X github.com/xtls/xray-core/core.build=cb0b20e-karing-compat${{ matrix.build_suffix }} -s -w -buildid=" \
+            -ldflags="-X github.com/xtls/xray-core/core.build=b1ed35b-karing-compat${{ matrix.build_suffix }} -s -w -buildid=" \
             -o "$WORK/xray" \
             ./main
           chmod 0755 "$WORK/xray"
 
           if [ "${{ matrix.platform }}" = "amd64" ] || { [ "${{ matrix.platform }}" = "amd64-v3" ] && grep -qm1 ' avx2 ' /proc/cpuinfo; }; then
             "$WORK/xray" version
-            "$WORK/xray" version | grep -q "Xray 26.12.22+singbox (Xray-core v26.12.22 Karing Compatible)"
+            "$WORK/xray" version | grep -q "Xray 26.12.31+singbox (Xray-core v26.12.31 Karing Compatible)"
           fi
 
           cp "$WORK/xray" "$GITHUB_WORKSPACE/out-xray/xray-bin-${{ matrix.platform }}"
@@ -432,10 +432,11 @@ jobs:
           ls -lh release-assets/
 
           NOTES=$(cat <<EOF
-          Custom build of **3X-UI ${REL_TAG}** with bundled **Xray-core v26.12.22+singbox Karing Compatible**.
+          Custom build of **3X-UI ${REL_TAG}** with bundled **Xray-core v26.12.31+singbox Karing Compatible**.
 
           ### Included changes
-          - Bundled custom Xray-core v26.12.22+singbox (\`cb0b20e-karing-compat\` / \`-v3\`):
+          - Synced upstream **MHSanaei/3x-ui v3.13.5** (multi-node sync consistency, VLESS 0-RTT/1-RTT encryption selector, Happ proxy ping mode, subscription sharing detection & JSON routing strategies, PostgreSQL maintenance CLI, stopping-core traffic drain, leftover core cleanup, IPv6/SSL/routing/validation fixes) while preserving all custom optimizations.
+          - Bundled custom Xray-core v26.12.31+singbox (\`b1ed35b-karing-compat\` / \`-v3\`, with native \`net/http\` HTTP/2 gRPC transport, \`common/websocket\`, \`userLevel\` routing, \`tsudoku\`, XDRIVE db/WAL):
             - REALITY classic \`X25519\` backward compatibility for Karing / sing-box (while preserving \`X25519MLKEM768\` and full REALITY crypto checks)
             - REALITY \`serverNameAck\` fix for \`padding: -4\` (\`XTLS/Xray-core#7243\`)
             - XTLS Vision short-response \`close_notify\` leak fix (\`XTLS/Xray-core#6794\`)
