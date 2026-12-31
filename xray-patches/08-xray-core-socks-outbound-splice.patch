@@ -46,11 +46,13 @@ index fd05096..823f046 100644
  // Client is a Socks5 client.
  type Client struct {
  	parent        *proxyman.Handler
-@@ -133,6 +154,7 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
+@@ -133,6 +154,9 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
  		}
  		responseFunc = func() error {
  			defer timer.SetTimeout(p.Timeouts.UplinkOnly)
-+			if useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) {\n\t\t\t\treturn proxy.CopyRawConnIfExist(ctx, conn, link.Writer, timer)\n\t\t\t}
++			if useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) {
++				return proxy.CopyRawConnIfExist(ctx, conn, link.Writer, timer)
++			}
  			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
  		}
  	} else if request.Command == protocol.RequestCommandUDP {

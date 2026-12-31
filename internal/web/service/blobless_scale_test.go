@@ -29,7 +29,7 @@ func seedBloblessVLESSInbound(t *testing.T, inboundSvc *InboundService, port int
 		Protocol:       model.VLESS,
 		Tag:            fmt.Sprintf("inbound-%d", port),
 		Settings:       `{"clients":[],"decryption":"none","fallbacks":[]}`,
-		StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"show":false,"target":"www.google.com:443","serverNames":["www.google.com"],"privateKey":"test","shortIds":[""]}}`,
+		StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"show":false,"target":"www.google.com:443","serverNames":["www.google.com"],"privateKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","shortIds":[""]}}`,
 		Sniffing:       `{"enabled":true,"destOverride":["http","tls"]}`,
 	}
 	created, _, err := inboundSvc.AddInbound(ib)
